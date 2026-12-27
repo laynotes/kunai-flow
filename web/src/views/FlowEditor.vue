@@ -206,7 +206,10 @@ function syncFlow() {
   )
 }
 
-watch(steps, () => syncFlow(), { deep: true })
+watch(steps, () => {
+  if (planMode.value && expandedJob.value !== null) jobModels.value[expandedJob.value] = steps.value
+  syncFlow()
+}, { deep: true })
 watch(selectedNodeId, () => syncFlow())
 
 onConnect(params => {
