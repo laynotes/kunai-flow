@@ -53,46 +53,111 @@ function loadFormFromJob(i: number) {
   if (j.artifacts) form.artifacts = [...j.artifacts]
 }
 function syncPlanFlow() {
-  const n = jobDefs.value.length
+  const jobs = jobDefs.value
+  const n = jobs.length
   const nodes: any[] = []
   const edges: any[] = []
   const marker = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: '#64748b' }
-  const link = (id: string, source: string, target: string) => edges.push({ id, source, target, type: 'smoothstep', markerEnd: marker, style: { stroke: '#94a3b8', strokeWidth: 1.6 } })
-  const expanded = expandedJob.value
-  const expandedCount = expanded !== null ? Math.max(1, (jobModels.value[expanded] || []).length) : 0
-  const endX = Math.max(640, 310 + expandedCount * 260 + 240)
-  const startY = 60 + Math.max(0, (n - 1) * 80)
-  nodes.push({ id: '__start', type: 'workflow', position: { x: 20, y: startY }, data: { name: '开始', kind: 'plan_start', summary: '流程开始', if_expr: '' } })
+  const link = (id: string, source: string, target: string) => {
+    if (!nodes.some(nd => nd.id === source) || !nodes.some(nd => nd.id === target)) return
+    edges.push({ id, source, target, type: 'smoothstep', markerEnd: marker, style: { stroke: '#94a3b8', strokeWidth: 1.6 } })
+  }
+  const idxOfKey = new Map<string, number>()
+  jobs.forEach((j, i) => idxOfKey.set(String(j.key || ''), i))
+  const memo = new Map<number, number>()
+  const layerOf = (i: number, guard: number[]): number => {
+    if (memo.has(i)) return memo.get(i)!
+    if (guard.includes(i)) return 0
+    const needs: string[] = jobs[i]?.needs || []
+    const ups = needs.map(k => idxOfKey.get(String(k))).filter((v): v is number => v !== undefined)
+    const l = ups.length ? 1 + Math.max(...ups.map(u => layerOf(u, [...guard, i]))) : 0
+    memo.set(i, l)
+    return l
+  }
+  const layers: number[][] = []
+  for (let i = 0; i < n; i++) { const l = layerOf(i, []); (layers[l] ||= []).push(i) }
+  const validLayers = layers.filter(Boolean)
+  const layerX: number[] = []
+  let cx = 330
+  for (const idxs of validLayers) {
+    layerX.push(cx)
+    const exp = idxs.includes(expandedJob.value as number)
+    const cnt = exp ? Math.max(1, (jobModels.value[expandedJob.value as number] || []).length) : 0
+    cx += (exp ? cnt * 260 : 250) + 70
+  }
+  const endX = cx + 20
+  const maxLen = Math.max(1, ...validLayers.map(l => l.length))
+  const startY = 60 + (maxLen - 1) * 80
+
+  nodes.push({ id: '__start', type: 'workflow', position: { x: 0, y: startY }, data: { name: '开始', kind: 'plan_start', summary: '流程开始', if_expr: '' } })
   nodes.push({ id: '__end', type: 'workflow', position: { x: endX, y: startY }, data: { name: '结束', kind: 'plan_end', summary: '流程结束', if_expr: '' } })
-  jobDefs.value.forEach((j, i) => {
-    const y = 40 + i * 170
-    const list = jobModels.value[i] || []
-    if (expanded === i && list.length) {
-      const idx = new Map<string, number>()
-      list.forEach((s, k) => idx.set(s.id, k))
-      list.forEach((s, k) => {
-        nodes.push({ id: `j${i}__k${k}`, type: 'workflow', position: { x: 310 + k * 260, y }, data: {
-          name: s.name, kind: s.kind, summary: stepSummary(s), if_expr: s.if_expr,
-          timeout_secs: s.timeout_secs, retries: s.retries, continue_on_error: s.continue_on_error
+
+  validLayers.forEach((idxs, li) => {
+    idxs.forEach((i, k) => {
+      const j = jobs[i]
+      const y = 40 + k * 170 + (maxLen - idxs.length) * 85
+      const list = jobModels.value[i] || []
+      if (expandedJob.value === i && list.length) {
+        list.forEach((s, si) => {
+          nodes.push({ id: `j${i}__k${si}`, type: 'workflow', position: { x: layerX[li] + si * 260, y }, data: {
+            name: s.name, kind: s.kind, summary: stepSummary(s), if_expr: s.if_expr,
+            timeout_secs: s.timeout_secs, retries: s.retries, continue_on_error: s.continue_on_error
+          } })
+        })
+      } else {
+        nodes.push({ id: 'job__' + i, type: 'workflow', position: { x: layerX[li], y }, data: {
+          name: j.name || j.key || ('job ' + (i + 1)), kind: 'plan_job',
+          summary: list.map((s: any) => s.name || s.kind || '').filter(Boolean).join(' → '), if_expr: ''
         } })
-        const outs = (s.next || []).map(t => idx.get(t)).filter((v): v is number => v !== undefined)
-        if (outs.length) outs.forEach(t => link(`e${i}-${k}-${t}`, `j${i}__k${k}`, `j${i}__k${t}`))
-        else link(`e${i}-${k}-end`, `j${i}__k${k}`, '__end')
-      })
-      const hasPred = new Set<number>()
-      list.forEach(s => (s.next || []).forEach(t => { const ti = idx.get(t); if (ti !== undefined) hasPred.add(ti) }))
-      list.forEach((_, k) => { if (!hasPred.has(k)) link(`__start-${i}-${k}`, '__start', `j${i}__k${k}`) })
-    } else {
-      nodes.push({ id: 'job__' + i, type: 'workflow', position: { x: 310, y }, data: {
-        name: j.name || j.key || ('job ' + (i + 1)), kind: 'plan_job',
-        summary: list.map((s: any) => s.name || s.kind || '').filter(Boolean).join(' → '), if_expr: ''
-      } })
-      link('ps' + i, '__start', 'job__' + i)
-      link('pe' + i, 'job__' + i, '__end')
+      }
+    })
+  })
+
+  const entries = (i: number): string[] => {
+    const list = jobModels.value[i] || []
+    if (expandedJob.value === i && list.length) {
+      const targets = new Set(list.flatMap(s => s.next || []))
+      const roots = list.map((s, k) => ({ s, k })).filter(({ s }) => !targets.has(s.id)).map(({ k }) => `j${i}__k${k}`)
+      return roots.length ? roots : [`j${i}__k0`]
     }
+    return ['job__' + i]
+  }
+  const exits = (i: number): string[] => {
+    const list = jobModels.value[i] || []
+    if (expandedJob.value === i && list.length) {
+      const ids = list.map((s, k) => ({ s, k })).filter(({ s }) => !(s.next || []).some(t => list.some(x => x.id === t))).map(({ k }) => `j${i}__k${k}`)
+      return ids.length ? ids : [`j${i}__k${list.length - 1}`]
+    }
+    return ['job__' + i]
+  }
+  // 展开分支内部的步骤连线
+  if (expandedJob.value !== null) {
+    const list = jobModels.value[expandedJob.value] || []
+    const idx = new Map<string, number>()
+    list.forEach((s, k) => idx.set(s.id, k))
+    list.forEach((s, k) => {
+      (s.next || []).map(t => idx.get(t)).filter((v): v is number => v !== undefined).forEach(t => link(`in-${expandedJob.value}-${k}-${t}`, `j${expandedJob.value}__k${k}`, `j${expandedJob.value}__k${t}`))
+    })
+  }
+  // 依赖边：开始 -> 无上游分支；上游退出点 -> 下游入口点；末端分支 -> 结束
+  jobs.forEach((_, i) => {
+    const hasUp = (jobs[i].needs || []).some((k: string) => idxOfKey.has(String(k)))
+    if (!hasUp) entries(i).forEach(e => link(`start-${i}-${e}`, '__start', e))
+  })
+  jobs.forEach((j, i) => {
+    (j.needs || []).forEach((k: string) => {
+      const u = idxOfKey.get(String(k))
+      if (u === undefined) return
+      exits(u).forEach(a => entries(i).forEach(b => link(`dep-${u}-${a}-${i}-${b}`, a, b)))
+    })
+  })
+  jobs.forEach((_, i) => {
+    const isNeeded = jobs.some(other => (other.needs || []).some((k: string) => idxOfKey.get(String(k)) === i))
+    if (!isNeeded) exits(i).forEach(e => link(`end-${i}-${e}`, e, '__end'))
   })
   vfNodes.value = nodes; vfEdges.value = edges
 }
+function fitPlanSoon() { setTimeout(() => fitView({ padding: 0.2, duration: 300 }), 80) }
 function toggleExpandJob(i: number) {
   if (expandedJob.value === i) {
     syncFormToJob(i)
@@ -107,7 +172,7 @@ function toggleExpandJob(i: number) {
     selectedNodeId.value = ''
   }
   syncPlanFlow()
-  nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+  fitPlanSoon()
 }
 const vfNodes = ref<any[]>([])
 const vfEdges = ref<any[]>([])
@@ -712,7 +777,7 @@ function loadFromPipeline(p: any) {
     steps.value = jobModels.value[0] || []
     selectedNodeId.value = ''
     syncPlanFlow()
-    nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+    fitPlanSoon()
   } else {
     planMode.value = false
     const mapped = fromBackendSteps(p.steps || [])
