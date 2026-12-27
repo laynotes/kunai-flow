@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
 import { api, errMsg } from '@/api'
@@ -40,9 +40,25 @@ const servers = ref<any[]>([])
 const serverInstalls = ref<Record<string, any[]>>({})
 const serverProbeLoading = ref<Record<string, boolean>>({})
 const serverProbeError = ref<Record<string, string>>({})
-const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ssh'))
+const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh'))
 const selectedTarget = ref('local')
 const selectedServer = computed(() => sshServers.value.find((s: any) => s.id === selectedTarget.value) || null)
+const currentInstalls = computed(() => selectedTarget.value === 'local' ? installs.value : (serverInstalls.value[selectedTarget.value] || []))
+const targetLabel = computed(() => selectedTarget.value === 'local' ? '本机' : (selectedServer.value?.name || '服务器'))
+function installsForCurrent(tool: string) { return currentInstalls.value.filter((i: any) => i.tool === tool) }
+watch([selectedTarget, currentInstalls], () => {
+  for (const st of Object.values(stackPresets)) {
+    for (const pl of st.plugins) {
+      const list = installsForCurrent(pl.probeKey)
+      if (!list.length) continue
+      const cur = selected[st.key][pl.key]
+      if (list.some((i: any) => versionMatches(pl.key, cur, i.version))) continue
+      const hit = list.find((i: any) => pl.options.includes(i.version))
+      if (hit) selected[st.key][pl.key] = hit.version
+    }
+  }
+})
+
 const allToolMeta = computed(() => [...TOOL_META, ...customTypes.value.map((ct: any) => ({ key: ct.key, label: ct.label, note: ct.key }))])
 function installsOf(srvId: string, tool: string) { return (serverInstalls.value[srvId] || []).filter((i: any) => i.tool === tool) }
 async function probeServer(srv: any) {
@@ -92,11 +108,12 @@ function versionMatches(key: string, want: string, got: string): boolean {
 function matchState(p: PluginSpec, stackKey: string) {
   const want = selected[stackKey]?.[p.key] ?? ''
   if (!want) return { type: 'info' as const, label: '未启用此插件', detail: '流水线 preflight 将跳过该插件' }
-  const list = installs.value.filter((i: any) => i.tool === p.probeKey)
-  if (!list.length) return { type: 'warning' as const, label: '本机未检测到', detail: '本机没有该插件的可用安装，可添加自定义路径' }
+  const list = installsForCurrent(p.probeKey)
+  const who = targetLabel.value
+  if (!list.length) return { type: 'warning' as const, label: `${who}未检测到`, detail: `${who}没有该插件的可用安装` + (selectedTarget.value === 'local' ? '，可添加自定义路径' : '') }
   const hit = list.find((i: any) => versionMatches(p.key, want, i.version))
-  if (hit) return { type: 'success' as const, label: `本机匹配 · ${hit.version}`, detail: hit.path }
-  return { type: 'warning' as const, label: `本机未匹配 · 已装 ${list.map((i: any) => i.version).join(' / ')}`, detail: '本机版本与所选不一致；可在上方本机工具链中添加对应版本的目录' }
+  if (hit) return { type: 'success' as const, label: `${who}匹配 · ${hit.version}`, detail: hit.path }
+  return { type: 'warning' as const, label: `${who}未匹配 · 已装 ${list.map((i: any) => i.version).join(' / ')}`, detail: `${who}版本与所选不一致；可在上方工具链中添加对应版本的目录` }
 }
 
 function startAdd(tool: string) { addingTool.value = tool; addPath.value = '' }
@@ -193,7 +210,7 @@ onMounted(load)
             <span class="env-name">{{ srv.name }}</span>
             <span class="mini">{{ srv.protocol.toUpperCase() }}</span>
           </div>
-          <div v-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH / SFTP 服务器</div>
+          <div v-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH 服务器</div>
         </div>
       </aside>
       <section class="env-detail">
@@ -260,13 +277,13 @@ onMounted(load)
           <span class="kf-muted">{{ ct.key }} · {{ ct.bin }} {{ ct.version_args }}</span>
         </div>
         <div class="tc-list">
-          <div v-for="inst in installsByTool[ct.key] || []" :key="inst.id || inst.path" class="tc-item">
+          <div v-for="inst in installsForCurrent(ct.key)" :key="inst.id || inst.path" class="tc-item">
             <n-tag size="small" :bordered="false" :type="inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
             <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
             <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
             <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
           </div>
-          <div v-if="!(installsByTool[ct.key] || []).length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
+          <div v-if="!installsForCurrent(ct.key).length" class="kf-muted" style="font-size:12px">{{ targetLabel }}未检测到可用版本{{ selectedTarget === 'local' ? '，可添加自定义路径' : '' }}</div>
           <div v-if="addingTool === ct.key" class="tc-add-form">
             <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /opt/python/bin" @keydown.enter="submitAdd" />
             <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
@@ -274,14 +291,14 @@ onMounted(load)
           </div>
         </div>
         <div class="kf-flex" style="gap:6px">
-          <n-button size="tiny" :disabled="addingTool === ct.key" @click="startAdd(ct.key)">+ 自定义路径</n-button>
+          <n-button v-if="selectedTarget === 'local'" size="tiny" :disabled="addingTool === ct.key" @click="startAdd(ct.key)">+ 自定义路径</n-button>
           <n-button size="tiny" text type="error" @click="delType(ct)">删除</n-button>
         </div>
       </div>
     </n-card>
 
     <n-card size="small" style="margin-bottom:14px">
-      <template #header><b>环境端口径（按语言预设）</b></template>
+      <template #header><div class="kf-flex"><b>环境端口径（按语言预设）</b><n-tag size="tiny" :bordered="false" type="info">{{ targetLabel }}</n-tag></div></template>
       <n-tabs v-model:value="activeTab" type="line" animated>
         <n-tab-pane v-for="s in stacks" :key="s.key" :name="s.key" :tab="s.label">
           <div class="kf-muted" style="margin-bottom:14px">{{ s.desc }}</div>
