@@ -658,7 +658,7 @@ function insertSnippetExample() {
                 <div><b>{{ projectName }}</b><div class="kf-muted" style="margin-top:2px">项目与代码来源在任务区右键菜单中维护，此处不可编辑</div></div>
               </n-form-item>
               <n-form-item label="执行位置">
-                <n-select v-model:value="form.target" size="small" :options="[{ label: '本机执行', value: 'local' }, { label: 'Docker 隔离', value: 'docker' }, { label: '异机 MCP', value: 'remote' }]" />
+                <n-select v-model:value="form.target" size="small" :options="[{ label: '本机执行', value: 'local' }, { label: 'Docker 隔离', value: 'docker' }]" />
               </n-form-item>
               <n-form-item v-if="form.target === 'remote'" label="目标机"><n-input v-model:value="form.target_server" size="small" /></n-form-item>
 

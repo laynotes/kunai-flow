@@ -956,21 +956,7 @@ async fn probe_local_versions() -> serde_json::Value {
 async fn list_targets(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
     let local_probe = probe_local_versions().await;
     let local_toolchains = crate::toolchain::detect_installs(&s, &auth.tenant_id).await;
-    let mcp_result = tokio::time::timeout(std::time::Duration::from_secs(8), s.mcp.list_servers()).await;
-    match mcp_result {
-        Ok(Ok(servers)) => {
-            let list: Vec<Value> = servers.iter().map(|srv| {
-                let actions: Vec<Value> = srv.actions.iter().map(|(id, n)| json!({ "id": id, "name": n })).collect();
-                json!({
-                "id": srv.id, "name": srv.name, "kind": "SSH", "host": srv.host, "port": srv.port,
-                "mcpMode": "由 KunTerminal 控制", "online": true,
-                "actions": actions
-            }) }).collect();
-            Ok(Json(json!({ "mcp_connected": true, "local_probe": local_probe, "local_toolchains": local_toolchains, "remote": list })))
-        }
-        Ok(Err(e)) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": e, "local_probe": local_probe, "local_toolchains": local_toolchains, "remote": [] }))),
-        Err(_) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": "MCP list_servers 超时", "local_probe": local_probe, "local_toolchains": local_toolchains, "remote": [] }))),
-    }
+    Ok(Json(json!({ "local_probe": local_probe, "local_toolchains": local_toolchains })))
 }
 
 #[derive(Deserialize)]

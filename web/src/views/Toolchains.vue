@@ -138,6 +138,6 @@ onMounted(loadProbe)
     </n-card>
 
     <n-alert type="warning" :show-icon="true" style="margin-top:14px"
-      title="执行与隔离边界：本机执行直接在控制面子进程运行；异机通过 KunTerminal MCP 探测与执行；Docker 执行需控制面机器已安装 Docker。工具链版本必须由目标机提前安装（推荐 sdkman / nvm / rustup 管理），流水线不会自动下载安装。" />
+      title="执行与隔离边界：本机执行直接在控制面子进程运行；Docker 执行需控制面机器已安装 Docker。工具链版本必须由目标机提前安装（推荐 sdkman / nvm / rustup 管理），流水线不会自动下载安装。" />
   </div>
 </template>

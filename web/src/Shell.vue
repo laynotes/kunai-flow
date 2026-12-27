@@ -67,7 +67,7 @@ const menuOptions: MenuOption[] = [
       <n-layout-sider :width="224" :native-scrollbar="false" style="background:#0f172a;height:100vh" content-style="background:#0f172a;display:flex;flex-direction:column;height:100%">
         <div class="kf-brand"><span class="kf-brand-name">鲲流</span><span class="kf-brand-en">KunAIFlow</span></div>
         <n-menu class="kf-dark-menu" :value="activeKey" :options="menuOptions" :on-update:value="(k: string) => router.push(k)" />
-        <div class="kf-sider-foot">KunAIProxy · KunTerminal MCP</div>
+        <div class="kf-sider-foot">KunAIProxy · KunAIFlow</div>
       </n-layout-sider>
       <n-layout>
         <n-layout-header class="kf-header">

@@ -119,7 +119,6 @@ onMounted(load)
       <n-gi><n-card size="small" title="平台能力">
         <n-descriptions :column="1" size="small" bordered label-width="90">
           <n-descriptions-item label="模型层">KunAIProxy · /v1/chat/completions（生成确定性 API 用例）</n-descriptions-item>
-          <n-descriptions-item label="异机执行">KunTerminal MCP · exec_command / run_action / check_server</n-descriptions-item>
           <n-descriptions-item label="本机执行">控制面子进程 · 实时流式日志（SSE）</n-descriptions-item>
           <n-descriptions-item label="容器隔离">Docker Executor（需控制面机器安装 Docker）</n-descriptions-item>
           <n-descriptions-item label="团队权限">RBAC 三档角色 · 多租户隔离 · 审批门禁 · 全量审计</n-descriptions-item>
