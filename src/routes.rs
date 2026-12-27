@@ -346,12 +346,12 @@ async fn get_project_webhook(State(s): State<Arc<AppState>>, auth: Auth, Path(id
     Ok(Json(json!({ "webhook_url": format!("/webhooks/git/{id}"), "webhook_secret": db::col_str(&row, "webhook_secret") })))
 }
 
-const PL_COLS: &[&str] = &["id", "tenant_id", "project_id", "name", "trigger_kind", "target_kind", "target_server", "steps_json", "toolchain_json", "env_json", "artifacts_json", "enabled", "created_at", "repo_workflow_path"];
+const PL_COLS: &[&str] = &["id", "tenant_id", "project_id", "name", "trigger_kind", "target_kind", "target_server", "steps_json", "toolchain_json", "env_json", "artifacts_json", "enabled", "created_at", "repo_workflow_path", "jobs_json"];
 
 fn decode_pipeline(v: &Value) -> Value {
     let mut o = v.clone();
     if let Some(obj) = o.as_object_mut() {
-        for (k, jk) in [("steps_json", "steps"), ("toolchain_json", "toolchain"), ("env_json", "env"), ("artifacts_json", "artifacts")] {
+        for (k, jk) in [("steps_json", "steps"), ("toolchain_json", "toolchain"), ("env_json", "env"), ("artifacts_json", "artifacts"), ("jobs_json", "jobs")] {
             let raw = obj.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
             let parsed: Value = serde_json::from_str(&raw).unwrap_or(json!(null));
             obj.insert(jk.into(), parsed);
@@ -1461,9 +1461,17 @@ async fn sync_project_workflows(State(s): State<Arc<AppState>>, auth: Auth, Path
             Err(e) => { tracing::warn!("忽略仓库工作流 {path}: {e}"); skipped.push(json!({ "path": path, "reason": e })); continue; }
         };
         if jobs.is_empty() { continue; }
+        let jobs_meta = Value::Array(jobs.iter().map(|j| json!({
+            "key": j.key, "job_key": j.job_key, "name": j.name, "target": j.target, "server": j.server
+        })).collect());
         let exists = sqlx::query("SELECT id FROM pipeline WHERE project_id = $1 AND repo_workflow_path = $2 AND tenant_id = $3")
             .bind(&id).bind(&path).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
-        if exists.is_some() { continue; }
+        if let Some(er) = exists {
+            // 已存在时只刷新 job 列表（仓库 YAML 改了 matrix/job 名）
+            let pid = db::col_str(&er, "id");
+            sqlx::query("UPDATE pipeline SET jobs_json = $1 WHERE id = $2").bind(jobs_meta.to_string()).bind(&pid).execute(&s.db).await?;
+            continue;
+        }
         let name = crate::workflow::yaml_workflow_name(&content)
             .or_else(|| jobs.first().map(|j| j.name.clone())).filter(|s| !s.is_empty()).unwrap_or_else(|| path.clone());
         // 流水线行上的字段用于展示/兜底，实际每次触发按仓库 YAML 的 jobs 执行
@@ -1478,14 +1486,14 @@ async fn sync_project_workflows(State(s): State<Arc<AppState>>, auth: Auth, Path
         if !["local", "docker", "ssh"].contains(&tk.as_str()) || tk.is_empty() { tk = "local".into(); ts.clear(); }
         if tk == "ssh" && ts.is_empty() { tk = "local".into(); }
         let pid = db::new_id();
-        sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path) VALUES ($1,$2,$3,$4,'manual',$5,$6,$7,$8,$9,$10,1,$11,$12)")
+        sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path, jobs_json) VALUES ($1,$2,$3,$4,'manual',$5,$6,$7,$8,$9,$10,1,$11,$12,$13)")
             .bind(&pid).bind(&auth.tenant_id).bind(&id).bind(&name)
             .bind(&tk).bind(&ts)
             .bind(Value::Array(first.steps.clone()).to_string())
             .bind(first.toolchain.to_string())
             .bind(first.env.to_string())
             .bind(first.artifacts.to_string())
-            .bind(db::now_ts()).bind(&path).execute(&s.db).await?;
+            .bind(db::now_ts()).bind(&path).bind(jobs_meta.to_string()).execute(&s.db).await?;
         db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.sync", "pipeline", &pid, "ok", &path).await;
         created.push(json!({ "id": pid, "name": name, "path": path, "job_count": jobs.len() }));
     }
