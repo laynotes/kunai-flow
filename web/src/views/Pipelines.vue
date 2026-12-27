@@ -114,8 +114,9 @@ function durationText(b: any) {
 }
 function openBuild(id?: string) { if (id) router.push('/builds?id=' + id) }
 function projectRuns(pid: string) { return runs.value.filter((r: any) => r.project_id === pid).slice(0, 8) }
-function runDotClass(st: string) { return st === 'succeeded' ? 'ok' : st === 'failed' ? 'bad' : (st === 'running' || st === 'queued' || st === 'waiting_approval') ? 'wait' : 'idle' }
-function runJobSummary(j: any) { return (j.job_name || j.job_key || 'job') + ' · ' + (buildStatusMap[j.status]?.label || j.status) }
+const runPlanOpen = ref<Record<string, boolean>>({})
+function isRunPlanOpen(r: any, ri: number) { const v = runPlanOpen.value[r.id]; return v === undefined ? ri === 0 : v }
+function toggleRunPlan(r: any, ri: number) { runPlanOpen.value = { ...runPlanOpen.value, [r.id]: !isRunPlanOpen(r, ri) } }
 function stepSummary(s: any): string {
   if (s.kind === 'shell' || s.kind === 'deploy') return s.cmd || ''
   if (s.kind === 'remote_action') return `action: ${s.action_id || '-'}`
@@ -590,19 +591,35 @@ async function doRun() {
           <n-card size="small" class="d-card">
             <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>工作流运行（总体链路）</b><n-button size="tiny" text type="primary" @click="router.push('/builds')">全部构建记录 →</n-button></div></template>
             <div v-if="projectRuns(selectedProject.id).length" class="run-list">
-              <div v-for="r in projectRuns(selectedProject.id)" :key="r.id" class="run-row" @click="router.push('/runs/' + r.id)">
-                <n-tag size="tiny" :bordered="false" :type="buildStatusMap[r.status]?.type || 'info'">{{ buildStatusMap[r.status]?.label || r.status }}</n-tag>
-                <span class="kf-mono hist-id" :title="r.id">#{{ r.id.slice(0, 8) }}</span>
-                <span class="run-wf">{{ r.pipeline_name }}</span>
-                <span class="run-jobs">
-                  <span v-for="j in r.jobs" :key="j.id" class="run-job" :title="runJobSummary(j)">
-                    <span class="dot" :class="runDotClass(j.status)"></span>{{ j.job_name || j.job_key || 'job' }}
-                  </span>
-                </span>
-                <span class="kf-muted">{{ r.branch || '-' }}</span>
-                <span class="kf-muted">{{ r.trigger_by }}</span>
-                <span class="kf-muted kf-mono">{{ toLocal(r.created_at) }}</span>
-                <n-button size="tiny" text type="primary" @click.stop="router.push('/runs/' + r.id)">链路</n-button>
+              <div v-for="(r, ri) in projectRuns(selectedProject.id)" :key="r.id" class="run-block">
+                <div class="run-row" @click="router.push('/runs/' + r.id)">
+                  <n-tag size="tiny" :bordered="false" :type="buildStatusMap[r.status]?.type || 'info'">{{ buildStatusMap[r.status]?.label || r.status }}</n-tag>
+                  <span class="kf-mono hist-id" :title="r.id">#{{ r.id.slice(0, 8) }}</span>
+                  <span class="run-wf">{{ r.pipeline_name }}</span>
+                  <span class="kf-muted">{{ r.branch || '-' }}</span>
+                  <span class="kf-muted">{{ r.trigger_by }}</span>
+                  <span class="kf-muted kf-mono">{{ toLocal(r.created_at) }}</span>
+                  <span style="flex:1"></span>
+                  <n-button size="tiny" text @click.stop="toggleRunPlan(r, ri)">{{ isRunPlanOpen(r, ri) ? '收起编排' : '展开编排' }}</n-button>
+                  <n-button size="tiny" text type="primary" @click.stop="router.push('/runs/' + r.id)">链路 →</n-button>
+                </div>
+                <div v-if="isRunPlanOpen(r, ri)" class="run-plan">
+                  <div class="plan-node">开始</div>
+                  <div class="plan-arrow">→</div>
+                  <div class="plan-jobs">
+                    <div v-for="j in r.jobs" :key="j.id" class="plan-job" :class="'st-' + j.status" @click="router.push('/runs/' + r.id + '?job=' + j.id)">
+                      <div class="plan-job-head">
+                        <b>{{ j.job_name || j.job_key || 'job' }}</b>
+                        <n-tag size="tiny" :bordered="false" :type="buildStatusMap[j.status]?.type || 'info'">{{ buildStatusMap[j.status]?.label || j.status }}</n-tag>
+                      </div>
+                      <div class="kf-muted" style="font-size:11px">{{ durationText(j) }}
+                        <span v-for="s in (j.steps_state || [])" :key="s.index" class="plan-step" :class="'st-' + s.status">{{ s.name }}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="plan-arrow">→</div>
+                  <div class="plan-node">结束</div>
+                </div>
               </div>
             </div>
             <div v-else class="kf-muted" style="padding:6px 0">还没有运行记录，点「手动触发」跑一次</div>
@@ -875,12 +892,24 @@ async function doRun() {
 .hist-row > span { white-space: nowrap; }
 .hist-row:first-child { border-top: none; }
 .run-list { display: flex; flex-direction: column; }
-.run-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px dashed #eef2f7; cursor: pointer; font-size: 12px; }
-.run-row:first-child { border-top: none; }
+.run-block { border-top: 1px dashed #eef2f7; }
+.run-block:first-child { border-top: none; }
+.run-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; cursor: pointer; font-size: 12px; }
 .run-row:hover { background: #f8fafc; }
 .run-wf { font-weight: 600; min-width: 110px; }
-.run-jobs { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
-.run-job { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 8px; background: #f1f5f9; color: #475569; font-size: 11px; }
+.run-plan { display: flex; align-items: stretch; gap: 10px; padding: 4px 0 12px; overflow-x: auto; }
+.plan-node { display: flex; align-items: center; padding: 0 12px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-weight: 600; font-size: 12px; white-space: nowrap; }
+.plan-arrow { display: flex; align-items: center; color: #94a3b8; }
+.plan-jobs { display: flex; gap: 10px; flex: 1; min-width: 0; }
+.plan-job { flex: 1; min-width: 150px; border: 1px solid #e2e8f0; border-left: 3px solid #94a3b8; border-radius: 8px; padding: 8px 10px; cursor: pointer; background: #fff; }
+.plan-job:hover { border-color: #93c5fd; }
+.plan-job.st-succeeded { border-left-color: #16a34a; }
+.plan-job.st-failed { border-left-color: #dc2626; }
+.plan-job.st-running, .plan-job.st-waiting_approval { border-left-color: #2563eb; }
+.plan-job-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-bottom: 4px; font-size: 12px; }
+.plan-step { display: inline-block; padding: 0 5px; margin-left: 4px; border-radius: 6px; background: #f1f5f9; }
+.plan-step.st-succeeded { color: #166534; background: #f0fdf4; }
+.plan-step.st-failed { color: #b91c1c; background: #fef2f2; }
 .hist-head { color: #64748b; font-size: 11px; padding: 2px 0 5px; }
 .hist-id { cursor: pointer; color: #2563eb; } .hist-id:hover { text-decoration: underline; }
 .hist-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

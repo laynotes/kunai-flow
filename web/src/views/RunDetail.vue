@@ -72,6 +72,8 @@ async function refresh() {
   try { await loadRun(); await loadJob() } finally { busy = false }
 }
 onMounted(async () => {
+  const qj = String(route.query.job || '')
+  if (qj) selectedJobId.value = qj
   loading.value = true
   await refresh()
   loading.value = false
