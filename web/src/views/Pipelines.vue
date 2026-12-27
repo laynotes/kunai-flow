@@ -116,9 +116,24 @@ function openBuild(id?: string) { if (id) router.push('/builds?id=' + id) }
 function projectRuns(pid: string) { return runs.value.filter((r: any) => r.project_id === pid).slice(0, 8) }
 function workflowRuns(pl: any) { return runs.value.filter((r: any) => r.pipeline_id === pl.id).slice(0, 5) }
 const runPlanOpen = ref<Record<string, boolean>>({})
-function workflowJobs(pl: any): any[] { return Array.isArray(pl.jobs) ? pl.jobs : [] }
+function rawWorkflowJobs(pl: any): any[] { return Array.isArray(pl.jobs) ? pl.jobs : [] }
+function jobLayerSorter(jobs: any[]) {
+  const byKey = new Map<string, any>(jobs.map((j: any) => [j.key, j]))
+  const memo = new Map<string, number>()
+  const layerOf = (j: any, guard: string[]): number => {
+    if (memo.has(j.key)) return memo.get(j.key)!
+    if (guard.includes(j.key)) return 0
+    const needs: string[] = j.needs || []
+    const vals = needs.map(k => byKey.get(k)).filter(Boolean).map(u => layerOf(u, [...guard, j.key]))
+    const l = vals.length ? 1 + Math.max(...vals) : 0
+    memo.set(j.key, l)
+    return l
+  }
+  return jobs.map((j, i) => ({ j, l: layerOf(j, []), i })).sort((a, b) => a.l - b.l || a.i - b.i).map(x => x.j)
+}
+function workflowJobs(pl: any): any[] { return jobLayerSorter(rawWorkflowJobs(pl)) }
 function previewStages(pl: any): any[][] {
-  const jobs = workflowJobs(pl)
+  const jobs = rawWorkflowJobs(pl)
   if (!jobs.length) return []
   const byKey = new Map<string, any>(jobs.map((j: any) => [j.key, j]))
   const memo = new Map<string, number>()
