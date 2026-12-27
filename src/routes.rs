@@ -651,11 +651,13 @@ async fn retry_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<
     auth.require("member")?;
     let row = sqlx::query("SELECT * FROM build WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
         .ok_or_else(|| AppError::not_found("构建不存在"))?;
-    let from_failed = body.and_then(|b| b.from_failed).unwrap_or(false);
+    let wd = db::col_str(&row, "workdir");
+    let ws_ready = !wd.is_empty() && std::path::Path::new(&wd).is_dir() && std::fs::read_dir(&wd).map(|mut i| i.next().is_some()).unwrap_or(false);
+    // 构建结束会清理工作区：若已清理则退化为全量重跑
+    let from_failed = body.and_then(|b| b.from_failed).unwrap_or(false) && ws_ready;
     let (workdir_override, _) = if from_failed {
         let prev_states: Vec<engine::StepState> = serde_json::from_str(&db::col_str(&row, "steps_state")).unwrap_or_default();
         let prefix: Vec<engine::StepState> = prev_states.into_iter().take_while(|s| s.status == "succeeded").collect();
-        let wd = db::col_str(&row, "workdir");
         let new_id = db::new_id();
         sqlx::query("INSERT INTO build (id, tenant_id, pipeline_id, project_id, commit_sha, branch, status, trigger_by, params_json, parent_build_id, workdir, steps_state, started_at) VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $9, $10, $11, $12)")
             .bind(&new_id).bind(&auth.tenant_id).bind(db::col_str(&row, "pipeline_id")).bind(db::col_str(&row, "project_id"))

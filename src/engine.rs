@@ -630,6 +630,15 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     db::audit(&state.db, &tenant_id, "system", "build.finish", "build", &build_id, if final_status == "succeeded" { "ok" } else { "failed" }, &format!("{final_status} {err_detail}")).await;
     state.cancel.lock().await.remove(&build_id);
 
+    // 构建结束后清理本次本地工作区，避免磁盘堆积（制品已归档到 artifacts；失败重跑会自动退化为全量重跑）
+    let ws_root = state.cfg.data_dir.join("workspaces");
+    if Path::new(&ctx.workdir).starts_with(&ws_root) {
+        match tokio::fs::remove_dir_all(&ctx.workdir).await {
+            Ok(_) => ctx.log("stdout", &format!("已清理构建工作区 {}", ctx.workdir)).await,
+            Err(e) => tracing::warn!("清理构建工作区失败 {}: {e}", ctx.workdir),
+        }
+    }
+
     if final_status == "failed" {
         fire_alerts(&state, &tenant_id, "build.failed", &json!({ "build_id": build_id, "error": err_detail })).await;
     } else if final_status == "succeeded" {
@@ -1123,8 +1132,32 @@ pub fn spawn_deployment(state: Arc<AppState>, deployment_id: String) {
     });
 }
 
+async fn ensure_deploy_workdir(state: &Arc<AppState>, tenant_id: &str, workdir: &str, repo_url: &str, local_dir: &str, git_cred_id: &str, branch: &str, default_branch: &str) -> Result<(), String> {
+    if Path::new(workdir).is_dir() && std::fs::read_dir(workdir).map(|mut i| i.next().is_some()).unwrap_or(false) { return Ok(()); }
+    tokio::fs::create_dir_all(workdir).await.map_err(|e| e.to_string())?;
+    if !repo_url.is_empty() {
+        let b = if branch.is_empty() { default_branch } else { branch };
+        let c = format!("git clone --depth 1 --branch {} -- {}", shell_quote(b), shell_quote(repo_url)) + &format!(" {}", shell_quote(workdir));
+        let mut env = crate::git_auth::plain_git_env();
+        let mut guard = None;
+        if let Ok(tok) = decrypt_credential(state, tenant_id, git_cred_id).await {
+            if let Ok(ap) = crate::git_auth::make_askpass(&tok) { env = ap.env.clone(); guard = Some(ap); }
+        }
+        let out = tokio::time::timeout(Duration::from_secs(180), Command::new("bash").arg("-lc").arg(&c).envs(&env).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前拉取代码超时".to_string())?.map_err(|e| e.to_string())?;
+        drop(guard);
+        if !out.status.success() { return Err(format!("部署前重新拉取代码失败: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())); }
+    } else if !local_dir.is_empty() {
+        let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(workdir));
+        let out = tokio::time::timeout(Duration::from_secs(120), Command::new("bash").arg("-lc").arg(&c).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前同步本地源码超时".to_string())?.map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(format!("部署前同步本地源码失败: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())); }
+    } else {
+        return Err("构建工作区已清理，且项目未配置源码地址，无法重新准备".into());
+    }
+    Ok(())
+}
+
 pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<(), String> {
-    let row = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, e.config_json, p.steps_json, p.target_kind, p.target_server, b.workdir, b.pipeline_id FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN build b ON b.id = d.build_id JOIN pipeline p ON p.id = b.pipeline_id WHERE d.id = $1")
+    let row = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, e.config_json, p.steps_json, p.target_kind, p.target_server, b.workdir, b.pipeline_id, b.branch, pr.repo_url, pr.local_dir, pr.git_cred_id, pr.default_branch FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN build b ON b.id = d.build_id JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE d.id = $1")
         .bind(&dep_id).fetch_one(&state.db).await.map_err(|e| format!("deployment not found: {e}"))?;
     let get_s = |c: &str| db::col_str(&row, c);
     let tenant_id = get_s("tenant_id");
@@ -1134,6 +1167,11 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
         .or_else(|| { let s = get_s("target_server"); if s.is_empty() { None } else { Some(s) } });
     let steps: Vec<Step> = serde_json::from_str(&get_s("steps_json")).unwrap_or_default();
     let workdir = get_s("workdir");
+    let repo_url = get_s("repo_url");
+    let local_dir = get_s("local_dir");
+    let git_cred_id = get_s("git_cred_id");
+    let branch = get_s("branch");
+    let default_branch = get_s("default_branch");
     let base_url = env_cfg.get("base_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let deploy_services: Vec<String> = env_cfg.get("services").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
 
@@ -1146,6 +1184,9 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
     };
 
     let run: Result<Value, String> = async {
+        if ctx.target_kind != "remote" {
+            ensure_deploy_workdir(&state, &tenant_id, &workdir, &repo_url, &local_dir, &git_cred_id, &branch, &default_branch).await?;
+        }
         let mut deploy_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "remote_action" || s.kind == "deploy").collect();
         if deploy_steps.is_empty() {
             deploy_steps = steps.iter().filter(|s| s.kind == "shell" && s.name.to_lowercase().contains("deploy")).collect();
