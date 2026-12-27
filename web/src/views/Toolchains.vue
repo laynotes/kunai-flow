@@ -41,6 +41,8 @@ const serverInstalls = ref<Record<string, any[]>>({})
 const serverProbeLoading = ref<Record<string, boolean>>({})
 const serverProbeError = ref<Record<string, string>>({})
 const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ssh'))
+const selectedTarget = ref('local')
+const selectedServer = computed(() => sshServers.value.find((s: any) => s.id === selectedTarget.value) || null)
 const allToolMeta = computed(() => [...TOOL_META, ...customTypes.value.map((ct: any) => ({ key: ct.key, label: ct.label, note: ct.key }))])
 function installsOf(srvId: string, tool: string) { return (serverInstalls.value[srvId] || []).filter((i: any) => i.tool === tool) }
 async function probeServer(srv: any) {
@@ -176,63 +178,77 @@ onMounted(load)
       </div>
     </div>
 
-    <n-card size="small" style="margin-bottom:14px">
-      <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
-      <template #header-extra><n-button size="tiny" text type="primary" @click="load">重新探测</n-button></template>
-      <div class="tc-grid">
-        <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
-          <div class="tc-label">
-            <b>{{ t.label }}</b>
-            <span class="kf-muted">{{ t.note }}</span>
+    <div class="env-layout" style="margin-bottom:14px">
+      <aside class="env-side">
+        <div class="env-side-hd"><b>工具链目录</b><span class="kf-muted" style="font-size:11px">本机 + 服务器</span></div>
+        <div class="env-side-list">
+          <div class="env-item" :class="{ active: selectedTarget === 'local' }" @click="selectedTarget = 'local'">
+            <span class="dot ok"></span>
+            <span class="env-name">本机</span>
+            <span class="mini">{{ installs.length }} 个版本</span>
           </div>
-          <div class="tc-list">
-            <div v-for="inst in installsByTool[t.key]" :key="inst.id || inst.path" class="tc-item">
-              <n-tag size="small" :bordered="false" :type="inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
-              <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
-              <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
-              <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
-            </div>
-            <div v-if="!installsByTool[t.key].length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
-            <div v-if="addingTool === t.key" class="tc-add-form">
-              <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home" @keydown.enter="submitAdd" />
-              <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
-              <n-button size="small" @click="cancelAdd">取消</n-button>
-            </div>
+          <div class="env-group">服务器</div>
+          <div v-for="srv in sshServers" :key="srv.id" class="env-item" :class="{ active: selectedTarget === srv.id }" @click="selectedTarget = srv.id">
+            <span class="dot" :class="serverProbeError[srv.id] ? 'bad' : serverInstalls[srv.id] ? 'ok' : 'wait'"></span>
+            <span class="env-name">{{ srv.name }}</span>
+            <span class="mini">{{ srv.protocol.toUpperCase() }}</span>
           </div>
-          <div>
-            <n-button size="tiny" :disabled="addingTool === t.key" @click="startAdd(t.key)">+ 自定义路径</n-button>
-          </div>
+          <div v-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH / SFTP 服务器</div>
         </div>
-      </div>
-      <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
-    </n-card>
-
-    <n-card size="small" style="margin-bottom:14px">
-      <template #header><div class="kf-flex"><b>服务器工具链（SSH 探测）</b><n-tag size="tiny" :bordered="false" type="info">在已添加的 SSH 服务器上探测</n-tag></div></template>
-      <template #header-extra><n-button size="tiny" text type="primary" @click="probeAllServers">全部重新探测</n-button></template>
-      <div v-if="!sshServers.length" class="kf-muted">还没有 SSH / SFTP 服务器，可到「服务器管理」添加。</div>
-      <div v-for="srv in sshServers" :key="srv.id" class="srv-block">
-        <div class="kf-flex" style="justify-content:space-between">
-          <div><b>{{ srv.name }}</b> <span class="kf-muted kf-mono">{{ srv.host }}:{{ srv.port }}</span></div>
-          <n-button size="tiny" text type="primary" :loading="serverProbeLoading[srv.id]" @click="probeServer(srv)">重新探测</n-button>
-        </div>
-        <div v-if="serverProbeLoading[srv.id] && !serverInstalls[srv.id]" class="kf-muted" style="margin-top:6px">探测中…</div>
-        <div v-else-if="serverProbeError[srv.id]" class="kf-muted" style="color:#dc2626;margin-top:6px">{{ serverProbeError[srv.id] }}</div>
-        <div v-else class="tc-grid" style="margin-top:6px">
-          <div v-for="t in allToolMeta" :key="t.key" class="tc-row">
-            <div class="tc-label"><b>{{ t.label }}</b><span class="kf-muted">{{ t.key }}</span></div>
-            <div class="tc-list">
-              <div v-for="inst in installsOf(srv.id, t.key)" :key="inst.path + inst.version" class="tc-item">
-                <n-tag size="small" :bordered="false" type="info">{{ inst.version }}</n-tag>
-                <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+      </aside>
+      <section class="env-detail">
+        <n-card v-if="selectedTarget === 'local'" size="small">
+          <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
+          <template #header-extra><n-button size="tiny" text type="primary" @click="load">重新探测</n-button></template>
+          <div class="tc-grid">
+            <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
+              <div class="tc-label">
+                <b>{{ t.label }}</b>
+                <span class="kf-muted">{{ t.note }}</span>
               </div>
-              <div v-if="!installsOf(srv.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到</div>
+              <div class="tc-list">
+                <div v-for="inst in installsByTool[t.key]" :key="inst.id || inst.path" class="tc-item">
+                  <n-tag size="small" :bordered="false" :type="inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
+                  <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+                  <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
+                  <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
+                </div>
+                <div v-if="!installsByTool[t.key].length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
+                <div v-if="addingTool === t.key" class="tc-add-form">
+                  <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home" @keydown.enter="submitAdd" />
+                  <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+                  <n-button size="small" @click="cancelAdd">取消</n-button>
+                </div>
+              </div>
+              <div>
+                <n-button size="tiny" :disabled="addingTool === t.key" @click="startAdd(t.key)">+ 自定义路径</n-button>
+              </div>
             </div>
-            <div></div>
           </div>
-        </div>
-      </div>
-    </n-card>
+          <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
+        </n-card>
+        <n-card v-else-if="selectedServer" size="small">
+          <template #header><div class="kf-flex"><b>{{ selectedServer.name }}</b><span class="kf-muted kf-mono">{{ selectedServer.host }}:{{ selectedServer.port }}</span></div></template>
+          <template #header-extra><n-button size="tiny" text type="primary" :loading="serverProbeLoading[selectedServer.id]" @click="probeServer(selectedServer)">重新探测</n-button></template>
+          <div v-if="serverProbeLoading[selectedServer.id] && !serverInstalls[selectedServer.id]" class="kf-muted">探测中…</div>
+          <div v-else-if="serverProbeError[selectedServer.id]" class="kf-muted" style="color:#dc2626">{{ serverProbeError[selectedServer.id] }}</div>
+          <div v-else class="tc-grid">
+            <div v-for="t in allToolMeta" :key="t.key" class="tc-row">
+              <div class="tc-label"><b>{{ t.label }}</b><span class="kf-muted">{{ t.key }}</span></div>
+              <div class="tc-list">
+                <div v-for="inst in installsOf(selectedServer.id, t.key)" :key="inst.path + inst.version" class="tc-item">
+                  <n-tag size="small" :bordered="false" type="info">{{ inst.version }}</n-tag>
+                  <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+                </div>
+                <div v-if="!installsOf(selectedServer.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到</div>
+              </div>
+              <div></div>
+            </div>
+          </div>
+        </n-card>
+        <n-empty v-else description="从左侧选择本机或服务器" style="margin:40px 0" />
+      </section>
+    </div>
 
     <n-card size="small" style="margin-bottom:14px">
       <template #header><div class="kf-flex"><b>自定义插件类型</b><n-tag size="tiny" :bordered="false" type="info">任意命令行工具</n-tag></div></template>
@@ -365,4 +381,18 @@ onMounted(load)
 .tc-add-form { display: flex; gap: 6px; align-items: center; }
 .srv-block { padding: 8px 0; border-top: 1px dashed #eef2f7; }
 .srv-block:first-of-type { border-top: none; }
+.env-layout { display: flex; gap: 14px; align-items: flex-start; }
+.env-side { width: 220px; flex: 0 0 220px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; }
+.env-side-hd { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 2px; }
+.env-side-list { padding: 8px; }
+.env-item { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 7px; cursor: pointer; font-size: 13px; }
+.env-item:hover { background: #f1f5f9; }
+.env-item.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+.env-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.env-group { font-size: 11px; color: #64748b; padding: 8px 9px 4px; }
+.mini { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #f1f5f9; color: #64748b; font-weight: 500; }
+.dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #cbd5e1; }
+.dot.ok { background: #16a34a; } .dot.bad { background: #dc2626; } .dot.wait { background: #f59e0b; }
+.env-detail { flex: 1; min-width: 0; }
+@media (max-width: 1000px) { .env-layout { flex-direction: column; } .env-side { width: 100%; flex-basis: auto; } }
 </style>
