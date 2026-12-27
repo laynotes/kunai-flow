@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api'
 import { toLocal } from '@/time'
@@ -19,6 +19,24 @@ const statusType: Record<string, any> = { queued: 'info', running: 'primary', su
 
 const runId = computed(() => String(route.params.id || ''))
 const selectedJob = computed(() => (run.value?.jobs || []).find((j: any) => j.id === selectedJobId.value))
+const jobLayers = computed(() => {
+  const jobs: any[] = run.value?.jobs || []
+  if (!jobs.length) return []
+  const byKey = new Map<string, any>(jobs.map((j: any) => [j.job_key, j]))
+  const memo = new Map<string, number>()
+  const layerOf = (j: any, guard: string[]): number => {
+    if (memo.has(j.job_key)) return memo.get(j.job_key)!
+    if (guard.includes(j.job_key)) return 0
+    const needs: string[] = j.needs || []
+    const vals = needs.map(k => byKey.get(k)).filter(Boolean).map(u => layerOf(u, [...guard, j.job_key]))
+    const l = vals.length ? 1 + Math.max(...vals) : 0
+    memo.set(j.job_key, l)
+    return l
+  }
+  const groups = new Map<number, any[]>()
+  for (const j of jobs) { const l = layerOf(j, []); if (!groups.has(l)) groups.set(l, []); groups.get(l)!.push(j) }
+  return [...groups.keys()].sort((a, b) => a - b).map(k => groups.get(k)!)
+})
 
 function jobDuration(j: any) {
   if (!j.started_at || !j.finished_at) return j.status === 'running' ? '进行中…' : '—'
@@ -71,6 +89,13 @@ async function refresh() {
   busy = true
   try { await loadRun(); await loadJob() } finally { busy = false }
 }
+watch(runId, (v, old) => {
+  if (!v || v === old) return
+  selectedJobId.value = ''
+  jobDetail.value = null; jobLogs.value = []
+  refresh()
+})
+
 onMounted(async () => {
   const qj = String(route.query.job || '')
   if (qj) selectedJobId.value = qj
@@ -107,8 +132,11 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
         <div class="chain">
           <div class="chain-node">开始</div>
           <div class="chain-arrow">→</div>
-          <div class="chain-jobs">
-            <div v-for="j in run.jobs" :key="j.id" class="chain-job" :class="[{ active: selectedJobId === j.id }, 'st-' + j.status]" @click="selectJob(j)">
+          <div class="chain-stages">
+            <template v-for="(layer, li) in jobLayers" :key="li">
+              <div v-if="li > 0" class="chain-arrow">→</div>
+              <div class="chain-layer">
+                <div v-for="j in layer" :key="j.id" class="chain-job" :class="[{ active: selectedJobId === j.id }, 'st-' + j.status]" @click="selectJob(j)">
               <div class="cj-name">{{ j.job_name || j.job_key || 'job' }}</div>
               <div class="kf-flex" style="gap:6px">
                 <n-tag size="tiny" :bordered="false" :type="statusType[j.status] || 'info'">{{ statusText[j.status] || j.status }}</n-tag>
@@ -116,6 +144,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
               </div>
               <div class="kf-muted" style="font-size:11px">已完成 {{ jobSteps(j) }} 步</div>
             </div>
+              </div>
+            </template>
           </div>
           <div class="chain-arrow">→</div>
           <div class="chain-node">结束</div>
@@ -144,10 +174,11 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 </template>
 
 <style scoped>
-.chain { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 12px; }
+.chain { display: flex; align-items: center; gap: 12px; overflow-x: auto; }
 .chain-node { padding: 8px 14px; border-radius: 8px; background: #f1f5f9; font-weight: 600; font-size: 12px; border: 1px solid #e2e8f0; }
 .chain-arrow { color: #94a3b8; }
-.chain-jobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; min-width: 0; }
+.chain-stages { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; }
+.chain-layer { display: flex; flex-direction: column; gap: 10px; flex: 1; min-width: 180px; }
 .chain-job { min-width: 0; border: 1px solid #e2e8f0; border-left: 3px solid #94a3b8; border-radius: 8px; padding: 8px 10px; cursor: pointer; background: #fff; display: flex; flex-direction: column; gap: 4px; }
 .chain-job:hover { border-color: #93c5fd; }
 .chain-job.active { box-shadow: 0 0 0 2px #bfdbfe; border-color: #2563eb; }

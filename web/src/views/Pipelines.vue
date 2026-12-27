@@ -117,6 +117,24 @@ function projectRuns(pid: string) { return runs.value.filter((r: any) => r.proje
 function workflowRuns(pl: any) { return runs.value.filter((r: any) => r.pipeline_id === pl.id).slice(0, 5) }
 const runPlanOpen = ref<Record<string, boolean>>({})
 function workflowJobs(pl: any): any[] { return Array.isArray(pl.jobs) ? pl.jobs : [] }
+function previewStages(pl: any): any[][] {
+  const jobs = workflowJobs(pl)
+  if (!jobs.length) return []
+  const byKey = new Map<string, any>(jobs.map((j: any) => [j.key, j]))
+  const memo = new Map<string, number>()
+  const layerOf = (j: any, guard: string[]): number => {
+    if (memo.has(j.key)) return memo.get(j.key)!
+    if (guard.includes(j.key)) return 0
+    const needs: string[] = j.needs || []
+    const vals = needs.map(k => byKey.get(k)).filter(Boolean).map(u => layerOf(u, [...guard, j.key]))
+    const l = vals.length ? 1 + Math.max(...vals) : 0
+    memo.set(j.key, l)
+    return l
+  }
+  const groups = new Map<number, any[]>()
+  for (const j of jobs) { const l = layerOf(j, []); if (!groups.has(l)) groups.set(l, []); groups.get(l)!.push(j) }
+  return [...groups.keys()].sort((a, b) => a - b).map(k => groups.get(k)!)
+}
 const collapsedWf = ref<string[]>([])
 function isWfCollapsed(id: string) { return collapsedWf.value.includes(id) }
 function toggleWfCollapse(id: string) { collapsedWf.value = isWfCollapsed(id) ? collapsedWf.value.filter(x => x !== id) : [...collapsedWf.value, id] }
@@ -744,8 +762,11 @@ async function doRun() {
             <div v-if="workflowJobs(selectedWorkflow).length > 1" class="pp-chain">
               <div class="pp-node">开始</div>
               <div class="pp-arrow">→</div>
-              <div class="pp-branches">
-                <div v-for="j in workflowJobs(selectedWorkflow)" :key="j.key" class="pp-branch">
+              <div class="pp-stages">
+                <template v-for="(stage, si) in previewStages(selectedWorkflow)" :key="si">
+                  <div v-if="si > 0" class="pp-arrow">→</div>
+                  <div class="pp-stage">
+                    <div v-for="j in stage" :key="j.key" class="pp-branch">
                   <div class="pp-job-tag">
                     <div class="pp-job-title">{{ j.name }}</div>
                     <n-tag size="tiny" :bordered="false" type="info">{{ j.target === 'ssh' ? ('SSH · ' + (j.server || '')) : j.target === 'docker' ? 'Docker' : '本机' }}</n-tag>
@@ -762,6 +783,8 @@ async function doRun() {
                     <div v-if="!(j.steps || []).length" class="kf-muted" style="font-size:11px">暂无步骤</div>
                   </div>
                 </div>
+                  </div>
+                </template>
               </div>
               <div class="pp-arrow">→</div>
               <div class="pp-node">结束</div>
@@ -993,7 +1016,8 @@ async function doRun() {
 .pp-chain { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px; }
 .pp-node { padding: 8px 12px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-weight: 600; font-size: 12px; white-space: nowrap; }
 .pp-arrow { color: #94a3b8; }
-.pp-branches { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.pp-stages { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-x: auto; }
+.pp-stage { display: flex; flex-direction: column; gap: 8px; min-width: 260px; }
 .pp-branch { display: flex; align-items: center; gap: 10px; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 8px; background: #f8fafc; min-width: 0; }
 .pp-job-tag { flex: 0 0 135px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .pp-job-title { font-weight: 600; }

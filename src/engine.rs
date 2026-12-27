@@ -461,7 +461,11 @@ pub async fn recover_interrupted_builds(state: Arc<AppState>) {
         let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) SELECT $1, b.tenant_id, b.id, COALESCE((SELECT MAX(seq) FROM build_log WHERE build_id = b.id), 0) + 1, $2, 'stdout', '服务重启，自动恢复被中断的构建（已成功步骤不重跑）' FROM build b WHERE b.id = $3")
             .bind(db::new_id()).bind(db::now_ts()).bind(&id).execute(&state.db).await;
         spawn_build(state.clone(), id);
+    }    // 恢复未结束 run 的调度循环
+    if let Ok(runs) = sqlx::query("SELECT id FROM workflow_run WHERE status NOT IN ('succeeded','failed','canceled')").fetch_all(&state.db).await {
+        for r in &runs { spawn_run_scheduler(state.clone(), db::col_str(r, "id")); }
     }
+
 }
 
 pub async fn create_build(
@@ -493,7 +497,7 @@ pub async fn create_job_build(
     let id = create_build(state, tenant_id, pipeline_id, project_id, branch, commit_sha, trigger_by, params, None, None, 0).await?;
     let jd = json!({
         "steps": job.steps, "toolchain": job.toolchain, "env": job.env, "artifacts": job.artifacts,
-        "target_kind": target_kind, "target_server": target_server
+        "target_kind": target_kind, "target_server": target_server, "needs": job.needs
     });
     sqlx::query("UPDATE build SET run_id = $1, job_key = $2, job_name = $3, job_def_json = $4, target_kind_snap = $5 WHERE id = $6")
         .bind(run_id).bind(&job.key).bind(&job.name).bind(jd.to_string()).bind(target_kind).bind(&id)
@@ -518,6 +522,54 @@ pub async fn refresh_run_status(state: &Arc<AppState>, run_id: &str) {
     let status = if running { "running" } else if failed { "failed" } else if canceled { "canceled" } else { "succeeded" };
     sqlx::query("UPDATE workflow_run SET status = $1, finished_at = CASE WHEN $1 = 'running' THEN finished_at ELSE $2 END WHERE id = $3")
         .bind(status).bind(db::now_ts()).bind(run_id).execute(&state.db).await.ok();
+}
+
+/// 按 `needs` 依赖调度 run 下的 job：全部上游成功才启动；上游失败则跳过下游；run 状态自动聚合
+pub fn spawn_run_scheduler(state: Arc<AppState>, run_id: String) {
+    tokio::spawn(async move { run_scheduler_loop(state, run_id).await; });
+}
+
+async fn run_scheduler_loop(state: Arc<AppState>, run_id: String) {
+    let mut started: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let rows = sqlx::query("SELECT id, job_key, status, job_def_json FROM build WHERE run_id = $1")
+            .bind(&run_id).fetch_all(&state.db).await.unwrap_or_default();
+        if rows.is_empty() { return; }
+        let status_of = |key: &str| -> String {
+            rows.iter().find(|r| db::col_str(r, "job_key") == key).map(|r| db::col_str(r, "status")).unwrap_or_default()
+        };
+        let mut all_terminal = true;
+        for r in &rows {
+            let id = db::col_str(r, "id");
+            let mut st = db::col_str(r, "status");
+            if st == "queued" && !started.contains(&id) {
+                let jd: Value = serde_json::from_str(&db::col_str(r, "job_def_json")).unwrap_or(json!({}));
+                let needs: Vec<String> = serde_json::from_value(jd.get("needs").cloned().unwrap_or(json!([]))).unwrap_or_default();
+                let mut upstream_failed = false;
+                let mut all_ok = true;
+                for n in &needs {
+                    let up = status_of(n);
+                    if up == "failed" || up == "canceled" || up == "skipped" { upstream_failed = true; all_ok = false; }
+                    else if up != "succeeded" && up != "warning" { all_ok = false; }
+                }
+                if upstream_failed {
+                    sqlx::query("UPDATE build SET status = 'skipped', finished_at = $1 WHERE id = $2 AND status = 'queued'")
+                        .bind(db::now_ts()).bind(&id).execute(&state.db).await.ok();
+                    let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) SELECT $1, b.tenant_id, b.id, COALESCE((SELECT MAX(seq) FROM build_log WHERE build_id = b.id), 0) + 1, $2, 'stdout', $3 FROM build b WHERE b.id = $4")
+                        .bind(db::new_id()).bind(db::now_ts()).bind("上游任务失败/被取消，本任务跳过执行").bind(&id).execute(&state.db).await;
+                    st = "skipped".into();
+                } else if all_ok {
+                    started.insert(id.clone());
+                    spawn_build(state.clone(), id.clone());
+                }
+            }
+            let is_final = matches!(st.as_str(), "succeeded" | "failed" | "canceled" | "warning" | "skipped");
+            if !is_final { all_terminal = false; }
+        }
+        refresh_run_status(&state, &run_id).await;
+        if all_terminal { return; }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), String> {

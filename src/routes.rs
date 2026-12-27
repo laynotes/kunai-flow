@@ -485,7 +485,7 @@ async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path
             toolchain: serde_json::from_str(&db::col_str(&row, "toolchain_json")).unwrap_or(json!({})),
             env: serde_json::from_str(&db::col_str(&row, "env_json")).unwrap_or(json!({})),
             artifacts: serde_json::from_str(&db::col_str(&row, "artifacts_json")).unwrap_or(json!([])),
-            target: db::col_str(&row, "target_kind"), server: db::col_str(&row, "target_server"),
+            target: db::col_str(&row, "target_kind"), server: db::col_str(&row, "target_server"), needs: Vec::new(),
         }]
     };
     if jobs.is_empty() { return Err(AppError::bad("工作流没有定义任何 job")); }
@@ -511,9 +511,9 @@ async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path
         if !["local", "docker", "ssh"].contains(&tk.as_str()) { return Err(AppError::bad(format!("不支持的 target: {tk}"))); }
         if tk == "ssh" && ts.is_empty() { return Err(AppError::bad(format!("job「{}」target 为 ssh 但未指定 server", job.name))); }
         let bid = engine::create_job_build(&s, &auth.tenant_id, &id, &project_id, &branch, &commit_sha, &auth.actor(), &params, &run_id, job, &tk, &ts).await?;
-        engine::spawn_build(s.clone(), bid.clone());
         build_ids.push(bid);
     }
+    engine::spawn_run_scheduler(s.clone(), run_id.clone());
     Ok(Json(json!({ "run_id": run_id, "build_id": build_ids.first().cloned().unwrap_or_default(), "build_ids": build_ids })))
 }
 
@@ -619,7 +619,7 @@ async fn webhook_git(State(s): State<Arc<AppState>>, Path(project_id): Path<Stri
 
 async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
     let id = db::col_str(r, "id");
-    let jrows = sqlx::query("SELECT id, job_key, job_name, status, started_at, finished_at, steps_state FROM build WHERE run_id = $1 ORDER BY started_at, job_key")
+    let jrows = sqlx::query("SELECT id, job_key, job_name, status, started_at, finished_at, steps_state, job_def_json FROM build WHERE run_id = $1 ORDER BY started_at, job_key")
         .bind(&id).fetch_all(&s.db).await.unwrap_or_default();
     let mut jobs = Vec::new();
     let (mut running, mut failed, mut canceled) = (false, false, false);
@@ -630,6 +630,7 @@ async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
         jobs.push(json!({
             "id": db::col_str(jr, "id"), "job_key": db::col_str(jr, "job_key"), "job_name": db::col_str(jr, "job_name"),
             "status": st, "started_at": db::col_str(jr, "started_at"), "finished_at": db::col_str(jr, "finished_at"),
+            "needs": serde_json::from_str::<Value>(&db::col_str(jr, "job_def_json")).ok().and_then(|v| v.get("needs").cloned()).unwrap_or(json!([])),
             "steps_state": steps_state
         }));
     }

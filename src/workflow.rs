@@ -160,6 +160,8 @@ pub struct WorkflowJob {
     pub artifacts: Value,
     pub target: String,
     pub server: String,
+    #[serde(default)]
+    pub needs: Vec<String>,
 }
 
 fn matrix_sub_str(s: &str, vars: &[(String, String)]) -> String {
@@ -204,8 +206,17 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
         if !jobs.is_empty() {
             let single = jobs.len() == 1;
             let mut out: Vec<WorkflowJob> = Vec::new();
+            let mut base_deps: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            let mut expanded_by_base: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
             for (jk, jv) in jobs {
                 let j = jv.as_object().ok_or_else(|| format!("job「{jk}」必须是对象"))?;
+                let deps: Vec<String> = match j.get("needs") {
+                    Some(Value::Array(a)) => a.iter().filter_map(yaml_as_str).collect(),
+                    Some(v) => yaml_as_str(v).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                base_deps.insert(jk.clone(), deps);
+                expanded_by_base.insert(jk.clone(), Vec::new());
                 let base_steps = j.get("steps").cloned().ok_or_else(|| format!("job「{jk}」缺少 steps 数组"))?;
                 let job_name = j.get("name").and_then(yaml_as_str)
                     .or_else(|| if single { obj.get("name").and_then(yaml_as_str) } else { None })
@@ -288,12 +299,25 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
                     let key = if has_matrix {
                         format!("{}[{}]", jk, vars.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>().join(","))
                     } else { jk.clone() };
+                    expanded_by_base.entry(jk.clone()).or_default().push(key.clone());
                     out.push(WorkflowJob {
                         key, job_key: jk.clone(), name,
                         steps: steps_sub.as_array().cloned().unwrap_or_default(),
                         toolchain: toolchain.clone(), env: env.clone(), artifacts: artifacts.clone(),
-                        target: get_t("target", combo), server: get_t("server", combo),
+                        target: get_t("target", combo), server: get_t("server", combo), needs: Vec::new(),
                     });
+                }
+            }
+            // 将 base job 的 needs 展开到所有实例 key
+            for job in &mut out {
+                if let Some(raw) = base_deps.get(&job.job_key) {
+                    let mut ex: Vec<String> = Vec::new();
+                    for n in raw {
+                        if let Some(keys) = expanded_by_base.get(n) {
+                            for k in keys { if !ex.contains(k) { ex.push(k.clone()); } }
+                        } else if !ex.contains(n) { ex.push(n.clone()); }
+                    }
+                    job.needs = ex;
                 }
             }
             return Ok(out);
@@ -311,6 +335,7 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
         artifacts: spec.get("artifacts").cloned().unwrap_or(json!([])),
         target: obj.get("target").and_then(yaml_as_str).unwrap_or_default(),
         server: obj.get("server").and_then(yaml_as_str).unwrap_or_default(),
+        needs: Vec::new(),
     }])
 }
 
@@ -498,6 +523,35 @@ jobs:
         assert_eq!(jobs[2].name, "编译 · macos");
         assert_eq!(jobs[3].key, "lint");
         assert_eq!(jobs[3].name, "lint");
+    }
+
+    #[test]
+    fn job_needs_expand_to_matrix_instance_keys() {
+        let y = r#"jobs:
+  prepare:
+    steps:
+      - { name: pre, run: echo pre }
+  build:
+    needs: [prepare]
+    strategy:
+      matrix:
+        os: [linux, macos]
+    steps:
+      - name: b
+        run: "echo ${{ matrix.os }}"
+  approve:
+    needs: [build]
+    steps:
+      - { name: ok, uses: kunai/approval }
+"#;
+        let jobs = yaml_to_workflow_jobs(y).unwrap();
+        let find = |k: &str| jobs.iter().find(|j| j.key == k).unwrap();
+        assert!(find("prepare").needs.is_empty());
+        assert_eq!(find("build[linux]").needs, vec!["prepare".to_string()]);
+        assert_eq!(find("build[linux]").steps[0]["cmd"], "echo linux");
+        let approve_needs = &find("approve").needs;
+        assert_eq!(approve_needs.len(), 2);
+        assert!(approve_needs.contains(&"build[linux]".to_string()) && approve_needs.contains(&"build[macos]".to_string()));
     }
 
     #[test]
