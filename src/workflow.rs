@@ -339,6 +339,39 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
     }])
 }
 
+/// 将多条 job 定义（含 key/needs/target/server/toolchain/env/artifacts/steps）序列化为 GitHub 风格 YAML
+pub fn jobs_to_yaml(name: &str, jobs: &[Value]) -> Result<String, String> {
+    let mut jobs_map = Map::new();
+    for (idx, j) in jobs.iter().enumerate() {
+        let key = j.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .map(|s| s.to_string()).unwrap_or_else(|| format!("job-{}", idx + 1));
+        let single = json!({
+            "name": j.get("name").and_then(|v| v.as_str()).unwrap_or(&key),
+            "steps": j.get("steps").cloned().unwrap_or(json!([])),
+            "toolchain": j.get("toolchain").cloned().unwrap_or(json!({})),
+            "env": j.get("env").cloned().unwrap_or(json!({})),
+            "artifacts": j.get("artifacts").cloned().unwrap_or(json!([])),
+            "target": j.get("target").and_then(|v| v.as_str()).unwrap_or("local")
+        });
+        let y = spec_to_yaml(&single)?;
+        let yv: serde_yaml::Value = serde_yaml::from_str(&y).map_err(|e| e.to_string())?;
+        let vj: Value = serde_json::to_value(yv).map_err(|e| e.to_string())?;
+        let steps_y = vj.get("jobs").and_then(|m| m.get("workflow")).and_then(|w| w.get("steps")).cloned().unwrap_or(json!([]));
+        let mut jm = Map::new();
+        jm.insert("name".into(), json!(j.get("name").and_then(|v| v.as_str()).unwrap_or(&key)));
+        if let Some(t) = j.get("target").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { jm.insert("target".into(), json!(t)); }
+        if let Some(sv) = j.get("server").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { jm.insert("server".into(), json!(sv)); }
+        if let Some(needs) = j.get("needs").and_then(|n| n.as_array()).filter(|a| !a.is_empty()) { jm.insert("needs".into(), Value::Array(needs.clone())); }
+        if let Some(tc) = j.get("toolchain").and_then(|t| t.as_object()).filter(|m| !m.is_empty()) { jm.insert("toolchain".into(), Value::Object(tc.clone())); }
+        if let Some(env) = j.get("env").and_then(|t| t.as_object()).filter(|m| !m.is_empty()) { jm.insert("env".into(), Value::Object(env.clone())); }
+        if let Some(arts) = j.get("artifacts").and_then(|a| a.as_array()).filter(|a| !a.is_empty()) { jm.insert("artifacts".into(), Value::Array(arts.clone())); }
+        jm.insert("steps".into(), steps_y);
+        jobs_map.insert(key, Value::Object(jm));
+    }
+    let doc = json!({ "name": if name.trim().is_empty() { "workflow" } else { name }, "jobs": Value::Object(jobs_map) });
+    serde_yaml::to_string(&doc).map_err(|e| format!("YAML 序列化失败: {e}"))
+}
+
 /// 内部工作流规格转 GitHub Actions 风格 YAML
 pub fn spec_to_yaml(spec: &Value) -> Result<String, String> {
     let name = spec.get("name").and_then(|v| v.as_str()).unwrap_or("kunai-flow workflow");

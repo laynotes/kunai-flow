@@ -580,14 +580,36 @@ async function switchMode(next: 'canvas' | 'yaml') {
     }
     yamlEditor?.setValue(yamlText.value)
     setTimeout(() => yamlEditor?.layout(), 50)
+    setTimeout(() => yamlEditor?.layout(), 200)
+    setTimeout(() => yamlEditor?.layout(), 500)
   } else {
     const ok = await applyYaml(false)
     if (ok) mode.value = 'canvas'
   }
 }
 
-async function refreshYaml() {
+async function refreshYaml(forceGenerate = false) {
   try {
+    if (jobDefs.value.length > 1) {
+      // 默认展示仓库工作流原文（多 job / needs / matrix 结构），点「从画布生成」时由当前编辑结果生成
+      if (!forceGenerate && editId.value && form.repo_workflow_path.trim()) {
+        const r = await api.get(`/pipelines/${editId.value}/workflow-yaml`)
+        yamlText.value = r.content || ''
+        yamlErrorList.value = []
+        yamlEditor?.setValue(yamlText.value)
+        return
+      }
+      const jobs = jobDefs.value.map((j: any, i: number) => ({
+        ...j, key: j.key || j.job_key || ('job-' + (i + 1)),
+        steps: toBackendSteps(jobModels.value[i] || [])
+      }))
+      if (expandedJob.value !== null) { jobs[expandedJob.value] = { ...jobs[expandedJob.value], steps: toBackendSteps(steps.value) } }
+      const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs })
+      yamlText.value = r.yaml
+      yamlErrorList.value = []
+      yamlEditor?.setValue(r.yaml)
+      return
+    }
     const r = await api.post('/workflows/json-to-yaml', {
       name: form.name || 'workflow', steps: toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, target: form.target
     })
@@ -598,6 +620,28 @@ async function refreshYaml() {
 
 async function applyYaml(showTip = true): Promise<boolean> {
   yamlError.value = ''; yamlErrorList.value = []
+  if (jobDefs.value.length > 1 || /^jobs\s*:/m.test(yamlText.value)) {
+    try {
+      const r = await api.post('/workflows/yaml-to-jobs', { yaml: yamlText.value })
+      const jobs = r.jobs || []
+      if (!jobs.length) { message.error('YAML 中未解析出 jobs'); return false }
+      jobDefs.value = jobs
+      jobModels.value = jobs.map((j: any) => autoLayout(fromBackendSteps(j.steps || [])))
+      planMode.value = jobDefs.value.length > 1
+      expandedJob.value = null; activeJobIdx.value = 0
+      steps.value = jobModels.value[0] || []
+      selectedNodeId.value = ''
+      mode.value = 'canvas'
+      if (planMode.value) { syncPlanFlow(); fitPlanSoon() } else {
+        steps.value = autoLayout(fromBackendSteps(jobs[0].steps || []))
+        syncFlow()
+        nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+      }
+      dirty.value = true
+      if (showTip) message.success(`YAML 已应用到画布（${jobDefs.value.length} 个任务分支）`)
+      return true
+    } catch (e) { yamlError.value = errMsg(e); yamlErrorList.value = [errMsg(e)]; yamlEditor?.setErrors([errMsg(e)]); message.error(errMsg(e)); return false }
+  }
   try {
     const r = await api.post('/workflows/yaml-to-json', { yaml: yamlText.value })
     const oldPos = new Map(steps.value.map(s => [s.id, s.position]))
@@ -1060,6 +1104,7 @@ function insertSnippetExample() {
           <n-divider>支持的 GitHub 风格字段</n-divider>
           <div class="kf-muted yaml-help">
             <p><code>jobs.&lt;名&gt;.steps</code>（也兼容顶层 steps）中的每一步支持：</p>
+            <p>job 级字段：<code>needs</code>（依赖其它 job，控制先后/并行）、<code>strategy.matrix</code>（展开多个并行 job）、<code>target</code>（local/docker/ssh）、<code>server</code>（服务器名或 ID）、<code>toolchain</code> / <code>env</code> / <code>artifacts</code>。上传步骤可用 <code>uses: kunai/upload</code>。</p>
             <ul>
               <li><code>run: 命令</code> 或 <code>uses: deploy/health-check/api-test/ai-test/remote-action/approval</code></li>
               <li><code>with:</code> 传参（如 health-check 的 url）</li>
@@ -1181,7 +1226,7 @@ function insertSnippetExample() {
 .canvas-hint { position: absolute; top: 54px; left: 14px; background: rgba(255,255,255,.9); border: 1px solid #e2e8f0; border-radius: 6px; padding: 4px 10px; font-size: 11px; color: #64748b; pointer-events: none; z-index: 5; }
 .props-panel { width: 380px; flex-shrink: 0; background: #fff; border-left: 1px solid #e2e8f0; overflow-y: auto; padding: 14px 16px; }
 .panel-hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; font-size: 14px; }
-.monaco-wrap { flex: 1; min-width: 0; padding: 0; }
+.monaco-wrap { flex: 1; min-width: 0; padding: 0; background: #1e1e1e; }
 .monaco-host { width: 100%; height: 100%; }
 .yaml-side .yaml-help { font-size: 12px; line-height: 1.6; }
 .repo-file-item { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }

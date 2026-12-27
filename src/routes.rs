@@ -46,6 +46,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route("/api/pipelines/{id}", put(update_pipeline).delete(delete_pipeline))
         .route("/api/pipelines/{id}/run", post(run_pipeline))
+        .route("/api/pipelines/{id}/workflow-yaml", get(pipeline_workflow_yaml))
         // builds
         .route("/api/builds", get(list_builds))
         .route("/api/runs", get(list_runs))
@@ -454,6 +455,29 @@ async fn delete_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): P
 
 #[derive(Deserialize)]
 struct RunReq { branch: Option<String>, commit_sha: Option<String>, params: Option<Value> }
+
+async fn pipeline_workflow_yaml(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT p.project_id, p.repo_workflow_path, p.jobs_json, p.name, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, pr.default_branch FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
+        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("流水线不存在"))?;
+    let project_id = db::col_str(&row, "project_id");
+    let repo_wf = db::col_str(&row, "repo_workflow_path");
+    let branch = db::col_str(&row, "default_branch");
+    if !repo_wf.trim().is_empty() {
+        let want = repo_wf.trim().trim_start_matches('/').split('#').next().unwrap_or("").to_string();
+        let files = scan_project_workflow_files(&s, &auth.tenant_id, &project_id, &branch).await?;
+        if let Some((_, content)) = files.into_iter().find(|(p, _)| p == &want) {
+            return Ok(Json(json!({ "path": want, "content": content, "source": "repo" })));
+        }
+    }
+    // 回退：由当前 jobs_json 生成 YAML
+    let mut jobs: Vec<Value> = serde_json::from_str(&db::col_str(&row, "jobs_json")).unwrap_or_default();
+    if jobs.is_empty() {
+        let steps: Value = serde_json::from_str(&db::col_str(&row, "steps_json")).unwrap_or(json!([]));
+        jobs.push(json!({ "name": db::col_str(&row, "name"), "steps": steps, "toolchain": serde_json::from_str::<Value>(&db::col_str(&row, "toolchain_json")).unwrap_or(json!({})), "target": db::col_str(&row, "target_kind") }));
+    }
+    let yaml = crate::workflow::jobs_to_yaml(&db::col_str(&row, "name"), &jobs).map_err(AppError::bad)?;
+    Ok(Json(json!({ "path": repo_wf, "content": yaml, "source": "generated" })))
+}
 
 async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, body: Option<Json<RunReq>>) -> ApiResult<Json<Value>> {
     auth.require("member")?;

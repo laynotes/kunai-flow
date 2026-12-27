@@ -16,6 +16,8 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/workflows/yaml-to-json", post(yaml_to_json))
         .route("/api/workflows/json-to-yaml", post(json_to_yaml))
+        .route("/api/workflows/yaml-to-jobs", post(yaml_to_jobs))
+        .route("/api/workflows/jobs-to-yaml", post(jobs_to_yaml))
         .route("/api/scheduler/jobs", get(list_jobs).post(create_job))
         .route("/api/scheduler/jobs/{id}", put(update_job).delete(delete_job))
         .route("/api/scheduler/jobs/{id}/run", post(run_job_now))
@@ -34,6 +36,18 @@ async fn yaml_to_json(Json(body): Json<YamlIn>) -> ApiResult<Json<Value>> {
 async fn json_to_yaml(auth: Auth, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
     let _ = auth;
     workflow::spec_to_yaml(&body).map(|yaml| Json(json!({ "yaml": yaml }))).map_err(AppError::bad)
+}
+
+async fn yaml_to_jobs(Json(body): Json<YamlIn>) -> ApiResult<Json<Value>> {
+    let jobs = workflow::yaml_to_workflow_jobs(&body.yaml).map_err(AppError::bad)?;
+    Ok(Json(json!({ "jobs": jobs })))
+}
+
+async fn jobs_to_yaml(auth: Auth, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let _ = auth;
+    let jobs: Vec<Value> = body.get("jobs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
+    workflow::jobs_to_yaml(name, &jobs).map(|yaml| Json(json!({ "yaml": yaml }))).map_err(AppError::bad)
 }
 
 fn normalize_cron(expr: &str) -> Result<(Schedule, String), String> {
