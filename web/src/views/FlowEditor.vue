@@ -458,6 +458,7 @@ async function loadLists() {
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
 const sshServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ssh').map((s: any) => ({ label: `${s.name}（${s.host}:${s.port}）`, value: s.id })))
+const uploadServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ftp').map((s: any) => ({ label: `${s.name}（${s.protocol.toUpperCase()} ${s.host}:${s.port}）`, value: s.id })))
 
 function loadFromPipeline(p: any) {
   editId.value = p.id
@@ -619,7 +620,7 @@ function insertSnippetExample() {
               <template v-if="selectedStep.kind === 'upload'">
                 <n-form-item label="目标服务器">
                   <n-select v-model:value="selectedStep.server_id" size="small" filterable placeholder="从「服务器管理」选择"
-                    :options="servers.map((s: any) => ({ label: `${s.name}（${s.protocol.toUpperCase()} ${s.host}:${s.port}）`, value: s.id }))" />
+                    :options="uploadServerOptions" />
                   <template #feedback><span class="kf-muted">服务器在「基础设施 → 服务器管理」维护，密码加密存储不回显</span></template>
                 </n-form-item>
                 <n-form-item label="本地文件（相对工作区，支持 glob）">
