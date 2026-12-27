@@ -48,7 +48,7 @@ pub fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 pub fn ssh_cmd(askpass_dir: &Path, conn: &ServerConn, remote_script: &str) -> String {
     let known = askpass_dir.join("known_hosts");
-    format!("ssh -p {} -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={} -o ConnectTimeout=15 -o BatchMode=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1 {} {}",
+    format!("ssh -p {} -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={} -o ConnectTimeout=15 -o BatchMode=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1 {} {}",
         conn.port, quote(&known.display().to_string()), quote(&format!("{}@{}", conn.username, conn.host)), quote(remote_script))
 }
 

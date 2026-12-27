@@ -1461,6 +1461,14 @@ async fn delete_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Pat
 
 async fn test_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
+    let row = sqlx::query("SELECT protocol, host, port, username FROM server WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id)
+        .fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("服务器不存在"))?;
+    if db::col_str(&row, "protocol") == "ssh" {
+        let (code, out) = crate::ssh::exec_output(&s, &auth.tenant_id, &id, "echo ssh-ok; pwd; hostname", 30).await.map_err(AppError::bad)?;
+        let detail = format!("ssh {}@{}:{}\n{}", db::col_str(&row, "username"), db::col_str(&row, "host"), db::col_i64(&row, "port"), out.trim());
+        if code == 0 { return Ok(Json(json!({ "ok": true, "detail": detail }))) }
+        return Err(AppError::bad(format!("SSH 连接失败: {}", out.chars().take(500).collect::<String>())));
+    }
     let (code, out) = crate::upload::upload_files(&s, &auth.tenant_id, &id, &[], None).await.map_err(AppError::bad)?;
     if code == 0 { Ok(Json(json!({ "ok": true, "detail": out }))) }
     else { Err(AppError::bad(format!("连接失败: {}", out))) }
