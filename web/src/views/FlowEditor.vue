@@ -601,7 +601,8 @@ function insertSnippetExample() {
               </n-form-item>
 
               <n-form-item v-if="selectedStep.kind === 'shell' || selectedStep.kind === 'deploy'" label="执行命令 (run)">
-                <n-input v-model:value="selectedStep.cmd" type="textarea" :rows="3" class="kf-mono" size="small" placeholder="bash build.sh" />
+                <n-input v-model:value="selectedStep.cmd" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="kf-mono" size="small" placeholder="bash build.sh" />
+                <template #feedback><span class="kf-muted">支持多行脚本（Enter 换行），按 bash 整体执行</span></template>
               </n-form-item>
               <n-form-item v-if="selectedStep.kind === 'health_check'" label="健康检查 URL"><n-input v-model:value="selectedStep.base_url" size="small" /></n-form-item>
               <n-form-item v-if="selectedStep.kind === 'health_check'" label="systemd 服务（可空）"><n-input v-model:value="selectedStep.services" size="small" /></n-form-item>
