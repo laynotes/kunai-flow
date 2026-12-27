@@ -30,6 +30,36 @@ const servers = ref<any[]>([])
 const customTypes = ref<any[]>([])
 const detectedByTool = ref<Record<string, string[]>>({})
 const steps = ref<FlowStepModel[]>([])
+const jobDefs = ref<any[]>([])
+const activeJobIdx = ref(0)
+function stashActiveJob() {
+  const j = jobDefs.value[activeJobIdx.value]
+  if (!j) return
+  j.steps = toBackendSteps(steps.value)
+  j.toolchain = tcFromForm(); j.env = envObjFromForm(); j.artifacts = [...form.artifacts]
+}
+function loadJobToEditor(i: number) {
+  const j = jobDefs.value[i]; if (!j) return
+  steps.value = autoLayout(fromBackendSteps(j.steps || []))
+  selectedNodeId.value = ''
+  if (j.toolchain) {
+    form.jdk = j.toolchain.jdk || null; form.maven = j.toolchain.maven || null; form.node = j.toolchain.node || null; form.rust = j.toolchain.rust || null; form.go = j.toolchain.go || null
+    const ctc: Record<string, string> = {}
+    for (const [k, v] of Object.entries(j.toolchain)) if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
+    form.customTc = ctc
+  }
+  if (j.env) form.envRows = Object.entries(j.env).map(([k, v]: any) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
+  if (j.artifacts) form.artifacts = [...j.artifacts]
+  syncFlow()
+  nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+}
+function switchJob(i: number) {
+  if (i === activeJobIdx.value) return
+  stashActiveJob()
+  activeJobIdx.value = i
+  loadJobToEditor(i)
+  dirty.value = true
+}
 const vfNodes = ref<any[]>([])
 const vfEdges = ref<any[]>([])
 const selectedNodeId = ref('')
@@ -410,11 +440,13 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
   saving.value = true
   try {
     const pid = form.project_id
-    const payload = {
+    if (jobDefs.value.length > 1) stashActiveJob()
+    const payload: any = {
       project_id: pid, name: form.name.trim(), trigger: 'manual', target: form.target, server: form.target_server.trim(),
       steps: toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, enabled: true,
       repo_workflow_path: form.repo_workflow_path.trim()
     }
+    if (jobDefs.value.length > 1) payload.jobs = jobDefs.value
     let id = editId.value
     if (id) await api.put(`/pipelines/${id}`, payload)
     else { const r = await api.post('/pipelines', payload); id = r.id; editId.value = id }
@@ -444,7 +476,8 @@ async function runWorkflow() {
     const r = await api.post(`/pipelines/${id}/run`, { branch: runBranch.value || form.default_branch || 'main', params })
     showRun.value = false
     message.success('已触发构建，前往运行详情查看拓扑执行')
-    router.push(`/builds?id=${r.build_id}`)
+    if (r.run_id) router.push(`/runs/${r.run_id}`)
+    else router.push(`/builds?id=${r.build_id}`)
   } catch (e) { message.error(errMsg(e)) } finally { runningNow.value = false }
 }
 
@@ -473,11 +506,17 @@ function loadFromPipeline(p: any) {
   for (const [k, v] of Object.entries(p.toolchain || {})) if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
   form.customTc = ctc
   form.envRows = Object.entries(p.env || {}).map(([k, v]) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
-  const mapped = fromBackendSteps(p.steps || [])
-  steps.value = autoLayout(mapped)
-  selectedNodeId.value = ''
-  syncFlow()
-  nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+  jobDefs.value = Array.isArray(p.jobs) ? JSON.parse(JSON.stringify(p.jobs)) : []
+  activeJobIdx.value = 0
+  if (jobDefs.value.length > 1) {
+    loadJobToEditor(0)
+  } else {
+    const mapped = fromBackendSteps(p.steps || [])
+    steps.value = autoLayout(mapped)
+    selectedNodeId.value = ''
+    syncFlow()
+    nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+  }
 }
 
 
@@ -560,6 +599,11 @@ function insertSnippetExample() {
             <n-divider vertical />
             <n-button size="tiny" @click="doAutoLayout">自动布局</n-button>
             <n-button size="tiny" @click="autoWireChain">顺序串联</n-button>
+          </div>
+          <div v-if="jobDefs.length > 1" class="job-tabs">
+            <span class="kf-muted">任务分支：</span>
+            <n-button v-for="(j, i) in jobDefs" :key="j.key || i" size="tiny" :type="i === activeJobIdx ? 'primary' : 'default'" @click="switchJob(i)">{{ j.name }}</n-button>
+            <span class="kf-muted" style="margin-left:8px">每个分支独立编辑步骤与工具链，保存后生效</span>
           </div>
 
           <div class="vf-host" @contextmenu="showCanvasCtx">
@@ -864,6 +908,7 @@ function insertSnippetExample() {
 .studio-body { flex: 1; display: flex; min-height: 0; }
 .canvas-wrap { flex: 1; position: relative; display: flex; flex-direction: column; min-width: 0; }
 .canvas-palette { padding: 8px 12px; background: #fff; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; z-index: 5; }
+.job-tabs { padding: 6px 12px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; z-index: 5; }
 .vf-host { flex: 1; display: flex; min-height: 0; }
 .vf-canvas { flex: 1; height: 100%; }
 .canvas-hint { position: absolute; top: 54px; left: 14px; background: rgba(255,255,255,.9); border: 1px solid #e2e8f0; border-radius: 6px; padding: 4px 10px; font-size: 11px; color: #64748b; pointer-events: none; z-index: 5; }

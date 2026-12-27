@@ -381,7 +381,7 @@ struct PipelineReq {
     target: Option<String>, target_kind: Option<String>,
     server: Option<String>, target_server: Option<String>,
     steps: Value, toolchain: Option<Value>, env: Option<Value>, artifacts: Option<Value>,
-    enabled: Option<bool>, repo_workflow_path: Option<String>
+    enabled: Option<bool>, repo_workflow_path: Option<String>, jobs: Option<Value>
 }
 
 fn validate_pipeline(req: &PipelineReq) -> Result<Vec<Step>, AppError> {
@@ -437,6 +437,10 @@ async fn update_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): P
         .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(req.repo_workflow_path.clone().unwrap_or_default()).bind(&id).bind(&auth.tenant_id)
         .execute(&s.db).await?;
     if r.rows_affected() == 0 { return Err(AppError::not_found("流水线不存在")); }
+    if let Some(jobs) = &req.jobs {
+        sqlx::query("UPDATE pipeline SET jobs_json = $1 WHERE id = $2 AND tenant_id = $3")
+            .bind(jobs.to_string()).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    }
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.update", "pipeline", &id, "ok", &req.name).await;
     Ok(Json(json!({ "ok": true })))
 }
@@ -461,9 +465,13 @@ async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path
     let commit_sha = req.commit_sha.unwrap_or_default();
     let params = req.params.unwrap_or(json!({}));
 
-    // 解析 job 定义：仓库 YAML 文件 → jobs/matrix；画布流水线 → 单个隐式 job
+    // 解析 job 定义：优先用平台保存的 jobs_json（同步/编辑器可改）；没有则读仓库 YAML；画布流水线 → 单个隐式 job
     let repo_wf = db::col_str(&row, "repo_workflow_path");
-    let jobs = if !repo_wf.trim().is_empty() {
+    let jobs_json = db::col_str(&row, "jobs_json");
+    let stored_jobs: Vec<crate::workflow::WorkflowJob> = if jobs_json.trim().is_empty() { vec![] } else { serde_json::from_str(&jobs_json).unwrap_or_default() };
+    let jobs = if !stored_jobs.is_empty() {
+        stored_jobs
+    } else if !repo_wf.trim().is_empty() {
         let want = repo_wf.trim().trim_start_matches('/').to_string();
         let files = scan_project_workflow_files(&s, &auth.tenant_id, &project_id, &branch).await?;
         let content = files.into_iter().find(|(p, _)| p == &want).map(|(_, c)| c)
@@ -1461,9 +1469,7 @@ async fn sync_project_workflows(State(s): State<Arc<AppState>>, auth: Auth, Path
             Err(e) => { tracing::warn!("忽略仓库工作流 {path}: {e}"); skipped.push(json!({ "path": path, "reason": e })); continue; }
         };
         if jobs.is_empty() { continue; }
-        let jobs_meta = Value::Array(jobs.iter().map(|j| json!({
-            "key": j.key, "job_key": j.job_key, "name": j.name, "target": j.target, "server": j.server
-        })).collect());
+        let jobs_meta = serde_json::to_value(&jobs).unwrap_or(json!([]));
         let exists = sqlx::query("SELECT id FROM pipeline WHERE project_id = $1 AND repo_workflow_path = $2 AND tenant_id = $3")
             .bind(&id).bind(&path).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
         if let Some(er) = exists {

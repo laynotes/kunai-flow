@@ -149,7 +149,7 @@ pub fn yaml_to_spec(yaml: &str) -> Result<Value, String> {
 
 
 /// 仓库 workflow 的一个 job 实例（matrix 展开后）
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowJob {
     pub key: String,      // 实例 key：无 matrix 时= job key；有 matrix 时如 build[linux]
     pub job_key: String,  // 原始 job key
