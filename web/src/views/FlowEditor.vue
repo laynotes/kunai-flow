@@ -457,6 +457,7 @@ async function loadLists() {
 }
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
+const sshServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ssh').map((s: any) => ({ label: `${s.name}（${s.host}:${s.port}）`, value: s.id })))
 
 function loadFromPipeline(p: any) {
   editId.value = p.id
@@ -671,7 +672,12 @@ function insertSnippetExample() {
                 <div><b>{{ projectName }}</b><div class="kf-muted" style="margin-top:2px">项目与代码来源在任务区右键菜单中维护，此处不可编辑</div></div>
               </n-form-item>
               <n-form-item label="执行位置">
-                <n-select v-model:value="form.target" size="small" :options="[{ label: '本机执行', value: 'local' }, { label: 'Docker 隔离', value: 'docker' }]" />
+                <n-select v-model:value="form.target" size="small" :options="[{ label: '本机执行', value: 'local' }, { label: 'Docker 隔离', value: 'docker' }, { label: '指定服务器（SSH）', value: 'ssh' }]" />
+              </n-form-item>
+              <n-form-item v-if="form.target === 'ssh'" label="目标服务器">
+                <n-select v-model:value="form.target_server" size="small" filterable placeholder="从「服务器管理」选择 SSH 服务器"
+                  :options="sshServerOptions" />
+                <template #feedback><span class="kf-muted">构建在该服务器上执行（先同步源码到服务器、构建完同步产物回本地）</span></template>
               </n-form-item>
               <n-form-item v-if="form.target === 'remote'" label="目标机"><n-input v-model:value="form.target_server" size="small" /></n-form-item>
 

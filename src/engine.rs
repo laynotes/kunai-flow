@@ -113,8 +113,29 @@ impl BCtx {
                 let code = self.run_remote_cmd(&cmd).await?;
                 Ok(code as i32)
             }
+            "ssh" => self.run_ssh(&cmd, 600).await,
             _ => Err(format!("未知 target: {target}")),
         }
+    }
+
+    async fn run_ssh(&self, cmd: &str, timeout_secs: u64) -> Result<i32, String> {
+        let sid = self.target_server.clone().ok_or("SSH 执行需要在工作流里指定服务器")?;
+        let conn = crate::ssh::load_server(&self.state, &self.tenant_id, &sid).await?;
+        let ap = crate::ssh::make_askpass(&self.state, &conn)?;
+        let remote_script = format!("cd {} && {}", crate::ssh::quote(&self.workdir), cmd);
+        let script = crate::ssh::ssh_cmd(&ap.dir, &conn, &remote_script);
+        let mut env = self.env.clone();
+        env.extend(ap.env.clone());
+        let mut secrets = self.secrets.as_ref().clone();
+        secrets.push(conn.password.clone());
+        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &secrets,
+            &self.state.cfg.data_dir.display().to_string(), &script, &env, timeout_secs, &self.cancel).await
+    }
+
+    async fn run_ssh_output(&self, cmd: &str) -> Result<(i64, String), String> {
+        let sid = self.target_server.clone().ok_or("SSH 执行需要在工作流里指定服务器")?;
+        let (code, out) = crate::ssh::exec_output(&self.state, &self.tenant_id, &sid, cmd, 180).await?;
+        Ok((code as i64, out))
     }
 
     async fn run_docker(&self, cmd: &str) -> Result<i32, String> {
@@ -291,7 +312,7 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
         .collect()).unwrap_or_default();
     if jdk.is_none() && node.is_none() && maven.is_none() && rust.is_none() && go.is_none() && custom_wants.is_empty() { return Ok(()); }
 
-    let target = if ctx.target_kind == "remote" { "remote" } else { "local" };
+    let target = if ctx.target_kind == "remote" { "remote" } else if ctx.target_kind == "ssh" { "ssh" } else { "local" };
     let mut errs = Vec::new();
     if target == "local" {
         // 从本机多版本工具链（自动检测 + 自定义路径）中按流水线要求选匹配安装，注入 PATH / JAVA_HOME
@@ -360,7 +381,7 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
             ("Go", "go version", go, "go"),
         ] {
             let Some(w) = want else { continue; };
-            let (_code, out) = ctx.run_remote_output(cmd, false).await?;
+            let (_code, out) = if target == "ssh" { ctx.run_ssh_output(cmd).await? } else { ctx.run_remote_output(cmd, false).await? };
             let first = out.lines().next().unwrap_or("").trim_end();
             let got = if kind == "maven" { parse_maven_minor(first) } else { parse_major_of_version_line(first, kind) };
             let ok = if kind == "rust" {
@@ -447,6 +468,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let row = sqlx::query("SELECT b.*, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, p.target_server, p.repo_workflow_path, pr.repo_url, pr.git_cred_id, pr.local_dir, pr.default_branch FROM build b JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE b.id = $1")
         .bind(&build_id).fetch_one(&state.db).await.map_err(|e| e.to_string())?;
     let get_s = |c: &str| db::col_str(&row, c);
+    let local_workdir = get_s("workdir");
     let tenant_id = get_s("tenant_id");
     let mut pipeline_steps: Vec<Step> = serde_json::from_str(&get_s("steps_json")).unwrap_or_default();
     let target_kind = get_s("target_kind");
@@ -487,6 +509,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let start_index = prior_states.iter().filter(|s| s.status == "succeeded" || s.status == "warning").count();
     let mut artifact_patterns: Vec<String> = serde_json::from_str(&get_s("artifacts_json")).unwrap_or_default();
     let mut toolchain_cfg: Value = serde_json::from_str(&get_s("toolchain_json")).unwrap_or(json!({}));
+    let mut ssh_ctx: Option<(String, String)> = None;
     let run_result: Result<(), String> = async {
         // 1. 代码准备（仅本地工作区且起始步为 0 且尚未准备）
         if ctx.workdir.starts_with(&state.cfg.data_dir.display().to_string()) {
@@ -524,6 +547,16 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
                 if code != 0 { return Err(format!("本地源码同步失败 exit={code}")); }
             }
         }
+        if ctx.target_kind == "ssh" {
+            let sid = ctx.target_server.clone().ok_or("执行位置为 SSH 服务器，但工作流未指定服务器")?;
+            let conn = crate::ssh::load_server(&state, &tenant_id, &sid).await?;
+            let base = if conn.remote_dir.trim().is_empty() { "/tmp".to_string() } else { conn.remote_dir.trim_end_matches('/').to_string() };
+            let rwd = format!("{base}/kunai-flow-builds/{build_id}");
+            ctx.log("stdout", &format!("准备 SSH 构建目录 {}@{}:{} -> {}", conn.username, conn.host, conn.port, rwd)).await;
+            crate::ssh::sync_dir(&state, &tenant_id, &sid, &local_workdir, &rwd, true).await?;
+            ctx.workdir = rwd.clone();
+            ssh_ctx = Some((sid, rwd));
+        }
         if ctx.target_kind == "remote" {
             if let Some(srv) = &ctx.target_server {
                 let dir = get_s("local_dir");
@@ -536,7 +569,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         if !repo_wf.trim().is_empty() {
             let clean = repo_wf.trim().trim_start_matches('/');
             if clean.contains("..") { return Err("仓库工作流路径不允许包含 ..".into()); }
-            let p = Path::new(&ctx.workdir).join(clean);
+            let p = Path::new(&local_workdir).join(clean);
             let content = tokio::fs::read_to_string(&p).await.map_err(|e| format!("读取仓库工作流文件 {clean} 失败: {e}"))?;
             let spec = crate::workflow::yaml_to_spec(&content).map_err(|e| format!("仓库工作流 YAML 解析失败 ({clean}): {e}"))?;
             let steps: Vec<Step> = serde_json::from_value(spec.get("steps").cloned().unwrap_or(json!([]))).map_err(|e| format!("工作流步骤格式错误: {e}"))?;
@@ -643,9 +676,17 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         Ok(())
     }.await;
 
+    // SSH 服务器构建：先把构建目录/产物同步回本地工作区
+    if let Some((sid, rwd)) = &ssh_ctx {
+        if !artifact_patterns.is_empty() {
+            if let Err(e) = crate::ssh::sync_dir(&state, &tenant_id, sid, &local_workdir, rwd, false).await {
+                ctx.log("stderr", &format!("同步服务器构建产物回本地失败: {e}")).await;
+            }
+        }
+    }
     // 收集制品（只要产物已生成）
     if !artifact_patterns.is_empty() {
-        collect_artifacts(&state, &tenant_id, &build_id, &ctx.workdir, &artifact_patterns).await;
+        collect_artifacts(&state, &tenant_id, &build_id, &local_workdir, &artifact_patterns).await;
     }
 
     let final_status = match (&run_result, ctx.cancelled()) {
@@ -662,11 +703,14 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     state.cancel.lock().await.remove(&build_id);
 
     // 构建结束后清理本次本地工作区，避免磁盘堆积（制品已归档到 artifacts；失败重跑会自动退化为全量重跑）
+    if let Some((sid, rwd)) = &ssh_ctx {
+        crate::ssh::cleanup_dir(&state, &tenant_id, sid, rwd).await;
+    }
     let ws_root = state.cfg.data_dir.join("workspaces");
-    if Path::new(&ctx.workdir).starts_with(&ws_root) {
-        match tokio::fs::remove_dir_all(&ctx.workdir).await {
-            Ok(_) => ctx.log("stdout", &format!("已清理构建工作区 {}", ctx.workdir)).await,
-            Err(e) => tracing::warn!("清理构建工作区失败 {}: {e}", ctx.workdir),
+    if Path::new(&local_workdir).starts_with(&ws_root) {
+        match tokio::fs::remove_dir_all(&local_workdir).await {
+            Ok(_) => ctx.log("stdout", &format!("已清理构建工作区 {local_workdir}")).await,
+            Err(e) => tracing::warn!("清理构建工作区失败 {local_workdir}: {e}"),
         }
     }
 

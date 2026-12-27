@@ -39,7 +39,7 @@ async function save() {
   if (!editId.value && !form.value.password.trim()) return message.warning('请填写登录密码（加密保存）')
   saving.value = true
   try {
-    const body = { ...form.value, port: form.value.port || (form.value.protocol === 'sftp' ? 22 : 21) }
+    const body = { ...form.value, port: form.value.port || (form.value.protocol === 'ftp' ? 21 : 22) }
     if (editId.value) await api.put(`/servers/${editId.value}`, body)
     else await api.post('/servers', body)
     showModal.value = false
@@ -70,7 +70,7 @@ onMounted(load)
     <div class="kf-head">
       <div>
         <h1 class="kf-title">服务器管理</h1>
-        <div class="kf-sub">维护 SFTP / FTP 上传目标（密码 AES-256-GCM 加密不回显）· 与工作流「上传产物」节点联动</div>
+        <div class="kf-sub">维护 SSH / SFTP / FTP 服务器（密码 AES-256-GCM 加密不回显）· 可用于工作流「上传产物」节点与「指定服务器打包」执行位置</div>
       </div>
       <div class="kf-flex" style="gap:8px">
         <n-button size="small" :loading="loading" @click="load">刷新</n-button>
@@ -96,10 +96,10 @@ onMounted(load)
               <n-button v-if="session.role === 'admin'" size="tiny" text type="error" @click="del(s)">删除</n-button>
             </span></td>
           </tr>
-          <tr v-if="!servers.length"><td colspan="8" class="kf-muted">还没有服务器，点击右上角「+ 新建服务器」添加 SFTP / FTP 上传目标</td></tr>
+          <tr v-if="!servers.length"><td colspan="8" class="kf-muted">还没有服务器，点击右上角「+ 新建服务器」添加 SSH / SFTP / FTP 服务器</td></tr>
         </tbody>
       </n-table>
-      <div class="kf-muted" style="margin-top:10px">在工作流画布添加「上传产物」节点，选择服务器并填写本地文件 glob（如 <code>kun-spring.tar.gz</code>）与远端目录，即可在构建成功后自动上传。</div>
+      <div class="kf-muted" style="margin-top:10px">在工作流画布添加「上传产物」节点可上传文件到服务器；在全局配置「执行位置」选「指定服务器（SSH）」可在该服务器上打包执行。</div>
     </n-card>
 
     <n-modal v-model:show="showModal" style="width:520px">
@@ -107,8 +107,8 @@ onMounted(load)
         <n-form label-width="110" size="small">
           <n-form-item label="名称"><n-input v-model:value="form.name" placeholder="如：测试环境 FTP" /></n-form-item>
           <n-form-item label="协议">
-            <n-radio-group v-model:value="form.protocol" @update:value="(v: string) => { if (!editId) form.port = v === 'sftp' ? 22 : 21 }">
-              <n-radio value="sftp">SFTP（SSH）</n-radio><n-radio value="ftp">FTP</n-radio>
+            <n-radio-group v-model:value="form.protocol" @update:value="(v: string) => { if (!editId) form.port = v === 'ftp' ? 21 : 22 }">
+              <n-radio value="sftp">SFTP（SSH）</n-radio><n-radio value="ssh">SSH（命令执行）</n-radio><n-radio value="ftp">FTP</n-radio>
             </n-radio-group>
           </n-form-item>
           <n-form-item label="主机地址"><n-input v-model:value="form.host" placeholder="192.168.1.10 或 sftp.example.com" class="kf-mono" /></n-form-item>

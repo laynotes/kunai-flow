@@ -10,6 +10,7 @@ mod mcp;
 mod routes;
 mod scheduler;
 mod workflow;
+mod ssh;
 mod state;
 mod toolchain;
 mod upload;

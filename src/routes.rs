@@ -409,7 +409,7 @@ async fn create_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Json(req): 
     let id = db::new_id();
     let trig = req.trigger_kind.clone().or(req.trigger.clone()).unwrap_or_else(|| "manual".into());
     let target = req.target_kind.clone().or(req.target.clone()).unwrap_or_else(|| "local".into());
-    if !["local", "remote", "docker"].contains(&target.as_str()) { return Err(AppError::bad("target 仅支持 local / remote / docker")); }
+    if !["local", "remote", "docker", "ssh"].contains(&target.as_str()) { return Err(AppError::bad("target 仅支持 local / remote / docker / ssh")); }
     sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)")
         .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(&req.name).bind(&trig).bind(&target)
         .bind(&req.server.or(req.target_server).unwrap_or_default())
@@ -1398,8 +1398,8 @@ fn normalize_server(req: &ServerReq) -> Result<(String, i64, String), AppError> 
         return Err(AppError::bad("名称、主机和用户名不能为空"));
     }
     let protocol = req.protocol.trim().to_lowercase();
-    if !["sftp", "ftp"].contains(&protocol.as_str()) { return Err(AppError::bad("协议仅支持 sftp / ftp")); }
-    let port = req.port.unwrap_or(if protocol == "sftp" { 22 } else { 21 });
+    if !["sftp", "ftp", "ssh"].contains(&protocol.as_str()) { return Err(AppError::bad("协议仅支持 sftp / ftp / ssh")); }
+    let port = req.port.unwrap_or(if protocol == "sftp" || protocol == "ssh" { 22 } else { 21 });
     if port < 1 || port > 65535 { return Err(AppError::bad("端口不合法")); }
     Ok((protocol, port, req.remote_dir.clone().unwrap_or_default().trim().to_string()))
 }

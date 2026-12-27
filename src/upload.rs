@@ -34,7 +34,7 @@ pub async fn upload_files(
     let _guard = TmpDir(tmp.clone());
     let mut out = Vec::new();
 
-    if protocol == "sftp" {
+    if protocol == "sftp" || protocol == "ssh" {
         let askpass = tmp.join("askpass.sh");
         std::fs::write(&askpass, "#!/bin/sh\nprintf '%s\\n' \"$KF_SSH_PASS\"\n").map_err(|e| e.to_string())?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).ok(); }

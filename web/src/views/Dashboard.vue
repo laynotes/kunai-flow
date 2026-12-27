@@ -39,7 +39,7 @@ const columns = [
 const rows = computed(() => builds.value.map(b => {
   const pl = pipelines.value.find(p => p.id === b.pipeline_id)
   const tk = pl?.target_kind || b.target_kind || ''
-  const targetLabel = tk === 'local' ? '本机' : tk === 'docker' ? 'Docker 容器' : tk === 'remote' ? `异机 · ${pl?.target_server || ''}` : '—'
+  const targetLabel = tk === 'local' ? '本机' : tk === 'docker' ? 'Docker 容器' : tk === 'ssh' ? 'SSH 服务器' : tk === 'remote' ? `异机 · ${pl?.target_server || ''}` : '—'
   return {
     ...b,
     pipeline_name: b.pipeline_name || pl?.name || '已删除的流水线',

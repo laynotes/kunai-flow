@@ -502,7 +502,7 @@ async function doRun() {
                 @contextmenu="showCtx($event, 'workflow', pl)">
                 <span class="dot" :class="statusDot(pl.id)"></span>
                 <span class="w-title"><template v-for="(part, i) in hlParts(pl.name)" :key="i"><mark v-if="part.hit" class="hl">{{ part.t }}</mark><template v-else>{{ part.t }}</template></template></span>
-                <span class="mini">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : '异机' }}</span>
+                <span class="mini">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</span>
                 <span class="row-actions">
                   <button class="row-act" title="手动触发" @click.stop="openRun(pl)">▶</button>
                   <button class="row-act" title="更多操作" @click="openCtxAt($event, 'workflow', pl)">⋯</button>
@@ -553,7 +553,7 @@ async function doRun() {
                 <tr v-for="pl in pipelines.filter((p: any) => p.project_id === selectedProject.id)" :key="pl.id">
                   <td><span class="link" tabindex="0" role="button" @click="selectWorkflow(pl.id, selectedProject.id)" @keydown.enter="selectWorkflow(pl.id, selectedProject.id)">{{ pl.name }}</span> <n-tag v-if="pl.repo_workflow_path" size="tiny" :bordered="false" type="warning">仓库 YAML</n-tag></td>
                   <td><span class="kf-flex" style="gap:6px"><n-switch :value="pl.enabled" :loading="toggling.includes(pl.id)" size="small" @update:value="(v: boolean) => toggleEnabled(pl, v)" /><span class="kf-muted">{{ pl.enabled ? '已启用' : '已停用' }}</span></span></td>
-                  <td><n-tag size="tiny" :bordered="false" :type="pl.target_kind === 'local' ? 'success' : 'primary'">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : '异机' }}</n-tag></td>
+                  <td><n-tag size="tiny" :bordered="false" :type="pl.target_kind === 'local' ? 'success' : 'primary'">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</n-tag></td>
                   <td><span class="dot" :class="statusDot(pl.id)" style="display:inline-block;margin-right:6px"></span>{{ buildStatusMap[pipelineBuilds(pl.id)[0]?.status]?.label || '未运行' }}</td>
                   <td style="text-align:right"><n-button size="tiny" text type="primary" @click="selectWorkflow(pl.id, selectedProject.id)">详情</n-button></td>
                 </tr>
@@ -608,7 +608,7 @@ async function doRun() {
             <div>
               <h1 class="d-title">{{ selectedWorkflow.name }}
                 <n-tag size="small" :bordered="false" :type="selectedWorkflow.enabled ? 'success' : 'gray'">{{ selectedWorkflow.enabled ? '启用' : '停用' }}</n-tag>
-                <n-tag size="small" :bordered="false" type="info">{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : '异机' }}</n-tag>
+                <n-tag size="small" :bordered="false" type="info">{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : selectedWorkflow.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</n-tag>
                 <n-tag v-if="selectedWorkflow.repo_workflow_path" size="small" :bordered="false" type="warning">仓库 YAML 驱动</n-tag>
               </h1>
               <div class="d-sub">
@@ -634,7 +634,7 @@ async function doRun() {
               <span v-else class="kf-muted">未运行</span></div>
               <div class="kpi-ft">{{ workflowStats(selectedWorkflow).last ? '# ' + workflowStats(selectedWorkflow).last.id.slice(0, 8) + ' · ' + durationText(workflowStats(selectedWorkflow).last) : '尚未触发' }}</div></n-card>
             <n-card size="small"><div class="kpi-lb">工作流状态</div><div class="kpi-vl" style="font-size:17px;padding-top:4px"><n-tag size="small" :bordered="false" :type="selectedWorkflow.enabled ? 'success' : 'gray'">{{ selectedWorkflow.enabled ? '启用' : '停用' }}</n-tag></div><div class="kpi-ft">{{ selectedWorkflow.trigger_kind === 'webhook' ? 'Webhook' : selectedWorkflow.trigger_kind === 'cron' ? 'Cron 定时' : '手动触发' }}</div></n-card>
-            <n-card size="small"><div class="kpi-lb">执行位置</div><div class="kpi-vl" style="font-size:17px;padding-top:4px">{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : '异机' }}</div><div class="kpi-ft">{{ Object.entries(selectedWorkflow.toolchain || {}).filter(([, v]) => v).map(([k, v]) => `${k.toUpperCase()} ${v}`).join(' · ') || '不限工具链' }}</div></n-card>
+            <n-card size="small"><div class="kpi-lb">执行位置</div><div class="kpi-vl" style="font-size:17px;padding-top:4px">{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : selectedWorkflow.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</div><div class="kpi-ft">{{ Object.entries(selectedWorkflow.toolchain || {}).filter(([, v]) => v).map(([k, v]) => `${k.toUpperCase()} ${v}`).join(' · ') || '不限工具链' }}</div></n-card>
             <n-card size="small"><div class="kpi-lb">制品路径</div><div class="kpi-vl kf-mono" style="font-size:15px;padding-top:6px">{{ (selectedWorkflow.artifacts || []).join(', ') || '—' }}</div><div class="kpi-ft">工作流成功率 {{ workflowStats(selectedWorkflow).rate === null ? '—' : workflowStats(selectedWorkflow).rate + '%' }}</div></n-card>
           </div>
 
