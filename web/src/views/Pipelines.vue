@@ -530,7 +530,17 @@ async function doRun() {
             </div>
             <div v-if="!isCollapsed(g.project.id)" class="w-list">
               <template v-for="pl in g.pipelines" :key="pl.id">
-                <div class="w-row"
+                <template v-if="workflowJobs(pl).length > 1">
+                  <div v-for="j in workflowJobs(pl)" :key="j.key" class="w-row job-row"
+                    :class="{ active: selection.kind === 'workflow' && selection.id === pl.id }"
+                    tabindex="0" role="button" @click="openJob(pl, j, g.project.id)"
+                    @keydown.enter="openJob(pl, j, g.project.id)" @contextmenu="showCtx($event, 'workflow', pl)">
+                    <span class="dot" :class="jobDot(jobStatus(pl, j))"></span>
+                    <span class="w-title">{{ j.name }}</span>
+                    <span class="mini">{{ j.target === 'ssh' ? (j.server || 'SSH') : j.target === 'docker' ? 'Docker' : '本机' }}</span>
+                  </div>
+                </template>
+                <div v-else class="w-row"
                   :class="{ active: selection.kind === 'workflow' && selection.id === pl.id }"
                   tabindex="0" role="button" @click="selectWorkflow(pl.id, g.project.id)"
                   @keydown.enter="selectWorkflow(pl.id, g.project.id)" @keydown.space.prevent="selectWorkflow(pl.id, g.project.id)"
@@ -542,13 +552,6 @@ async function doRun() {
                     <button class="row-act" title="手动触发" @click.stop="openRun(pl)">▶</button>
                     <button class="row-act" title="更多操作" @click="openCtxAt($event, 'workflow', pl)">⋯</button>
                   </span>
-                </div>
-                <div v-if="workflowJobs(pl).length > 1" class="job-list">
-                  <div v-for="j in workflowJobs(pl)" :key="j.key" class="w-row job-row" @click="openJob(pl, j, g.project.id)">
-                    <span class="dot" :class="jobDot(jobStatus(pl, j))"></span>
-                    <span class="w-title">{{ j.name }}</span>
-                    <span class="mini">{{ j.target === 'ssh' ? (j.server || 'SSH') : j.target === 'docker' ? 'Docker' : '本机' }}</span>
-                  </div>
                 </div>
               </template>
               <div v-if="!g.pipelines.length" class="kf-muted" style="padding:6px 10px;font-size:11px">还没有工作流，<span class="link" tabindex="0" role="button" @click="openNewInProject(g.project)" @keydown.enter="openNewInProject(g.project)">+ 新建工作流</span></div>
