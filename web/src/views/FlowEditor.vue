@@ -296,6 +296,47 @@ function removeEdge(source: string, target: string) {
   syncFlow()
 }
 
+function requireExpandedBranch(): boolean {
+  if (planMode.value && expandedJob.value === null) { message.warning('请先点击展开一个任务分支再添加节点'); return false }
+  return true
+}
+function insertBeforeStep(kind: string, targetId: string) {
+  const list = steps.value
+  const target = list.find(s => s.id === targetId)
+  if (!target) return
+  const ns = newStep(kind)
+  const idx = list.indexOf(target)
+  list.forEach(s => { if ((s.next || []).includes(target.id)) s.next = (s.next || []).map(x => x === target.id ? ns.id : x) })
+  ns.next = [target.id]
+  ns.position = { x: target.position.x - 240, y: target.position.y }
+  steps.value = [...list.slice(0, idx), ns, ...list.slice(idx)]
+  selectedNodeId.value = ns.id
+  syncFlow()
+}
+function prependBranch(kind: string) {
+  if (!requireExpandedBranch()) return
+  const list = steps.value
+  const ns = newStep(kind)
+  const targets = new Set(list.flatMap(s => s.next || []))
+  const roots = list.filter(s => !targets.has(s.id))
+  ns.next = roots.map(r => r.id)
+  ns.position = { x: 160, y: roots[0]?.position.y || 160 }
+  steps.value = [ns, ...list]
+  selectedNodeId.value = ns.id
+  syncFlow()
+}
+function appendBranchEnd(kind: string) {
+  if (!requireExpandedBranch()) return
+  const list = steps.value
+  const terminals = list.filter(s => !(s.next || []).some(t => list.some(x => x.id === t)))
+  const ns = newStep(kind)
+  ns.position = { x: (terminals[0]?.position.x || 300) + 240, y: terminals[0]?.position.y || 160 }
+  if (terminals.length) terminals.forEach(t => { t.next = [...(t.next || []), ns.id] })
+  steps.value = [...list, ns]
+  selectedNodeId.value = ns.id
+  syncFlow()
+}
+
 // 画布右键菜单：节点 / 连线 / 空白处分别提供添加、删除、布局操作
 const canvasCtx = reactive<{ show: boolean; x: number; y: number; items: CtxItem[]; nodeId: string; jobIdx: number; edge: any; flowPos: any }>({ show: false, x: 0, y: 0, items: [], nodeId: '', jobIdx: -1, edge: null, flowPos: null })
 function onDocClick() { canvasCtx.show = false }
@@ -338,6 +379,7 @@ function showCanvasCtx(e: MouseEvent) {
       canvasCtx.nodeId = realId; selectedNodeId.value = realId
       canvasCtx.items = [
         { key: 'edit-node', label: '编辑节点属性' },
+        { key: 'insert-before', label: '向前插入（在此节点之前）', children: addKindChildren('before:') },
         { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
         { divider: true },
         { key: 'del-node', label: '删除此节点', danger: true }
@@ -351,14 +393,17 @@ function showCanvasCtx(e: MouseEvent) {
         { divider: true },
         { key: 'del-job', label: '删除该任务分支', danger: true }
       ]
-    } else if (nid === '__start' || nid === '__end') {
-      canvasCtx.nodeId = ''
-      canvasCtx.show = false
-      return
+    } else if (nid === '__start') {
+      canvasCtx.nodeId = ''; canvasCtx.jobIdx = -1
+      canvasCtx.items = [{ key: 'prepend', label: '+ 向前添加节点（开始后）', children: addKindChildren('startadd:') }]
+    } else if (nid === '__end') {
+      canvasCtx.nodeId = ''; canvasCtx.jobIdx = -1
+      canvasCtx.items = [{ key: 'append-end', label: '+ 在结束前添加（审批等）', children: addKindChildren('endadd:') }]
     } else {
       canvasCtx.nodeId = nid; selectedNodeId.value = nid
       canvasCtx.items = [
         { key: 'edit-node', label: '编辑节点属性' },
+        { key: 'insert-before', label: '向前插入（在此节点之前）', children: addKindChildren('before:') },
         { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
         { divider: true },
         { key: 'del-node', label: '删除此节点', danger: true }
@@ -385,6 +430,9 @@ function showCanvasCtx(e: MouseEvent) {
 }
 function onCanvasCtxSelect(key: string) {
   canvasCtx.show = false
+  if (key.startsWith('startadd:')) { prependBranch(key.slice(9)); return }
+  if (key.startsWith('endadd:')) { appendBranchEnd(key.slice(7)); return }
+  if (key.startsWith('before:')) { insertBeforeStep(key.slice(7), canvasCtx.nodeId); return }
   if (key === 'edit-node') { selectedNodeId.value = canvasCtx.nodeId; return }
   if (key === 'del-node') { if (canvasCtx.nodeId) removeNode(canvasCtx.nodeId); return }
   if (key === 'toggle-job') { toggleExpandJob(canvasCtx.jobIdx); return }
@@ -757,7 +805,7 @@ function insertSnippetExample() {
             <n-button size="tiny" @click="autoWireChain">顺序串联</n-button>
           </div>
           <div v-if="jobDefs.length > 1" class="job-tabs">
-            <span class="kf-muted">点击任务节点展开/收起该分支，直接在画布上编辑步骤；点击节点后在右侧改属性</span>
+            <span class="kf-muted">点击任务节点展开分支；右键步骤可向前/向后插入或删除，右键「开始/结束」可在开始或结束前加节点</span>
           </div>
 
           <div class="vf-host" @contextmenu="showCanvasCtx">

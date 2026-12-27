@@ -746,16 +746,19 @@ async function doRun() {
               <div class="pp-arrow">→</div>
               <div class="pp-branches">
                 <div v-for="j in workflowJobs(selectedWorkflow)" :key="j.key" class="pp-branch">
-                  <div class="pp-job-head">
-                    <b>{{ j.name }}</b>
+                  <div class="pp-job-tag">
+                    <div class="pp-job-title">{{ j.name }}</div>
                     <n-tag size="tiny" :bordered="false" type="info">{{ j.target === 'ssh' ? ('SSH · ' + (j.server || '')) : j.target === 'docker' ? 'Docker' : '本机' }}</n-tag>
                   </div>
-                  <div class="pp-steps">
-                    <div v-for="(s, si) in (j.steps || [])" :key="si" class="pp-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }">
-                      <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}</div>
-                      <div class="fn-name">{{ s.name }}</div>
-                      <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
-                    </div>
+                  <div class="pp-steps-row">
+                    <template v-for="(s, si) in (j.steps || [])" :key="si">
+                      <div class="pp-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }">
+                        <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}</div>
+                        <div class="fn-name">{{ s.name }}</div>
+                        <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
+                      </div>
+                      <span v-if="si < (j.steps || []).length - 1" class="pp-mini-arrow">→</span>
+                    </template>
                     <div v-if="!(j.steps || []).length" class="kf-muted" style="font-size:11px">暂无步骤</div>
                   </div>
                 </div>
@@ -990,11 +993,13 @@ async function doRun() {
 .pp-chain { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px; }
 .pp-node { padding: 8px 12px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-weight: 600; font-size: 12px; white-space: nowrap; }
 .pp-arrow { color: #94a3b8; }
-.pp-branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; min-width: 0; }
-.pp-branch { border: 1px dashed #cbd5e1; border-radius: 10px; padding: 8px; background: #f8fafc; min-width: 0; }
-.pp-job-head { display: flex; justify-content: space-between; gap: 6px; align-items: center; margin-bottom: 6px; font-size: 12px; flex-wrap: wrap; }
-.pp-steps { display: flex; flex-direction: column; gap: 6px; }
-.pp-step { border: 1px solid #e2e8f0; border-left: 3px solid #2563eb; border-radius: 7px; padding: 5px 8px; background: #fff; min-width: 0; }
+.pp-branches { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.pp-branch { display: flex; align-items: center; gap: 10px; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 8px; background: #f8fafc; min-width: 0; }
+.pp-job-tag { flex: 0 0 135px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.pp-job-title { font-weight: 600; }
+.pp-steps-row { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; }
+.pp-mini-arrow { color: #94a3b8; font-size: 12px; }
+.pp-step { width: 180px; flex: 0 0 180px; border: 1px solid #e2e8f0; border-left: 3px solid #2563eb; border-radius: 7px; padding: 5px 8px; background: #fff; min-width: 0; }
 .wf-run-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px dashed #eef2f7; font-size: 12px; cursor: pointer; flex-wrap: wrap; }
 .wf-run-row:first-child { border-top: none; }
 .wf-run-row:hover { background: #f8fafc; }
