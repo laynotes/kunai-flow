@@ -116,6 +116,9 @@ function openBuild(id?: string) { if (id) router.push('/builds?id=' + id) }
 function projectRuns(pid: string) { return runs.value.filter((r: any) => r.project_id === pid).slice(0, 8) }
 const runPlanOpen = ref<Record<string, boolean>>({})
 function workflowJobs(pl: any): any[] { return Array.isArray(pl.jobs) ? pl.jobs : [] }
+const collapsedWf = ref<string[]>([])
+function isWfCollapsed(id: string) { return collapsedWf.value.includes(id) }
+function toggleWfCollapse(id: string) { collapsedWf.value = isWfCollapsed(id) ? collapsedWf.value.filter(x => x !== id) : [...collapsedWf.value, id] }
 function latestRunOf(pl: any) { return runs.value.find((r: any) => r.pipeline_id === pl.id) }
 function jobStatus(pl: any, j: any): string { const r = latestRunOf(pl); return r?.jobs?.find((x: any) => x.job_key === j.key)?.status || '' }
 function jobDot(st: string) { return st === 'succeeded' ? 'ok' : st === 'failed' ? 'bad' : (st === 'running' || st === 'waiting_approval' || st === 'queued') ? 'wait' : 'idle' }
@@ -530,28 +533,29 @@ async function doRun() {
             </div>
             <div v-if="!isCollapsed(g.project.id)" class="w-list">
               <template v-for="pl in g.pipelines" :key="pl.id">
-                <template v-if="workflowJobs(pl).length > 1">
-                  <div v-for="j in workflowJobs(pl)" :key="j.key" class="w-row job-row"
-                    :class="{ active: selection.kind === 'workflow' && selection.id === pl.id }"
-                    tabindex="0" role="button" @click="openJob(pl, j, g.project.id)"
-                    @keydown.enter="openJob(pl, j, g.project.id)" @contextmenu="showCtx($event, 'workflow', pl)">
-                    <span class="dot" :class="jobDot(jobStatus(pl, j))"></span>
-                    <span class="w-title">{{ j.name }}</span>
-                    <span class="mini">{{ j.target === 'ssh' ? (j.server || 'SSH') : j.target === 'docker' ? 'Docker' : '本机' }}</span>
-                  </div>
-                </template>
-                <div v-else class="w-row"
+                <div class="w-row"
                   :class="{ active: selection.kind === 'workflow' && selection.id === pl.id }"
                   tabindex="0" role="button" @click="selectWorkflow(pl.id, g.project.id)"
                   @keydown.enter="selectWorkflow(pl.id, g.project.id)" @keydown.space.prevent="selectWorkflow(pl.id, g.project.id)"
                   @contextmenu="showCtx($event, 'workflow', pl)">
+                  <span v-if="workflowJobs(pl).length > 1" class="wf-arrow" @click.stop="toggleWfCollapse(pl.id)">{{ isWfCollapsed(pl.id) ? '▸' : '▾' }}</span>
+                  <span v-else class="wf-arrow"></span>
                   <span class="dot" :class="statusDot(pl.id)"></span>
                   <span class="w-title"><template v-for="(part, i) in hlParts(pl.name)" :key="i"><mark v-if="part.hit" class="hl">{{ part.t }}</mark><template v-else>{{ part.t }}</template></template></span>
-                  <span class="mini">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</span>
+                  <span v-if="workflowJobs(pl).length > 1" class="mini">{{ workflowJobs(pl).length }} 任务</span>
+                  <span v-else class="mini">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</span>
                   <span class="row-actions">
                     <button class="row-act" title="手动触发" @click.stop="openRun(pl)">▶</button>
                     <button class="row-act" title="更多操作" @click="openCtxAt($event, 'workflow', pl)">⋯</button>
                   </span>
+                </div>
+                <div v-if="workflowJobs(pl).length > 1 && !isWfCollapsed(pl.id)" class="job-list">
+                  <div v-for="j in workflowJobs(pl)" :key="j.key" class="job-row" tabindex="0" role="button"
+                    @click="openJob(pl, j, g.project.id)" @keydown.enter="openJob(pl, j, g.project.id)" @contextmenu="showCtx($event, 'workflow', pl)">
+                    <span class="dot" :class="jobDot(jobStatus(pl, j))"></span>
+                    <span class="w-title">{{ j.name }}</span>
+                    <span class="mini">{{ j.target === 'ssh' ? (j.server || 'SSH') : j.target === 'docker' ? 'Docker' : '本机' }}</span>
+                  </div>
                 </div>
               </template>
               <div v-if="!g.pipelines.length" class="kf-muted" style="padding:6px 10px;font-size:11px">还没有工作流，<span class="link" tabindex="0" role="button" @click="openNewInProject(g.project)" @keydown.enter="openNewInProject(g.project)">+ 新建工作流</span></div>
@@ -873,8 +877,10 @@ async function doRun() {
 .p-row:focus-visible, .w-row:focus-visible, .link:focus-visible, .hist-id:focus-visible, .row-act:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
 @media (hover: none) { .row-actions { opacity: 1; } }
 .w-list { margin: 2px 0 4px 18px; }
-.job-list { margin: 0 0 4px 14px; }
-.job-row { padding: 5px 9px; margin: 1px 0; font-size: 12px; }
+.job-list { margin: 2px 0 6px 20px; border-left: 1px dashed #e2e8f0; padding-left: 4px; }
+.job-row { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px; cursor: pointer; color: #64748b; font-size: 12px; }
+.job-row:hover { background: #f1f5f9; }
+.wf-arrow { width: 12px; flex: 0 0 12px; font-size: 11px; color: #94a3b8; text-align: center; }
 .w-row { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 7px; cursor: pointer; margin: 2px 0; color: #475569; }
 .w-row:hover { background: #f1f5f9; }
 .w-row.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
