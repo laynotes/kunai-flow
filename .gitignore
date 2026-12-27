@@ -3,3 +3,7 @@ node_modules/
 web/node_modules/
 web/dist/
 *.log
+.env
+run.env
+secret.key
+data/
