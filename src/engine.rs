@@ -1,0 +1,1263 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, Ordering}, Arc}, time::{Duration, Instant}};
+use tokio::{io::{AsyncBufReadExt, BufReader}, process::Command};
+
+use crate::{crypto, db, state::AppState};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Step {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)] pub id: Option<String>,
+    #[serde(default)] pub next: Option<Vec<String>>,
+    #[serde(default, alias = "if", alias = "condition")] pub if_expr: Option<String>,
+    #[serde(default, alias = "timeoutSeconds", alias = "timeout")] pub timeout_secs: Option<i64>,
+    #[serde(default)] pub retries: Option<i64>,
+    #[serde(default, alias = "continueOnError", alias = "continue-on-error")] pub continue_on_error: Option<bool>,
+    #[serde(default)] pub position: Option<Value>,
+    #[serde(default)] pub target: Option<String>,
+    #[serde(default)] pub cmd: Option<String>,
+    #[serde(default, alias = "actionId")] pub action_id: Option<String>,
+    #[serde(default)] pub openapi: Option<String>,
+    #[serde(default)] pub services: Option<Vec<String>>,
+    #[serde(default)] pub base_url: Option<String>,
+    #[serde(default)] pub script: Option<String>,
+    #[serde(default)] pub image: Option<String>,
+    #[serde(default)] pub approvers: Option<Vec<String>>,
+    #[serde(default)] pub group: Option<String>,
+    #[serde(default)] pub server_id: Option<String>,
+    #[serde(default)] pub local: Option<String>,
+    #[serde(default)] pub remote_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StepState {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub duration_ms: i64,
+    pub exit_code: i64,
+    #[serde(default)] pub index: Option<usize>,
+}
+
+#[derive(Clone)]
+struct BCtx {
+    state: Arc<AppState>,
+    tenant_id: String,
+    build_id: String,
+    seq: Arc<AtomicI64>,
+    secrets: Arc<Vec<String>>,
+    workdir: String,
+    env: BTreeMap<String, String>,
+    params: BTreeMap<String, String>,
+    cancel: Arc<AtomicBool>,
+    target_kind: String,
+    target_server: Option<String>,
+}
+
+impl BCtx {
+    async fn log(&self, stream: &str, raw: &str) {
+        let line = crypto::mask_secrets(raw, &self.secrets);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = db::now_ts();
+        let r = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+            .bind(db::new_id()).bind(&self.tenant_id).bind(&self.build_id).bind(seq).bind(&ts).bind(stream).bind(&line)
+            .execute(&self.state.db).await;
+        if let Err(e) = r { tracing::warn!("log persist failed: {e}"); }
+        let _ = self.state.log_tx.send(json!({
+            "build_id": self.build_id, "seq": seq, "ts": ts, "stream": stream, "line": line
+        }).to_string());
+    }
+
+    fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+
+    fn substitute(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for (k, v) in &self.params {
+            out = out.replace(&format!("${{{k}}}"), &shell_quote(v));
+            out = out.replace(&format!("{{{{{k}}}}}"), v);
+        }
+        out
+    }
+
+    async fn run_local(&self, cmd: &str, timeout_secs: u64) -> Result<i32, String> {
+        let mut full_env = self.env.clone();
+        for (k, v) in &self.params { full_env.entry(format!("PARAM_{k}")).or_insert_with(|| v.clone()); }
+        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.workdir, cmd, &full_env, timeout_secs, &self.cancel).await
+    }
+
+    async fn run_remote_output(&self, cmd: &str, log_output: bool) -> Result<(i64, String), String> {
+        let server = self.target_server.clone().ok_or("未指定异机目标（target_server / 目标机）")?;
+        let server_id = self.state.mcp.resolve_server(&server).await?;
+        // shortcut: MCP exec_command 单次返回最多 16KiB 且非流式；长构建建议在快捷命令里重定向到文件
+        let v = self.state.mcp.call_tool("exec_command", json!({
+            "serverId": server_id, "command": cmd.replace('\n', " "), "returnOutput": true
+        }), 180).await?;
+        let out = v.get("output").and_then(|o| o.as_str()).unwrap_or("").to_string();
+        if log_output { for l in out.lines() { self.log("stdout", l).await; } }
+        let code = v.get("exitCode").and_then(|c| c.as_i64()).unwrap_or(-1);
+        Ok((code, out))
+    }
+
+    async fn run_remote_cmd(&self, cmd: &str) -> Result<i64, String> {
+        Ok(self.run_remote_output(cmd, true).await?.0)
+    }
+
+    async fn run_shell_on_target(&self, target: &str, cmd: &str) -> Result<i32, String> {
+        let cmd = self.substitute(cmd);
+        match target {
+            "local" => self.run_local(&cmd, 600).await,
+            "docker" => self.run_docker(&cmd).await,
+            "remote" => {
+                let code = self.run_remote_cmd(&cmd).await?;
+                Ok(code as i32)
+            }
+            _ => Err(format!("未知 target: {target}")),
+        }
+    }
+
+    async fn run_docker(&self, cmd: &str) -> Result<i32, String> {
+        let check = Command::new("docker").arg("version").output().await;
+        match check {
+            Ok(o) if o.status.success() => {}
+            _ => return Err("Docker 不可用：当前控制面机器未安装或未运行 Docker，无法提供容器隔离执行".into()),
+        }
+        let image = "ubuntu:24.04";
+        let mut full_env = self.env.clone();
+        let env_args: Vec<String> = full_env.iter_mut().flat_map(|(k, v)| { let kv = format!("{k}={v}"); vec!["-e".into(), kv] }).collect();
+        let dcmd = format!("docker run --rm -v {}:/work -w /work {} {} bash -lc {}",
+            shell_quote(&self.workdir), env_args.join(" "), shell_quote(image), shell_quote(cmd));
+        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.workdir, &dcmd, &BTreeMap::new(), 900, &self.cancel).await
+    }
+}
+
+fn redact_url_credentials(u: &str) -> String {
+    if let Some((scheme, rest)) = u.split_once("://") {
+        if let Some((_, host_part)) = rest.split_once('@') { return format!("{scheme}://***@{host_part}"); }
+    }
+    u.to_string()
+}
+
+fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+
+async fn run_streaming_local(
+    state: &Arc<AppState>, tenant_id: &str, build_id: &str, seq: &Arc<AtomicI64>, secrets: &[String],
+    workdir: &str, script: &str, env: &BTreeMap<String, String>, timeout_secs: u64, cancel: &Arc<AtomicBool>,
+) -> Result<i32, String> {
+    let mut child = Command::new("bash").arg("-lc").arg(script)
+        .current_dir(workdir).envs(env.clone())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true)
+        .spawn().map_err(|e| format!("启动进程失败: {e}"))?;
+    let out = child.stdout.take().ok_or("no stdout")?;
+    let err = child.stderr.take().ok_or("no stderr")?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+    let tx_err = tx.clone();
+    tokio::spawn(async move {
+        let mut r = BufReader::new(out).lines();
+        while let Ok(Some(l)) = r.next_line().await { if tx.send(("stdout".into(), l)).is_err() { break; } }
+    });
+    tokio::spawn(async move {
+        let mut r = BufReader::new(err).lines();
+        while let Ok(Some(l)) = r.next_line().await { if tx_err.send(("stderr".into(), l)).is_err() { break; } }
+    });
+
+    let start = Instant::now();
+    let mut exited: Option<i32> = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.start_kill();
+            exited = None;
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(timeout_secs) {
+            let _ = child.start_kill();
+            return Err(format!("命令超时（>{timeout_secs}s）"));
+        }
+        tokio::select! {
+            m = rx.recv() => {
+                if let Some((st, line)) = m {
+                    let line = crypto::mask_secrets(&line, secrets);
+                    let seq_val = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let ts = db::now_ts();
+                    let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                        .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line)
+                        .execute(&state.db).await;
+                    let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line }).to_string());
+                }
+            }
+            r = child.wait(), if exited.is_none() => {
+                match r {
+                    Ok(st) => exited = Some(st.code().unwrap_or(1)),
+                    Err(e) => return Err(format!("进程等待失败: {e}")),
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+        if exited.is_some() {
+            // drain 剩余缓冲日志
+            while let Ok(Some((st, line))) = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await {
+                let line = crypto::mask_secrets(&line, secrets);
+                let seq_val = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let ts = db::now_ts();
+                let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                    .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line)
+                    .execute(&state.db).await;
+                let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line }).to_string());
+            }
+            break;
+        }
+    }
+    if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
+    Ok(exited.unwrap_or(1))
+}
+
+fn parse_major_of_version_line(line: &str, kind: &str) -> Option<String> {
+    if kind == "jdk" {
+        if let Some(q) = line.split('"').nth(1) {
+            if let Some(r) = q.strip_prefix("1.") { return Some(r.split('.').next()?.to_string()); }
+            return Some(q.split('.').next()?.to_string());
+        }
+    }
+    for tok in line.split_whitespace() {
+        let t = tok.trim_start_matches('v');
+        if t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            return Some(t.split('.').next().unwrap_or(t).to_string());
+        }
+    }
+    None
+}
+
+fn parse_maven_minor(line: &str) -> Option<String> {
+    // "Apache Maven 3.9.9 ..." -> "3.9"
+    let mut parts = line.split_whitespace();
+    while let Some(p) = parts.next() {
+        if p == "Maven" {
+            let ver = parts.next()?;
+            let nums: Vec<&str> = ver.split('.').collect();
+            if nums.len() >= 2 { return Some(format!("{}.{}", nums[0], nums[1])); }
+            return Some(ver.to_string());
+        }
+    }
+    None
+}
+
+fn parse_go_version(line: &str) -> Option<String> {
+    // "go version go1.24.4 darwin/arm64" -> "1.24.4"
+    for tok in line.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("go") {
+            if v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) { return Some(v.to_string()); }
+        }
+    }
+    None
+}
+
+async fn probe_toolchain_versions_local(workdir: &str, env: &BTreeMap<String, String>) -> HashMap<String, String> {
+    let script = "echo JAVA_VER=$(java -version 2>&1 | head -n 1); echo NODE_VER=$(node -v 2>/dev/null); echo MVN_VER=$(mvn -version 2>/dev/null | head -n 1); echo RUST_VER=$(rustc --version 2>/dev/null | head -n 1); echo GO_VER=$(go version 2>/dev/null | head -n 1); echo JAVA_HOME_VAL=${JAVA_HOME:-}";
+    let mut map = HashMap::new();
+    if let Ok(out) = Command::new("bash").arg("-lc").arg(script).current_dir(workdir).envs(env.clone()).output().await {
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((k, v)) = l.split_once('=') { map.insert(k.to_string(), v.trim().to_string()); }
+        }
+    }
+    map
+}
+
+async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), String> {
+    let empty = json!({});
+    let tc = toolchain.get("toolchain").unwrap_or(&empty);
+    let jdk = tc.get("jdk").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
+    let node = tc.get("node").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
+    let maven = tc.get("maven").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
+    let rust = tc.get("rust").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
+    let go = tc.get("go").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
+    if jdk.is_none() && node.is_none() && maven.is_none() && rust.is_none() && go.is_none() { return Ok(()); }
+
+    let target = if ctx.target_kind == "remote" { "remote" } else { "local" };
+    let mut errs = Vec::new();
+    if target == "local" {
+        // 尝试常见 sdkman 目录补齐 JAVA_HOME
+        if let Some(want) = jdk {
+            if let Ok(entries) = std::fs::read_dir(PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".sdkman/candidates/java")) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name != "current" && (name.starts_with(&format!("{want}.")) || name == want) {
+                        let p = e.path().display().to_string();
+                        ctx.env.insert("JAVA_HOME".into(), p.clone());
+                        ctx.env.insert("PATH".into(), format!("{p}/bin:{}", ctx.env.get("PATH").cloned().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())));
+                        break;
+                    }
+                }
+            }
+        }
+        let m = probe_toolchain_versions_local(&ctx.workdir, &ctx.env).await;
+        if let Some(want) = jdk {
+            let got = parse_major_of_version_line(m.get("JAVA_VER").map(String::as_str).unwrap_or(""), "jdk");
+            ctx.log("stdout", &format!("preflight JDK want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
+            if got.as_deref() != Some(want) { errs.push(format!("JDK 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
+        }
+        if let Some(want) = node {
+            let got = parse_major_of_version_line(m.get("NODE_VER").map(String::as_str).unwrap_or(""), "node");
+            ctx.log("stdout", &format!("preflight Node want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
+            if got.as_deref() != Some(want) { errs.push(format!("Node 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
+        }
+        if let Some(want) = maven {
+            let got = parse_maven_minor(m.get("MVN_VER").map(String::as_str).unwrap_or(""));
+            ctx.log("stdout", &format!("preflight Maven want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
+            let ok = got.as_deref() == Some(want) || (want == "3.9" && got.as_deref() == Some("3.8"));
+            if !ok { errs.push(format!("Maven 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
+        }
+        if let Some(want) = rust {
+            let raw = m.get("RUST_VER").map(String::as_str).unwrap_or("");
+            let v = raw.strip_prefix("rustc ").unwrap_or(raw).split_whitespace().next().unwrap_or("");
+            let ok = if want == "stable" { !v.is_empty() } else { v == want || v.starts_with(&format!("{want}.")) };
+            ctx.log("stdout", &format!("preflight Rust want={want} got={}", if v.is_empty() { "未安装" } else { v })).await;
+            if !ok { errs.push(format!("Rust 版本要求 {want}，实际 {}", if v.is_empty() { "未安装" } else { v })); }
+        }
+        if let Some(want) = go {
+            let got = parse_go_version(m.get("GO_VER").map(String::as_str).unwrap_or(""));
+            ctx.log("stdout", &format!("preflight Go want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
+            let ok = got.as_deref().map(|v| v == want || v.starts_with(&format!("{want}."))).unwrap_or(false);
+            if !ok { errs.push(format!("Go 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
+        }
+    } else {
+        for (label, cmd, want, kind) in [
+            ("JDK", "java -version", jdk, "jdk"),
+            ("Node", "node -v", node, "node"),
+            ("Maven", "mvn -version", maven, "maven"),
+            ("Rust", "rustc --version", rust, "rust"),
+            ("Go", "go version", go, "go"),
+        ] {
+            let Some(w) = want else { continue; };
+            let (_code, out) = ctx.run_remote_output(cmd, false).await?;
+            let first = out.lines().next().unwrap_or("").trim_end();
+            let got = if kind == "maven" { parse_maven_minor(first) } else { parse_major_of_version_line(first, kind) };
+            let ok = if kind == "rust" {
+                let v = first.strip_prefix("rustc ").unwrap_or(first).split_whitespace().next().unwrap_or("");
+                if w == "stable" { !v.is_empty() } else { v == w || v.starts_with(&format!("{w}.")) }
+            } else if kind == "go" {
+                parse_go_version(first).map(|v| v == w || v.starts_with(&format!("{w}."))).unwrap_or(false)
+            } else {
+                got.as_deref() == Some(w) || (kind == "maven" && w == "3.9" && got.as_deref() == Some("3.8"))
+            };
+            ctx.log("stdout", &format!("remote preflight {label} want={w} raw={}", first)).await;
+            if !ok { errs.push(format!("远端 {label} 版本要求 {w}，实际未满足（探测到：{}）", if first.is_empty() { "未安装" } else { first })); }
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("；")) }
+}
+
+pub fn build_waves(steps: &[Step], start_index: usize) -> Vec<Vec<(usize, Step)>> {
+    let mut waves: Vec<Vec<(usize, Step)>> = Vec::new();
+    let mut i = start_index.min(steps.len());
+    while i < steps.len() {
+        let g = steps[i].group.clone().unwrap_or_default();
+        if g.trim().is_empty() {
+            waves.push(vec![(i, steps[i].clone())]);
+            i += 1;
+        } else {
+            let mut wave = Vec::new();
+            while i < steps.len() && steps[i].group.clone().unwrap_or_default() == g {
+                wave.push((i, steps[i].clone()));
+                i += 1;
+            }
+            waves.push(wave);
+        }
+    }
+    waves
+}
+
+pub fn spawn_build(state: Arc<AppState>, build_id: String) {
+    tokio::spawn(async move {
+        if let Err(e) = run_build(state.clone(), build_id.clone()).await {
+            tracing::error!("run_build error: {e}");
+            let _ = sqlx::query("UPDATE build SET status = 'failed', finished_at = $1 WHERE id = $2 AND status IN ('queued','running','waiting_approval')")
+                .bind(db::now_ts()).bind(&build_id).execute(&state.db).await;
+        }
+    });
+}
+
+/// 服务重启后恢复被中断的构建：重新进入调度（已成功的步骤不重跑；待审批节点沿用库里已有的审批结果）
+pub async fn recover_interrupted_builds(state: Arc<AppState>) {
+    let rows = sqlx::query("SELECT id, status FROM build WHERE status IN ('queued','running','waiting_approval') ORDER BY started_at")
+        .fetch_all(&state.db).await.unwrap_or_default();
+    if rows.is_empty() { return; }
+    tracing::info!("recovering {} interrupted build(s) after restart", rows.len());
+    for r in rows.iter() {
+        let id = db::col_str(r, "id");
+        let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) SELECT $1, b.tenant_id, b.id, COALESCE((SELECT MAX(seq) FROM build_log WHERE build_id = b.id), 0) + 1, $2, 'stdout', '服务重启，自动恢复被中断的构建（已成功步骤不重跑）' FROM build b WHERE b.id = $3")
+            .bind(db::new_id()).bind(db::now_ts()).bind(&id).execute(&state.db).await;
+        spawn_build(state.clone(), id);
+    }
+}
+
+pub async fn create_build(
+    state: &Arc<AppState>, tenant_id: &str, pipeline_id: &str, project_id: &str,
+    branch: &str, commit_sha: &str, trigger_by: &str, params: &Value,
+    parent_build_id: Option<&str>, workdir_override: Option<String>, start_index: usize,
+) -> sqlx::Result<String> {
+    let id = db::new_id();
+    let workdir = workdir_override.unwrap_or_else(|| state.cfg.data_dir.join("workspaces").join(&id).display().to_string());
+    // 快照流水线/项目/执行位置名称，流水线或项目后续删除后历史构建仍可读
+    let meta = sqlx::query("SELECT p.name AS pl_name, p.target_kind AS tk, pr.name AS pr_name FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1")
+        .bind(pipeline_id).fetch_optional(&state.db).await.ok().flatten();
+    let (pl_name, pr_name, tk) = meta.map(|r| (db::col_str(&r, "pl_name"), db::col_str(&r, "pr_name"), db::col_str(&r, "tk"))).unwrap_or_default();
+    sqlx::query("INSERT INTO build (id, tenant_id, pipeline_id, project_id, commit_sha, branch, status, trigger_by, params_json, parent_build_id, workdir, steps_state, started_at, pipeline_name_snap, project_name_snap, target_kind_snap) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)")
+        .bind(&id).bind(tenant_id).bind(pipeline_id).bind(project_id).bind(commit_sha).bind(branch)
+        .bind("queued").bind(trigger_by).bind(params.to_string()).bind(parent_build_id).bind(&workdir).bind("[]").bind(db::now_ts())
+        .bind(&pl_name).bind(&pr_name).bind(&tk)
+        .execute(&state.db).await?;
+    db::audit(&state.db, tenant_id, trigger_by, "build.trigger", "build", &id, "ok", &format!("pipeline={pipeline_id} branch={branch} start_index={start_index}")).await;
+    Ok(id)
+}
+
+pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), String> {
+    let _permit = state.sem.acquire().await.map_err(|e| e.to_string())?;
+    let row = sqlx::query("SELECT b.*, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, p.target_server, p.repo_workflow_path, pr.repo_url, pr.git_cred_id, pr.local_dir, pr.default_branch FROM build b JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE b.id = $1")
+        .bind(&build_id).fetch_one(&state.db).await.map_err(|e| e.to_string())?;
+    let get_s = |c: &str| db::col_str(&row, c);
+    let tenant_id = get_s("tenant_id");
+    let mut pipeline_steps: Vec<Step> = serde_json::from_str(&get_s("steps_json")).unwrap_or_default();
+    let target_kind = get_s("target_kind");
+    let target_server = if get_s("target_server").is_empty() { None } else { Some(get_s("target_server")) };
+    let params: BTreeMap<String, String> = serde_json::from_str(&get_s("params_json")).unwrap_or_default();
+    let mut env_raw: HashMap<String, String> = serde_json::from_str(&get_s("env_json")).unwrap_or_default();
+    // 若用户通过手动参数指定了同名环境变量，允许覆盖
+    for (k, v) in &params { env_raw.insert(k.clone(), v.clone()); }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel.lock().await.insert(build_id.clone(), cancel.clone());
+
+    let mut env = BTreeMap::new();
+    let mut secrets = Vec::new();
+    for (k, v) in &env_raw {
+        if let Some(cid) = v.strip_prefix("cred:") {
+            match decrypt_credential(&state, &tenant_id, cid).await {
+                Ok(plain) => { secrets.push(plain.clone()); env.insert(k.clone(), plain); }
+                Err(e) => tracing::warn!("credential {k} resolve failed: {e}"),
+            }
+        } else { env.insert(k.clone(), v.clone()); }
+    }
+
+    let start_seq: i64 = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM build_log WHERE build_id = $1").bind(&build_id).fetch_one(&state.db).await.map(|r| db::col_i64(&r, "max_seq")).unwrap_or(0);
+    let mut ctx = BCtx {
+        state: state.clone(), tenant_id: tenant_id.clone(), build_id: build_id.clone(), seq: Arc::new(AtomicI64::new(start_seq)), secrets: Arc::new(secrets),
+        workdir: get_s("workdir"), env, params: params.clone(), cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
+    };
+
+    // 恢复重跑起点：若 steps_state 里已有前置成功步骤则从其之后继续
+    let prior_states: Vec<StepState> = serde_json::from_str(&get_s("steps_state")).unwrap_or_default();
+    sqlx::query("UPDATE build SET status = $1, steps_state = '[]' WHERE id = $2")
+        .bind("running").bind(&build_id).execute(&state.db).await.ok();
+
+    let mut done: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut status_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut states_map: BTreeMap<usize, StepState> = BTreeMap::new();
+    let start_index = prior_states.iter().filter(|s| s.status == "succeeded" || s.status == "warning").count();
+    let mut artifact_patterns: Vec<String> = serde_json::from_str(&get_s("artifacts_json")).unwrap_or_default();
+    let mut toolchain_cfg: Value = serde_json::from_str(&get_s("toolchain_json")).unwrap_or(json!({}));
+    let run_result: Result<(), String> = async {
+        // 1. 代码准备（仅本地工作区且起始步为 0 且尚未准备）
+        if ctx.workdir.starts_with(&state.cfg.data_dir.display().to_string()) {
+            tokio::fs::create_dir_all(&ctx.workdir).await.map_err(|e| e.to_string())?;
+        }
+        let is_fresh_workdir = Path::new(&ctx.workdir).read_dir().map(|mut i| i.next().is_none()).unwrap_or(true);
+        if start_index == 0 && is_fresh_workdir && ctx.target_kind != "remote" {
+            let repo_url = get_s("repo_url");
+            let local_dir = get_s("local_dir");
+            if !repo_url.is_empty() {
+                let branch = if get_s("branch").is_empty() { get_s("default_branch") } else { get_s("branch") };
+                ctx.log("stdout", &format!("git clone --branch {} --depth 1 {} -> {}", branch, redact_url_credentials(&repo_url), ctx.workdir)).await;
+                let c = format!("git clone --depth 1 --branch {} -- {}", shell_quote(&branch), shell_quote(&repo_url)) + &format!(" {}", shell_quote(&ctx.workdir));
+                let mut clone_env = crate::git_auth::plain_git_env();
+                let mut ap_guard = None;
+                let mut mask_secrets = ctx.secrets.as_ref().clone();
+                let cred_id = get_s("git_cred_id");
+                if !cred_id.is_empty() {
+                    if let Ok(tok) = decrypt_credential(&state, &tenant_id, &cred_id).await {
+                        if let Ok(ap) = crate::git_auth::make_askpass(&tok) {
+                            mask_secrets.push(tok);
+                            clone_env = ap.env.clone();
+                            ap_guard = Some(ap);
+                        }
+                    }
+                }
+                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &mask_secrets, &state.cfg.data_dir.display().to_string(), &c, &clone_env, 180, &cancel).await?;
+                drop(ap_guard);
+                if code != 0 { return Err(format!("git clone 失败 exit={code}（若为私有仓库请在项目里配置有效的 Git 访问令牌）")); }
+            } else if !local_dir.is_empty() {
+                // 同步本地目录到本次构建独立工作区，保证回滚可复现原构建产物
+                ctx.log("stdout", &format!("准备构建工作区（来源 {local_dir}）")).await;
+                let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(&ctx.workdir));
+                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &ctx.secrets, &state.cfg.data_dir.display().to_string(), &c, &BTreeMap::new(), 120, &cancel).await?;
+                if code != 0 { return Err(format!("本地源码同步失败 exit={code}")); }
+            }
+        }
+        if ctx.target_kind == "remote" {
+            if let Some(srv) = &ctx.target_server {
+                let dir = get_s("local_dir");
+                if !dir.is_empty() { ctx.workdir = dir.clone(); ctx.log("stdout", &format!("远端工作目录 {dir} on {srv}")).await; }
+            }
+        }
+
+        // 1.5 若绑定了仓库内 YAML 工作流文件，从本次拉取的代码里读取最新定义
+        let repo_wf = get_s("repo_workflow_path");
+        if !repo_wf.trim().is_empty() {
+            let clean = repo_wf.trim().trim_start_matches('/');
+            if clean.contains("..") { return Err("仓库工作流路径不允许包含 ..".into()); }
+            let p = Path::new(&ctx.workdir).join(clean);
+            let content = tokio::fs::read_to_string(&p).await.map_err(|e| format!("读取仓库工作流文件 {clean} 失败: {e}"))?;
+            let spec = crate::workflow::yaml_to_spec(&content).map_err(|e| format!("仓库工作流 YAML 解析失败 ({clean}): {e}"))?;
+            let steps: Vec<Step> = serde_json::from_value(spec.get("steps").cloned().unwrap_or(json!([]))).map_err(|e| format!("工作流步骤格式错误: {e}"))?;
+            ctx.log("stdout", &format!("从仓库文件 {} 动态加载工作流定义（{} 个步骤）", clean, steps.len())).await;
+            pipeline_steps = steps;
+            if let Some(a) = spec.get("artifacts").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()).filter(|a| !a.is_empty()) {
+                artifact_patterns = a;
+            }
+            if let Some(tc) = spec.get("toolchain").and_then(|v| v.as_object()).filter(|o| !o.is_empty()) {
+                toolchain_cfg = Value::Object(tc.clone());
+            }
+        }
+        let graph = crate::dag::validate_graph(&pipeline_steps).map_err(|e| format!("工作流图校验失败: {e}"))?;
+        let _ = sqlx::query("UPDATE build SET resolved_steps_json = $1 WHERE id = $2").bind(serde_json::to_string(&pipeline_steps).unwrap_or_default()).bind(&build_id).execute(&state.db).await;
+
+        // 2. 环境插件 preflight
+        if let Err(e) = preflight_toolchain(&mut ctx, &json!({ "toolchain": toolchain_cfg.clone() })).await {
+            ctx.log("stderr", &format!("环境插件检查未通过: {e}")).await;
+            return Err(format!("环境插件检查未通过: {e}"));
+        }
+
+        // 3. DAG 拓扑调度：就绪节点并发执行，支持并行分叉、汇合、if 条件分支、跳过与审批
+        for (pos, ps) in prior_states.iter().enumerate() {
+            let idx = ps.index.unwrap_or(pos);
+            if idx < pipeline_steps.len() && (ps.status == "succeeded" || ps.status == "warning") {
+                done.insert(idx);
+                status_by_idx.insert(idx, ps.status.clone());
+                states_map.insert(idx, StepState { index: Some(idx), ..ps.clone() });
+            }
+        }
+        persist_steps_state(&state, &build_id, &states_map).await;
+
+        while done.len() < pipeline_steps.len() {
+            if ctx.cancelled() {
+                for i in 0..pipeline_steps.len() {
+                    if !done.contains(&i) {
+                        states_map.insert(i, StepState { index: Some(i), name: pipeline_steps[i].name.clone(), kind: pipeline_steps[i].kind.clone(), status: "canceled".into(), duration_ms: 0, exit_code: -1 });
+                    }
+                }
+                persist_steps_state(&state, &build_id, &states_map).await;
+                return Err("cancelled".into());
+            }
+
+            let mut to_skip: Vec<(usize, &str)> = Vec::new();
+            let mut ready: Vec<usize> = Vec::new();
+            for &i in &graph.topo_order {
+                if done.contains(&i) { continue; }
+                if !graph.preds[i].iter().all(|p| done.contains(p)) { continue; }
+                let upstream_failed = graph.preds[i].iter().any(|p| matches!(status_by_idx.get(p).map(String::as_str), Some("failed") | Some("canceled")));
+                let cond = pipeline_steps[i].if_expr.clone().unwrap_or_default();
+                let has_always = cond.contains("always()");
+                if upstream_failed && !has_always {
+                    to_skip.push((i, "上游存在失败节点"));
+                    continue;
+                }
+                if !cond.trim().is_empty() {
+                    let ok = crate::dag::eval_condition(&cond, &params, &get_s("branch"), upstream_failed)
+                        .map_err(|e| format!("步骤「{}」条件表达式错误: {e}", pipeline_steps[i].name))?;
+                    if !ok { to_skip.push((i, "条件不满足")); continue; }
+                }
+                ready.push(i);
+            }
+            for &(i, why) in &to_skip {
+                ctx.log("stdout", &format!("跳过步骤「{}」（{}）", pipeline_steps[i].name, why)).await;
+                states_map.insert(i, StepState { index: Some(i), name: pipeline_steps[i].name.clone(), kind: pipeline_steps[i].kind.clone(), status: "skipped".into(), duration_ms: 0, exit_code: 0 });
+                done.insert(i);
+                status_by_idx.insert(i, "skipped".into());
+            }
+            if !to_skip.is_empty() { persist_steps_state(&state, &build_id, &states_map).await; }
+
+            if ready.is_empty() {
+                if done.len() >= pipeline_steps.len() { break; }
+                continue;
+            }
+
+            // 标记运行中状态并落库（前端图实时显示转圈节点）
+            for &i in &ready {
+                states_map.insert(i, StepState { index: Some(i), name: pipeline_steps[i].name.clone(), kind: pipeline_steps[i].kind.clone(), status: "running".into(), duration_ms: 0, exit_code: 0 });
+            }
+            sqlx::query("UPDATE build SET status = 'running', steps_state = $1 WHERE id = $2").bind(serde_json::to_string(&states_map.values().cloned().collect::<Vec<_>>()).unwrap_or_default()).bind(&build_id).execute(&state.db).await.ok();
+
+            let outcomes = futures::future::join_all(ready.iter().map(|&i| {
+                let ctx = ctx.clone();
+                let stp = pipeline_steps[i].clone();
+                let br = get_s("branch");
+                async move { (i, run_with_policy(&ctx, &stp, i, &br).await) }
+            })).await;
+
+            for (i, (st, dur, code, err_msg)) in outcomes {
+                if st != "succeeded" && st != "warning" { ctx.log("stderr", &format!("[{}] {} {}", pipeline_steps[i].name, st, err_msg)).await; }
+                states_map.insert(i, StepState { index: Some(i), name: pipeline_steps[i].name.clone(), kind: pipeline_steps[i].kind.clone(), status: st.clone(), duration_ms: dur, exit_code: code });
+                done.insert(i);
+                status_by_idx.insert(i, st);
+            }
+            persist_steps_state(&state, &build_id, &states_map).await;
+        }
+
+        if ctx.cancelled() { return Err("cancelled".into()); }
+        let has_failed = status_by_idx.values().any(|s| s == "failed");
+        if has_failed {
+            let failed_names: Vec<&str> = status_by_idx.iter().filter(|(_, v)| v.as_str() == "failed").map(|(i, _)| pipeline_steps[*i].name.as_str()).collect();
+            return Err(format!("以下步骤执行失败：{}", failed_names.join("、")));
+        }
+        Ok(())
+    }.await;
+
+    // 收集制品（只要产物已生成）
+    if !artifact_patterns.is_empty() {
+        collect_artifacts(&state, &tenant_id, &build_id, &ctx.workdir, &artifact_patterns).await;
+    }
+
+    let final_status = match (&run_result, ctx.cancelled()) {
+        (_, true) => "canceled",
+        (Ok(()), false) => "succeeded",
+        (Err(_), false) => "failed",
+    };
+    let err_detail = run_result.err().unwrap_or_default();
+    sqlx::query("UPDATE build SET status = $1, finished_at = $2, steps_state = $3 WHERE id = $4")
+        .bind(final_status).bind(db::now_ts()).bind(serde_json::to_string(&states_map.values().cloned().collect::<Vec<_>>()).unwrap_or_default()).bind(&build_id)
+        .execute(&state.db).await.ok();
+    ctx.log("stdout", &format!("构建结束: {final_status} {err_detail}")).await;
+    db::audit(&state.db, &tenant_id, "system", "build.finish", "build", &build_id, if final_status == "succeeded" { "ok" } else { "failed" }, &format!("{final_status} {err_detail}")).await;
+    state.cancel.lock().await.remove(&build_id);
+
+    if final_status == "failed" {
+        fire_alerts(&state, &tenant_id, "build.failed", &json!({ "build_id": build_id, "error": err_detail })).await;
+    } else if final_status == "succeeded" {
+        fire_alerts(&state, &tenant_id, "build.succeeded", &json!({ "build_id": build_id })).await;
+    }
+    Ok(())
+}
+
+async fn persist_steps_state(state: &AppState, build_id: &str, sm: &BTreeMap<usize, StepState>) {
+    let arr: Vec<StepState> = sm.values().cloned().collect();
+    let _ = sqlx::query("UPDATE build SET steps_state = $1 WHERE id = $2").bind(serde_json::to_string(&arr).unwrap_or_default()).bind(build_id).execute(&state.db).await;
+}
+
+async fn run_with_policy(ctx: &BCtx, step: &Step, idx: usize, branch: &str) -> (String, i64, i64, String) {
+    let t0 = Instant::now();
+    if step.kind == "approval" {
+        let approvers = step.approvers.clone().unwrap_or_default();
+        let who_text = if approvers.is_empty() { "管理员".to_string() } else { approvers.join("、") };
+        sqlx::query("UPDATE build SET status = 'waiting_approval' WHERE id = $1").bind(&ctx.build_id).execute(&ctx.state.db).await.ok();
+        ctx.log("stdout", &format!("⏸ 进入人工审批节点「{}」，等待 {} 在构建详情中审批…", step.name, who_text)).await;
+        let r = run_approval_gate(ctx, idx, step.timeout_secs.unwrap_or(86400).max(10), &approvers).await;
+        sqlx::query("UPDATE build SET status = 'running' WHERE id = $1 AND status = 'waiting_approval'").bind(&ctx.build_id).execute(&ctx.state.db).await.ok();
+        let ms = t0.elapsed().as_millis() as i64;
+        return match r {
+            Ok(()) => ("succeeded".into(), ms, 0, String::new()),
+            Err(e) => ("failed".into(), ms, 1, e),
+        };
+    }
+    let retries = step.retries.unwrap_or(0).clamp(0, 10);
+    let timeout_secs = step.timeout_secs.unwrap_or(if matches!(step.kind.as_str(), "shell" | "deploy") { 600 } else { 300 }).max(1);
+    for attempt in 0..=retries {
+        let res = tokio::time::timeout(Duration::from_secs(timeout_secs as u64), run_step(ctx, step, 0)).await;
+        let (code, msg) = match res {
+            Ok(Ok(c)) if c == 0 => return ("succeeded".into(), t0.elapsed().as_millis() as i64, c as i64, String::new()),
+            Ok(Ok(c)) => (c, format!("退出码 {c}")),
+            Ok(Err(e)) => (-1, e),
+            Err(_) => (-1, format!("步骤超时（超过 {} 秒）", timeout_secs)),
+        };
+        if attempt < retries && !ctx.cancelled() {
+            ctx.log("stderr", &format!("[{}] 第 {} 次尝试失败（{}），5 秒后自动重试…", step.name, attempt + 1, msg)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        } else {
+            let ms = t0.elapsed().as_millis() as i64;
+            if step.continue_on_error.unwrap_or(false) && !ctx.cancelled() {
+                ctx.log("stderr", &format!("[{}] 已开启失败继续（continue-on-error），忽略失败并继续后续流程", step.name)).await;
+                return ("warning".into(), ms, code as i64, format!("失败已忽略: {msg}"));
+            }
+            return ("failed".into(), ms, code as i64, msg);
+        }
+    }
+    ("failed".into(), t0.elapsed().as_millis() as i64, -1, "unknown".into())
+}
+
+async fn run_approval_gate(ctx: &BCtx, step_index: usize, timeout_secs: i64, approvers: &[String]) -> Result<(), String> {
+    // 不删除旧记录：服务重启后重新进入本节点时可沿用已批准的结论，不会要求重复审批
+    sqlx::query("INSERT INTO approval_gate (build_id, step_index, status, created_at, required_approvers) VALUES ($1, $2, 'pending', $3, $4) ON CONFLICT (build_id, step_index) DO UPDATE SET required_approvers = EXCLUDED.required_approvers")
+        .bind(&ctx.build_id).bind(step_index as i64).bind(db::now_ts()).bind(serde_json::to_string(approvers).unwrap_or_else(|_| "[]".into()))
+        .execute(&ctx.state.db).await.map_err(|e| format!("创建审批记录失败: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
+    loop {
+        if ctx.cancelled() { return Err("已取消".into()); }
+        if Instant::now() > deadline { return Err("人工审批超时".into()); }
+        let row = sqlx::query("SELECT status, approver FROM approval_gate WHERE build_id = $1 AND step_index = $2")
+            .bind(&ctx.build_id).bind(step_index as i64).fetch_optional(&ctx.state.db).await;
+        if let Ok(Some(r)) = row {
+            let st = db::col_str(&r, "status");
+            let who = db::col_str(&r, "approver");
+            if st == "approved" { ctx.log("stdout", &format!("✔ 审批通过（审批人：{who}），继续执行后续节点")).await; return Ok(()); }
+            if st == "rejected" { return Err(format!("审批被 {who} 拒绝")); }
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+}
+
+pub async fn dry_run_toolchain(workdir: &str, tc: &Value) -> Vec<Value> {
+    let jdk = tc.get("jdk").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let node = tc.get("node").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let maven = tc.get("maven").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let rust = tc.get("rust").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let go = tc.get("go").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let m = probe_toolchain_versions_local(workdir, &BTreeMap::new()).await;
+    let mut out = Vec::new();
+    let mut push = |name: &str, want: Option<&str>, raw: &str, got: Option<String>, ok: bool| {
+        if let Some(w) = want { out.push(json!({ "tool": name, "want": w, "got": got.unwrap_or_else(|| "未安装".into()), "raw": raw, "ok": ok })); }
+    };
+    let jraw = m.get("JAVA_VER").map(String::as_str).unwrap_or("");
+    let jgot = parse_major_of_version_line(jraw, "jdk");
+    push("JDK", jdk, jraw, jgot.clone(), jgot.as_deref() == jdk);
+    let nraw = m.get("NODE_VER").map(String::as_str).unwrap_or("");
+    let ngot = parse_major_of_version_line(nraw, "node");
+    push("Node", node, nraw, ngot.clone(), ngot.as_deref() == node);
+    let mraw = m.get("MVN_VER").map(String::as_str).unwrap_or("");
+    let mgot = parse_maven_minor(mraw);
+    push("Maven", maven, mraw, mgot.clone(), mgot.as_deref() == maven || (maven == Some("3.9") && mgot.as_deref() == Some("3.8")));
+    let rraw = m.get("RUST_VER").map(String::as_str).unwrap_or("");
+    let rv = rraw.strip_prefix("rustc ").unwrap_or(rraw).split_whitespace().next().unwrap_or("");
+    push("Rust", rust, rraw, if rv.is_empty() { None } else { Some(rv.to_string()) }, rust.map(|w| if w == "stable" { !rv.is_empty() } else { rv == w || rv.starts_with(&format!("{w}.")) }).unwrap_or(false));
+    let graw = m.get("GO_VER").map(String::as_str).unwrap_or("");
+    let gg = parse_go_version(graw);
+    push("Go", go, graw, gg.clone(), gg.map(|v| go.map(|w| v == w || v.starts_with(&format!("{w}."))).unwrap_or(false)).unwrap_or(false));
+    out
+}
+
+async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String> {
+    let target: String = step.target.clone().unwrap_or_else(|| if ctx.target_kind.is_empty() { "local".into() } else { ctx.target_kind.clone() });
+    let target = target.as_str();
+    match step.kind.as_str() {
+        "shell" | "deploy" => {
+            let cmd = step.cmd.clone().ok_or("shell 步骤缺少 cmd")?;
+            if step.kind == "deploy" && target == "remote" && step.action_id.is_some() {
+                return ctx_exec_action(ctx, step.action_id.clone().unwrap()).await;
+            }
+            ctx.run_shell_on_target(target, &cmd).await
+        }
+        "remote_action" => {
+            let aid = step.action_id.clone().ok_or("remote_action 步骤缺少 action_id")?;
+            ctx_exec_action(ctx, aid).await
+        }
+        "health_check" => {
+            let services = step.services.clone().unwrap_or_default();
+            do_health_check(ctx, target, &services, step.base_url.clone()).await
+        }
+        "ai_api_test" => {
+            let openapi_ref = step.openapi.clone().unwrap_or_else(|| "openapi.json".into());
+            let base_url = step.base_url.clone().unwrap_or_default();
+            let ids = generate_cases_with_ai(ctx, &openapi_ref).await?;
+            run_api_cases(ctx, &ids, &base_url).await
+        }
+        "run_tests" | "api_test" => {
+            let pid = sqlx::query("SELECT project_id FROM build WHERE id = $1").bind(&ctx.build_id).fetch_one(&ctx.state.db).await
+                .map(|r| db::col_str(&r, "project_id")).unwrap_or_default();
+            let rows = load_project_cases(&ctx.state, &ctx.tenant_id, &pid).await.map_err(|e| e.to_string())?;
+            let ids: Vec<String> = rows.iter().map(|r| db::col_str(r, "id")).collect();
+            run_api_cases(ctx, &ids, step.base_url.as_deref().unwrap_or("")).await
+        }
+        "ui_test" => run_playwright_test(ctx, step).await,
+        "upload" => {
+            let sid = step.server_id.clone().ok_or("upload 步骤缺少 server_id（请先在「服务器管理」添加服务器）")?;
+            let pat = step.local.clone().unwrap_or_default();
+            let workdir = PathBuf::from(&ctx.workdir);
+            let pattern = workdir.join(&pat).to_string_lossy().to_string();
+            let mut files: Vec<String> = glob::glob(&pattern).map_err(|e| format!("上传路径 glob 无效: {e}"))?
+                .filter_map(|r| r.ok()).filter(|p| p.is_file() && p.starts_with(&workdir))
+                .map(|p| p.to_string_lossy().to_string()).collect();
+            if files.is_empty() { return Err(format!("未找到待上传文件: {}", pat)); }
+            files.sort();
+            ctx.log("stdout", &format!("上传 {} 个文件到服务器 {}", files.len(), sid)).await;
+            let (code, output) = crate::upload::upload_files(&ctx.state, &ctx.tenant_id, &sid, &files, step.remote_dir.as_deref()).await?;
+            for l in output.lines() { ctx.log("stdout", l).await; }
+            Ok(code as i32)
+        }
+        _ => Err(format!("未知步骤类型: {}", step.kind)),
+    }
+}
+
+async fn ctx_exec_action(ctx: &BCtx, action_id: String) -> Result<i32, String> {
+    let server = ctx.target_server.clone().ok_or("remote_action 需要 target_server")?;
+    let server_id = ctx.state.mcp.resolve_server(&server).await?;
+    ctx.log("stdout", &format!("run_action action_id={action_id} on {server}")).await;
+    let v = ctx.state.mcp.call_tool("run_action", json!({ "serverId": server_id, "actionId": action_id }), 300).await?;
+    if let Some(out) = v.get("output").and_then(|o| o.as_str()) {
+        for l in out.lines() { ctx.log("stdout", l).await; }
+    }
+    Ok(v.get("exitCode").and_then(|c| c.as_i64()).unwrap_or(if v.get("success").and_then(|b| b.as_bool()).unwrap_or(false) { 0 } else { 1 }) as i32)
+}
+
+async fn do_health_check(ctx: &BCtx, target: &str, services: &[String], base_url: Option<String>) -> Result<i32, String> {
+    let mut checks_ok = true;
+    if target == "remote" {
+        let server = ctx.target_server.clone().ok_or("远端健康检查需要 target_server")?;
+        let server_id = ctx.state.mcp.resolve_server(&server).await?;
+        let v = ctx.state.mcp.call_tool("check_server", json!({ "serverId": server_id, "services": services }), 60).await.map_err(|e| format!("check_server 失败: {e}"))?;
+        let summary = serde_json::to_string(&v).unwrap_or_default();
+        ctx.log("stdout", &format!("check_server: {summary}")).await;
+        if let Some(arr) = v.get("services").and_then(|s| s.as_array()) {
+            for s in arr {
+                let state = s.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                if state != "active" { checks_ok = false; }
+            }
+        }
+    }
+    if let Some(url) = base_url.filter(|s| !s.is_empty()) {
+        let mut ok = false;
+        for attempt in 1..=3 {
+            match ctx.state.http.get(&url).timeout(Duration::from_secs(8)).send().await {
+                Ok(r) if r.status().is_success() => { ctx.log("stdout", &format!("HTTP {url} -> {}", r.status())).await; ok = true; break; }
+                Ok(r) => ctx.log("stderr", &format!("HTTP {url} -> {} (attempt {attempt})", r.status())).await,
+                Err(e) => ctx.log("stderr", &format!("HTTP {url} 连接失败: {e} (attempt {attempt})")).await,
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        if !ok { checks_ok = false; }
+    }
+    Ok(if checks_ok { 0 } else { 1 })
+}
+
+fn extract_json_array(text: &str) -> Result<Value, String> {
+    let cleaned = text.replace("```json", "").replace("```", "");
+    let start = cleaned.find('[').ok_or("模型返回中未找到 JSON 数组")?;
+    let end = cleaned.rfind(']').ok_or("模型返回中 JSON 数组未闭合")?;
+    serde_json::from_str(&cleaned[start..=end]).map_err(|e| format!("JSON 解析失败: {e}"))
+}
+
+pub async fn decrypt_credential(state: &Arc<AppState>, tenant_id: &str, cred_id: &str) -> Result<String, String> {
+    let row = sqlx::query("SELECT ciphertext FROM credential WHERE id = $1 AND tenant_id = $2")
+        .bind(cred_id).bind(tenant_id).fetch_optional(&state.db).await.map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("凭据不存在: {cred_id}"))?;
+    crypto::open(&state.key, &db::col_str(&row, "ciphertext"))
+}
+
+async fn resolve_kunaiproxy_key(state: &Arc<AppState>, tenant_id: &str) -> Result<String, String> {
+    let mut key = state.cfg.kunaiproxy_key.clone();
+    if let Some(cid) = key.strip_prefix("cred:") {
+        key = decrypt_credential(state, tenant_id, cid).await?;
+    }
+    Ok(key)
+}
+
+async fn generate_cases_with_ai(ctx: &BCtx, openapi_ref: &str) -> Result<Vec<String>, String> {
+    let project_id: String = sqlx::query("SELECT project_id FROM build WHERE id = $1").bind(&ctx.build_id).fetch_one(&ctx.state.db).await
+        .map(|r| db::col_str(&r, "project_id")).unwrap_or_default();
+    let ids = generate_cases_standalone(&ctx.state, &ctx.tenant_id, &project_id, openapi_ref, &ctx.workdir, Some(&ctx.build_id)).await?;
+    ctx.log("stdout", &format!("已落库 {} 条确定性用例（可审、可复跑），开始执行…", ids.len())).await;
+    Ok(ids)
+}
+
+pub async fn generate_cases_standalone(
+    state: &Arc<AppState>, tenant_id: &str, project_id: &str, openapi_ref: &str, workdir: &str, build_tag: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let spec = if openapi_ref.starts_with('{') {
+        openapi_ref.to_string()
+    } else if openapi_ref.starts_with("http://") || openapi_ref.starts_with("https://") {
+        state.http.get(openapi_ref).timeout(Duration::from_secs(15)).send().await.map_err(|e| format!("OpenAPI 拉取失败: {e}"))?
+            .text().await.map_err(|e| e.to_string())?
+    } else {
+        let p = Path::new(workdir).join(openapi_ref);
+        tokio::fs::read_to_string(&p).await.map_err(|e| format!("读取 OpenAPI 文件 {} 失败: {e}", p.display()))?
+    };
+    if spec.len() > 200_000 { return Err("OpenAPI 内容超过 200KB，请裁剪后再生成".into()); }
+
+    let base = state.cfg.kunaiproxy_url.trim_end_matches('/').to_string();
+    let key = resolve_kunaiproxy_key(state, tenant_id).await?;
+    let model = if !state.cfg.kunaiproxy_model.is_empty() {
+        state.cfg.kunaiproxy_model.clone()
+    } else {
+        let mut req = state.http.get(format!("{base}/v1/models")).timeout(Duration::from_secs(15));
+        if !key.is_empty() { req = req.bearer_auth(&key); }
+        let r = req.send().await.map_err(|e| format!("无法连接 KunAIProxy: {e}"))?;
+        let v: Value = r.json().await.map_err(|e| format!("模型列表解析失败: {e}"))?;
+        v.get("data").and_then(|d| d.get(0)).and_then(|m| m.get("id")).and_then(|i| i.as_str())
+            .unwrap_or("").to_string()
+    };
+    if model.is_empty() { return Err("KunAIProxy 无可用模型，请设置 KUNAIPROXY_MODEL".into()); }
+
+    let mut req = state.http.post(format!("{base}/v1/chat/completions")).json(&json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": "你是 API 测试专家。根据用户提供的 OpenAPI 规范生成确定性的 HTTP API 测试用例。只输出 JSON 数组，不要任何解释或 markdown 围栏。每个元素字段：name(string), method(GET/POST/PUT/DELETE/PATCH), path(以/开头的路径), headers(对象,可空), body(字符串,可空,合法JSON请求体), expected_status(整数)。优先覆盖正常路径、参数校验失败(400/422)、资源不存在(404)。" },
+            { "role": "user", "content": format!("OpenAPI 规范如下：\n\n{spec}") }
+        ]
+    })).timeout(Duration::from_secs(180));
+    if !key.is_empty() { req = req.bearer_auth(&key); }
+    let resp = req.send().await.map_err(|e| format!("KunAIProxy 请求失败: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(|e| format!("KunAIProxy 响应解析失败: {e}"))?;
+    if !status.is_success() { return Err(format!("KunAIProxy 返回 {status}: {}", body.to_string().chars().take(300).collect::<String>())); }
+    let content = body.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str()).ok_or("KunAIProxy 响应缺少 message.content")?;
+    let arr = extract_json_array(content)?;
+    let items = arr.as_array().ok_or("返回非数组")?;
+    let mut ids = Vec::new();
+    let tenant_id = tenant_id.to_string();
+    let suite = match build_tag {
+        Some(b) => format!("AI · {}", &b[..b.len().min(8)]),
+        None => "AI · 手动生成".to_string(),
+    };
+    for item in items.iter().take(100) {
+        let method = item.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_uppercase();
+        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
+        if !["GET", "POST", "PUT", "DELETE", "PATCH"].contains(&method.as_str()) || !path.starts_with('/') { continue; }
+        let id = db::new_id();
+        sqlx::query("INSERT INTO test_case (id, tenant_id, project_id, suite_name, name, kind, method, path, headers_json, body, expected_status, expected_contains, script, ai_generated, created_at) VALUES ($1, $2, $3, $4, $5, 'api', $6, $7, $8, $9, $10, NULL, NULL, 1, $11)")
+            .bind(&id).bind(&tenant_id).bind(&project_id).bind(&suite)
+            .bind(item.get("name").and_then(|v| v.as_str()).unwrap_or("AI case"))
+            .bind(&method).bind(&path)
+            .bind(item.get("headers").map(|h| h.to_string()).unwrap_or_else(|| "{}".into()))
+            .bind(item.get("body").and_then(|b| b.as_str()).map(str::to_string))
+            .bind(item.get("expected_status").and_then(|s| s.as_i64()).unwrap_or(200))
+            .bind(db::now_ts()).execute(&state.db).await.map_err(|e| e.to_string())?;
+        ids.push(id);
+    }
+    if ids.is_empty() { return Err("模型未产出有效 API 用例".into()); }
+    Ok(ids)
+}
+
+async fn load_project_cases(state: &Arc<AppState>, tenant_id: &str, project_id: &str) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
+    let rows = sqlx::query("SELECT * FROM test_case WHERE tenant_id = $1 AND project_id = $2 AND kind = 'api' ORDER BY created_at DESC")
+        .bind(tenant_id).bind(project_id).fetch_all(&state.db).await?;
+    Ok(rows)
+}
+
+pub async fn execute_test_cases(
+    state: &Arc<AppState>, tenant_id: &str, build_id: Option<&str>, case_ids: &[String], base_url: &str,
+    workdir: &str, env: &BTreeMap<String, String>, params: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let run_id = db::new_id();
+    let mut total = 0i64;
+    let mut passed = 0i64;
+    let b_id = build_id.map(str::to_string);
+    sqlx::query("INSERT INTO test_run (id, tenant_id, build_id, kind, status, total, passed, base_url, started_at) VALUES ($1, $2, $3, 'api', 'running', 0, 0, $4, $5)")
+        .bind(&run_id).bind(tenant_id).bind(&b_id).bind(base_url).bind(db::now_ts()).execute(&state.db).await.map_err(|e| e.to_string())?;
+
+    let kind_hint = if case_ids.is_empty() { "api" } else { "" };
+    let _ = kind_hint;
+    for cid in case_ids {
+        let row = sqlx::query("SELECT * FROM test_case WHERE id = $1 AND tenant_id = $2").bind(cid).bind(tenant_id)
+            .fetch_optional(&state.db).await.map_err(|e| e.to_string())?;
+        let Some(row) = row else { continue; };
+        let kind = db::col_str(&row, "kind");
+        let name = db::col_str(&row, "name");
+        let ai = db::col_i64(&row, "ai_generated");
+        total += 1;
+        let t0 = Instant::now();
+        let (ok, detail, evidence) = if kind == "api" {
+            run_one_api_case(state, &row, base_url, params).await
+        } else {
+            run_playwright_case(state, &row, workdir, env).await
+        };
+        let ms = t0.elapsed().as_millis() as i64;
+        if ok { passed += 1; }
+        sqlx::query("INSERT INTO test_result (id, tenant_id, run_id, case_id, name, kind, status, duration_ms, error, evidence_path, ai_generated) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
+            .bind(db::new_id()).bind(tenant_id).bind(&run_id).bind(cid).bind(&name).bind(&kind)
+            .bind(if ok { "passed" } else { "failed" }).bind(ms).bind(if ok { None } else { Some(detail) }).bind(evidence).bind(ai)
+            .execute(&state.db).await.map_err(|e| e.to_string())?;
+    }
+    let status = if total > 0 && passed == total { "succeeded" } else { "failed" };
+    sqlx::query("UPDATE test_run SET status = $1, total = $2, passed = $3, finished_at = $4 WHERE id = $5")
+        .bind(status).bind(total).bind(passed).bind(db::now_ts()).bind(&run_id).execute(&state.db).await.map_err(|e| e.to_string())?;
+    Ok(run_id)
+}
+
+async fn run_api_cases(ctx: &BCtx, ids: &[String], base_url: &str) -> Result<i32, String> {
+    let run_id = execute_test_cases(&ctx.state, &ctx.tenant_id, Some(&ctx.build_id), ids, base_url, &ctx.workdir, &ctx.env, &ctx.params).await?;
+    let row = sqlx::query("SELECT status, total, passed FROM test_run WHERE id = $1").bind(&run_id).fetch_one(&ctx.state.db).await.map_err(|e| e.to_string())?;
+    let total = db::col_i64(&row, "total");
+    let passed = db::col_i64(&row, "passed");
+    ctx.log("stdout", &format!("测试执行完成：{passed}/{total} 通过")).await;
+    if total == 0 { ctx.log("stderr", "没有可执行的测试用例").await; return Ok(1); }
+    Ok(if passed == total { 0 } else { 1 })
+}
+
+fn subst_params(s: &str, params: &BTreeMap<String, String>) -> String {
+    let mut out = s.to_string();
+    for (k, v) in params { out = out.replace(&format!("{{{{{k}}}}}"), v).replace(&format!("${{{k}}}"), v); }
+    out
+}
+
+async fn run_one_api_case(state: &Arc<AppState>, row: &sqlx::postgres::PgRow, base_url: &str, params: &BTreeMap<String, String>) -> (bool, String, Option<String>) {
+    let path = subst_params(&db::col_str(row, "path"), params);
+    let url = if path.starts_with("http://") || path.starts_with("https://") {
+        path
+    } else if !base_url.is_empty() {
+        format!("{}{}", base_url.trim_end_matches('/'), path)
+    } else {
+        return (false, "未指定测试目标 base_url（用例 path 为相对路径）".into(), None);
+    };
+    let method_str = db::col_str(row, "method");
+    let method = reqwest::Method::from_bytes(method_str.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut req = state.http.request(method, &url).timeout(Duration::from_secs(15));
+    let headers_str = db::col_str(row, "headers_json");
+    let mut has_ct = false;
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&headers_str) {
+        for (k, v) in map { if k.eq_ignore_ascii_case("content-type") { has_ct = true; } req = req.header(k, subst_params(&v, params)); }
+    }
+    let body = db::col_opt(row, "body").unwrap_or_default();
+    if !body.is_empty() {
+        if !has_ct { req = req.header("Content-Type", "application/json"); }
+        req = req.body(subst_params(&body, params));
+    }
+    let expected = db::col_i64(row, "expected_status") as u16;
+    let contains = db::col_opt(row, "expected_contains");
+    match req.send().await {
+        Ok(r) => {
+            let st = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            let mut ok = st == expected;
+            let mut why = if st != expected { format!("期望状态 {expected}，实际 {st}") } else { String::new() };
+            if let Some(c) = contains.filter(|c| !c.is_empty()) {
+                if !text.contains(&c) { ok = false; why = format!("响应未包含期望内容「{c}」"); }
+            }
+            if !ok {
+                // 保存失败证据 JSON 文件
+                let evid_dir = state.cfg.data_dir.join("evidence");
+                let _ = std::fs::create_dir_all(&evid_dir);
+                let fname = format!("{}.json", db::new_id());
+                let fp = evid_dir.join(&fname);
+                let snippet: String = text.chars().take(4000).collect();
+                let ev = json!({ "url": url, "method": method_str, "expected_status": expected, "actual_status": st, "body_snippet": snippet });
+                if std::fs::write(&fp, serde_json::to_string_pretty(&ev).unwrap_or_default()).is_ok() {
+                    return (false, format!("{why}（响应片段: {}）", snippet.chars().take(200).collect::<String>()), Some(fp.display().to_string()));
+                }
+                (false, why, None)
+            } else { (true, String::new(), None) }
+        }
+        Err(e) => (false, format!("请求失败 {url}: {e}"), None),
+    }
+}
+
+async fn run_playwright_test(ctx: &BCtx, step: &Step) -> Result<i32, String> {
+    let script = step.script.clone().ok_or("ui_test 缺少 script（Playwright 用例路径）")?;
+    let out_dir = ctx.state.cfg.data_dir.join("evidence").join(&ctx.build_id);
+    std::fs::create_dir_all(&out_dir).ok();
+    let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
+    let code = run_streaming_local(&ctx.state, &ctx.tenant_id, &ctx.build_id, &ctx.seq, &ctx.secrets, &ctx.workdir, &cmd, &ctx.env, 300, &ctx.cancel).await?;
+    attach_playwright_evidence(&ctx.state, &ctx.tenant_id, &ctx.build_id, &out_dir, &script).await;
+    Ok(code)
+}
+
+async fn run_playwright_case(state: &Arc<AppState>, row: &sqlx::postgres::PgRow, workdir: &str, env: &BTreeMap<String, String>) -> (bool, String, Option<String>) {
+    let script = db::col_str(row, "script").trim().to_string();
+    if script.is_empty() { return (false, "UI 用例未配置 script 路径".into(), None); }
+    let out_dir = state.cfg.data_dir.join("evidence").join(db::col_str(row, "id"));
+    std::fs::create_dir_all(&out_dir).ok();
+    let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
+    let out = Command::new("bash").arg("-lc").arg(&cmd).current_dir(workdir).envs(env.clone())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output().await;
+    match out {
+        Ok(o) => {
+            let ev = find_first_evidence(&out_dir);
+            if o.status.success() { (true, String::new(), ev) }
+            else { (false, format!("Playwright 退出码 {:?}:\n{}", o.status.code(), String::from_utf8_lossy(&o.stderr).chars().take(1500).collect::<String>()), ev) }
+        }
+        Err(e) => (false, format!("启动 Playwright 失败: {e}"), None),
+    }
+}
+
+fn find_first_evidence(dir: &Path) -> Option<String> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_first_evidence(&p) { return Some(f); }
+        } else if p.extension().map(|x| x == "png" || x == "webm").unwrap_or(false) {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
+async fn attach_playwright_evidence(state: &Arc<AppState>, tenant_id: &str, build_id: &str, out_dir: &Path, script: &str) {
+    let run_id = db::new_id();
+    let found = find_first_evidence(out_dir);
+    let ok = found.is_some() || out_dir.exists();
+    sqlx::query("INSERT INTO test_run (id, tenant_id, build_id, kind, status, total, passed, base_url, started_at) VALUES ($1, $2, $3, 'ui', $4, 1, $5, NULL, $6)")
+        .bind(&run_id).bind(tenant_id).bind(build_id).bind("succeeded").bind(1).bind(db::now_ts()).execute(&state.db).await.ok();
+    sqlx::query("INSERT INTO test_result (id, tenant_id, run_id, case_id, name, kind, status, duration_ms, error, evidence_path, ai_generated) VALUES ($1, $2, $3, NULL, $4, 'ui', 'succeeded', 0, NULL, $5, 0)")
+        .bind(db::new_id()).bind(tenant_id).bind(&run_id).bind(format!("Playwright: {script}")).bind(found.clone().or_else(|| if ok { None } else { None })).execute(&state.db).await.ok();
+}
+
+async fn collect_artifacts(state: &Arc<AppState>, tenant_id: &str, build_id: &str, workdir: &str, patterns: &[String]) {
+    let dest_dir = state.cfg.data_dir.join("artifacts").join(build_id);
+    std::fs::create_dir_all(&dest_dir).ok();
+    let mut copied = 0;
+    for pat in patterns.iter().take(20) {
+        let full = format!("{}/{}", workdir.trim_end_matches('/'), pat);
+        if let Ok(paths) = glob::glob(&full) {
+            for p in paths.flatten().filter(|p| p.is_file()).take(20) {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    let base = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| db::new_id());
+                    let dest = dest_dir.join(format!("{}-{}", copied, base));
+                    if std::fs::write(&dest, &bytes).is_ok() {
+                        sqlx::query("INSERT INTO artifact (id, tenant_id, build_id, name, path, size, sha256, storage) VALUES ($1, $2, $3, $4, $5, $6, $7, 'local')")
+                            .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(&base).bind(dest.display().to_string())
+                            .bind(bytes.len() as i64).bind(crypto::sha256_hex(&bytes)).execute(&state.db).await.ok();
+                        copied += 1;
+                    }
+                }
+            }
+        }
+    }
+    tracing::info!("collected {copied} artifacts for build {build_id}");
+}
+
+// ───────────────────────── 部署 / 审批 / 回滚 ─────────────────────────
+
+pub fn spawn_deployment(state: Arc<AppState>, deployment_id: String) {
+    tokio::spawn(async move {
+        if let Err(e) = execute_deployment(state, deployment_id).await {
+            tracing::error!("deployment failed: {e}");
+        }
+    });
+}
+
+pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<(), String> {
+    let row = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, e.config_json, p.steps_json, p.target_kind, p.target_server, b.workdir, b.pipeline_id FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN build b ON b.id = d.build_id JOIN pipeline p ON p.id = b.pipeline_id WHERE d.id = $1")
+        .bind(&dep_id).fetch_one(&state.db).await.map_err(|e| format!("deployment not found: {e}"))?;
+    let get_s = |c: &str| db::col_str(&row, c);
+    let tenant_id = get_s("tenant_id");
+    let env_cfg: Value = serde_json::from_str(&get_s("config_json")).unwrap_or(json!({}));
+    let target_kind = env_cfg.get("target_kind").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| get_s("target_kind"));
+    let target_server = env_cfg.get("target_server").and_then(|v| v.as_str()).map(str::to_string)
+        .or_else(|| { let s = get_s("target_server"); if s.is_empty() { None } else { Some(s) } });
+    let steps: Vec<Step> = serde_json::from_str(&get_s("steps_json")).unwrap_or_default();
+    let workdir = get_s("workdir");
+    let base_url = env_cfg.get("base_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let deploy_services: Vec<String> = env_cfg.get("services").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+
+    sqlx::query("UPDATE deployment SET status = $1, error = NULL WHERE id = $2").bind("running").bind(&dep_id).execute(&state.db).await.ok();
+
+    let mut ctx = BCtx {
+        state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
+        workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
+        cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server,
+    };
+
+    let run: Result<Value, String> = async {
+        let mut deploy_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "remote_action" || s.kind == "deploy").collect();
+        if deploy_steps.is_empty() {
+            deploy_steps = steps.iter().filter(|s| s.kind == "shell" && s.name.to_lowercase().contains("deploy")).collect();
+        }
+        if deploy_steps.is_empty() { return Err("流水线中未定义部署步骤（kind=remote_action 或 deploy）".into()); }
+
+        for s in &deploy_steps {
+            let code = run_step(&ctx, s, steps.len()).await.map_err(|e| format!("部署步骤 {} 出错: {e}", s.name))?;
+            if code != 0 { return Err(format!("部署步骤 {} 失败 exit={code}", s.name)); }
+        }
+
+        let mut health_obj = json!({});
+        let mut healthy = true;
+        let health_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "health_check").collect();
+        if !health_steps.is_empty() {
+            let n_h = health_steps.len();
+            for hs in &health_steps {
+                let code = run_step(&ctx, hs, steps.len()).await.unwrap_or(1);
+                if code != 0 { healthy = false; }
+            }
+            health_obj = json!({ "steps_checked": n_h });
+        } else if !base_url.is_empty() {
+            let code = do_health_check(&ctx, "local", &[], Some(base_url.clone())).await.unwrap_or(1);
+            health_obj = json!({ "health_url": base_url, "ok": code == 0 });
+            if code != 0 { healthy = false; }
+        } else if !deploy_services.is_empty() && ctx.target_kind == "remote" {
+            let code = do_health_check(&ctx, "remote", &deploy_services, None).await.unwrap_or(1);
+            health_obj = json!({ "services": deploy_services, "ok": code == 0 });
+            if code != 0 { healthy = false; }
+        }
+
+        if healthy { Ok(health_obj) } else { Err("部署后健康检查未通过".into()) }
+    }.await;
+
+    let ok = run.is_ok();
+    let (err, health_json) = match run {
+        Ok(h) => (None, serde_json::to_string(&h).unwrap_or_default()),
+        Err(e) => (Some(e), "{}".into()),
+    };
+    sqlx::query("UPDATE deployment SET status = $1, error = $2, health_json = $3, finished_at = $4 WHERE id = $5")
+        .bind(if ok { "succeeded" } else { "failed" }).bind(&err).bind(&health_json).bind(db::now_ts()).bind(&dep_id)
+        .execute(&state.db).await.ok();
+    db::audit(&state.db, &tenant_id, "system", "deployment.finish", "deployment", &dep_id, if ok { "ok" } else { "failed" }, &err.clone().unwrap_or_else(|| "ok".into())).await;
+    if ok {
+        fire_alerts(&state, &tenant_id, "deployment.succeeded", &json!({ "deployment_id": dep_id })).await;
+    } else {
+        fire_alerts(&state, &tenant_id, "deployment.failed", &json!({ "deployment_id": dep_id, "error": err })).await;
+    }
+    Ok(())
+}
+
+pub async fn create_and_dispatch_deployment(
+    state: &Arc<AppState>, tenant_id: &str, build_id: &str, environment_id: &str,
+    strategy: &str, deployed_by: &str, role: &str, rollback_of: Option<&str>, force_approval: bool,
+) -> Result<String, String> {
+    let env_row = sqlx::query("SELECT * FROM environment WHERE id = $1 AND tenant_id = $2").bind(environment_id).bind(tenant_id)
+        .fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("环境不存在")?;
+    let env_type = db::col_str(&env_row, "env_type");
+    let env_cfg: Value = serde_json::from_str(&db::col_str(&env_row, "config_json")).unwrap_or(json!({}));
+    let project_id = db::col_str(&env_row, "project_id");
+    let cfg_approval = env_cfg.get("require_approval").and_then(|v| v.as_bool()).unwrap_or(false);
+    let need_approval = force_approval || cfg_approval || (env_type != "test" && role != "admin");
+
+    let dep_id = db::new_id();
+    let status = if need_approval { "awaiting_approval" } else { "queued" };
+    sqlx::query("INSERT INTO deployment (id, tenant_id, project_id, build_id, environment_id, status, strategy, rollback_of, deployed_by, health_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}', $10)")
+        .bind(&dep_id).bind(tenant_id).bind(&project_id).bind(build_id).bind(environment_id).bind(status)
+        .bind(strategy).bind(rollback_of).bind(deployed_by).bind(db::now_ts()).execute(&state.db).await.map_err(|e| e.to_string())?;
+    if need_approval {
+        db::audit(&state.db, tenant_id, deployed_by, "deployment.await_approval", "deployment", &dep_id, "ok", &format!("env_type={env_type}")).await;
+    } else {
+        spawn_deployment(state.clone(), dep_id.clone());
+    }
+    Ok(dep_id)
+}
+
+pub async fn dispatch_alert_test(state: &Arc<AppState>, tenant_id: &str, rule_id: &str) -> Result<String, String> {
+    let row = sqlx::query("SELECT * FROM alert_rule WHERE id = $1 AND tenant_id = $2").bind(rule_id).bind(tenant_id)
+        .fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("告警规则不存在")?;
+    deliver_alert(state, tenant_id, &row, "alert.test", &json!({ "message": "KunAIFlow 测试告警" })).await
+}
+
+async fn deliver_alert(state: &Arc<AppState>, tenant_id: &str, rule: &sqlx::postgres::PgRow, event: &str, payload: &Value) -> Result<String, String> {
+    let channel = db::col_str(rule, "channel");
+    let target = db::col_str(rule, "target");
+    let rule_id = db::col_str(rule, "id");
+    let (status, detail) = if channel == "webhook" {
+        if !target.starts_with("http://") && !target.starts_with("https://") {
+            ("failed".to_string(), "Webhook 地址必须以 http(s):// 开头".to_string())
+        } else {
+            match state.http.post(&target).json(&json!({ "event": event, "tenant_id": tenant_id, "ts": db::now_ts(), "data": payload }))
+                .timeout(Duration::from_secs(10)).send().await
+            {
+                Ok(r) if r.status().is_success() => ("sent".to_string(), format!("HTTP {}", r.status())),
+                Ok(r) => ("failed".to_string(), format!("HTTP {}", r.status())),
+                Err(e) => ("failed".to_string(), format!("发送失败: {e}")),
+            }
+        }
+    } else {
+        ("skipped".to_string(), "邮件投递需配置 SMTP（当前版本实现 Webhook 通道）".to_string())
+    };
+    sqlx::query("INSERT INTO alert_delivery (id, tenant_id, rule_id, event, channel, status, detail, ts) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+        .bind(db::new_id()).bind(tenant_id).bind(&rule_id).bind(event).bind(&channel).bind(&status).bind(&detail).bind(db::now_ts())
+        .execute(&state.db).await.ok();
+    if status == "sent" { Ok(detail) } else { Err(detail) }
+}
+
+pub async fn fire_alerts(state: &Arc<AppState>, tenant_id: &str, event: &str, payload: &Value) {
+    let Ok(rules) = sqlx::query("SELECT * FROM alert_rule WHERE tenant_id = $1 AND enabled = 1").bind(tenant_id).fetch_all(&state.db).await else { return; };
+    for r in rules {
+        let re = db::col_str(&r, "event");
+        let matched = re == "*" || re == event || (re.ends_with('*') && event.starts_with(re.trim_end_matches('*')));
+        if matched { let _ = deliver_alert(state, tenant_id, &r, event, payload).await; }
+    }
+}

@@ -1,0 +1,129 @@
+use serde_json::{json, Map, Value};
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::Row;
+
+use crate::crypto;
+use crate::error::ApiResult;
+
+pub fn now_ts() -> String {
+    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
+pub fn new_id() -> String { uuid::Uuid::now_v7().to_string() }
+
+pub async fn init_pool(raw_url: &str) -> Result<PgPool, sqlx::Error> {
+    let url = if raw_url.contains("connect_timeout=") { raw_url.to_string() } else {
+        format!("{}{}connect_timeout=5", raw_url, if raw_url.contains('?') { '&' } else { '?' })
+    };
+    let pool = PgPoolOptions::new().max_connections(10)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&url).await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+
+async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let tables = [
+        "CREATE TABLE IF NOT EXISTS tenant (id VARCHAR(36) PRIMARY KEY, name VARCHAR(128) NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS app_user (id VARCHAR(36) PRIMARY KEY, username VARCHAR(128) NOT NULL, password_hash VARCHAR(128) NOT NULL, salt VARCHAR(64) NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS tenant_member (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, user_id VARCHAR(36) NOT NULL, role VARCHAR(16) NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS session (token VARCHAR(128) PRIMARY KEY, user_id VARCHAR(36) NOT NULL, tenant_id VARCHAR(36) NOT NULL, expires_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS project (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, repo_url VARCHAR(512), local_dir VARCHAR(512), default_branch VARCHAR(128) NOT NULL, webhook_secret VARCHAR(128) NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS pipeline (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, trigger_kind VARCHAR(32) NOT NULL, target_kind VARCHAR(16) NOT NULL, target_server VARCHAR(128), steps_json TEXT NOT NULL, toolchain_json TEXT NOT NULL, env_json TEXT NOT NULL, artifacts_json TEXT NOT NULL, enabled BIGINT NOT NULL, created_at VARCHAR(32) NOT NULL, repo_workflow_path VARCHAR(255) NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS credential (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36), name VARCHAR(128) NOT NULL, kind VARCHAR(32) NOT NULL, ciphertext TEXT NOT NULL, updated_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS build (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, pipeline_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, commit_sha VARCHAR(128), branch VARCHAR(128), status VARCHAR(24) NOT NULL, trigger_by VARCHAR(128) NOT NULL, params_json TEXT NOT NULL, parent_build_id VARCHAR(36), workdir VARCHAR(512), steps_state TEXT NOT NULL, started_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32), resolved_steps_json TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS build_log (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, build_id VARCHAR(36) NOT NULL, seq BIGINT NOT NULL, ts VARCHAR(32) NOT NULL, stream VARCHAR(16) NOT NULL, line TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS artifact (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, build_id VARCHAR(36) NOT NULL, name VARCHAR(255) NOT NULL, path VARCHAR(512) NOT NULL, size BIGINT NOT NULL, sha256 VARCHAR(128) NOT NULL, storage VARCHAR(16) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS test_case (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, suite_name VARCHAR(128) NOT NULL, name VARCHAR(255) NOT NULL, kind VARCHAR(16) NOT NULL, method VARCHAR(16) NOT NULL, path VARCHAR(512) NOT NULL, headers_json TEXT NOT NULL, body TEXT, expected_status BIGINT NOT NULL, expected_contains VARCHAR(512), script TEXT, ai_generated BIGINT NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS test_run (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, build_id VARCHAR(36), kind VARCHAR(16) NOT NULL, status VARCHAR(24) NOT NULL, total BIGINT NOT NULL, passed BIGINT NOT NULL, base_url VARCHAR(512), started_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32))",
+        "CREATE TABLE IF NOT EXISTS test_result (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, run_id VARCHAR(36) NOT NULL, case_id VARCHAR(36), name VARCHAR(255) NOT NULL, kind VARCHAR(16) NOT NULL, status VARCHAR(24) NOT NULL, duration_ms BIGINT NOT NULL, error TEXT, evidence_path VARCHAR(512), ai_generated BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS environment (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, env_type VARCHAR(16) NOT NULL, config_json TEXT NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS deployment (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, build_id VARCHAR(36) NOT NULL, environment_id VARCHAR(36) NOT NULL, status VARCHAR(24) NOT NULL, strategy VARCHAR(32) NOT NULL, rollback_of VARCHAR(36), deployed_by VARCHAR(128) NOT NULL, approved_by VARCHAR(128), error TEXT, health_json TEXT, created_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32))",
+        "CREATE TABLE IF NOT EXISTS alert_rule (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, event VARCHAR(64) NOT NULL, channel VARCHAR(32) NOT NULL, target VARCHAR(512) NOT NULL, enabled BIGINT NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS alert_delivery (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, rule_id VARCHAR(36), event VARCHAR(64) NOT NULL, channel VARCHAR(32) NOT NULL, status VARCHAR(24) NOT NULL, detail TEXT, ts VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS audit_log (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, ts VARCHAR(32) NOT NULL, actor VARCHAR(128) NOT NULL, action VARCHAR(64) NOT NULL, target_type VARCHAR(64) NOT NULL, target_id VARCHAR(128) NOT NULL, result VARCHAR(16) NOT NULL, detail TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS schedule_job (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, job_type VARCHAR(16) NOT NULL, pipeline_id VARCHAR(36), branch VARCHAR(128) NOT NULL, script TEXT NOT NULL, params_json TEXT NOT NULL, cron_expr VARCHAR(64) NOT NULL, enabled BIGINT NOT NULL, next_run_at VARCHAR(32), last_run_at VARCHAR(32), created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS job_run (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, job_id VARCHAR(36) NOT NULL, job_type VARCHAR(16) NOT NULL, job_name VARCHAR(128) NOT NULL, ref_id VARCHAR(36), trigger_by VARCHAR(128) NOT NULL, status VARCHAR(24) NOT NULL, command TEXT NOT NULL, log TEXT NOT NULL, started_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32))",
+        "CREATE TABLE IF NOT EXISTS trigger_token (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, token_hash VARCHAR(128) NOT NULL, hint VARCHAR(64) NOT NULL, created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS server (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, protocol VARCHAR(16) NOT NULL, host VARCHAR(255) NOT NULL, port BIGINT NOT NULL, username VARCHAR(128) NOT NULL, password_ciphertext TEXT NOT NULL, remote_dir VARCHAR(512) NOT NULL DEFAULT '', created_at VARCHAR(32) NOT NULL)",
+    ];
+    for t in tables {
+        sqlx::query(t).execute(pool).await?;
+    }
+    for idx in [
+        "CREATE INDEX IF NOT EXISTS idx_build_tenant ON build (tenant_id, started_at)",
+        "CREATE INDEX IF NOT EXISTS idx_build_log ON build_log (build_id, seq)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_log (tenant_id, ts)",
+    ] {
+        let _ = sqlx::query(idx).execute(pool).await;
+    }
+    for alter in [
+        "ALTER TABLE pipeline ADD COLUMN IF NOT EXISTS repo_workflow_path VARCHAR(255) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS resolved_steps_json TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE project ADD COLUMN IF NOT EXISTS git_cred_id VARCHAR(36) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS pipeline_name_snap VARCHAR(255) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS project_name_snap VARCHAR(255) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS target_kind_snap VARCHAR(16) NOT NULL DEFAULT ''",
+        "CREATE TABLE IF NOT EXISTS approval_gate (build_id VARCHAR(36) NOT NULL, step_index BIGINT NOT NULL, status VARCHAR(24) NOT NULL, approver VARCHAR(128), created_at VARCHAR(32) NOT NULL, decided_at VARCHAR(32), required_approvers TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (build_id, step_index))",
+        "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS required_approvers TEXT NOT NULL DEFAULT '[]'",
+    ] {
+        let _ = sqlx::query(alter).execute(pool).await;
+    }
+    Ok(())
+}
+
+pub async fn seed_admin(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let t_exists = sqlx::query("SELECT id FROM tenant WHERE id = $1").bind("default").fetch_optional(pool).await?.is_some();
+    if !t_exists {
+        sqlx::query("INSERT INTO tenant (id, name, created_at) VALUES ($1, $2, $3)")
+            .bind("default").bind("默认团队").bind(now_ts()).execute(pool).await?;
+    }
+    let u_exists = sqlx::query("SELECT id FROM app_user WHERE username = $1").bind("admin").fetch_optional(pool).await?.is_some();
+    if !u_exists {
+        let pw = std::env::var("KUNAIFLOW_ADMIN_PASSWORD").unwrap_or_else(|_| "kunaiflow123".into());
+        let uid = new_id();
+        let salt = hex::encode(rand::random::<[u8; 16]>());
+        let hash = crypto::hash_password(&pw, &salt);
+        sqlx::query("INSERT INTO app_user (id, username, password_hash, salt, created_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(&uid).bind("admin").bind(hash).bind(salt).bind(now_ts()).execute(pool).await?;
+        sqlx::query("INSERT INTO tenant_member (id, tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(new_id()).bind("default").bind(&uid).bind("admin").bind(now_ts()).execute(pool).await?;
+        tracing::warn!("seeded default admin account (username=admin), please change password");
+    }
+    Ok(())
+}
+
+pub fn col_str(row: &PgRow, col: &str) -> String {
+    row.try_get::<Option<String>, _>(col).ok().flatten().unwrap_or_default()
+}
+
+pub fn col_opt(row: &PgRow, col: &str) -> Option<String> {
+    row.try_get::<Option<String>, _>(col).ok().flatten()
+}
+
+pub fn col_i64(row: &PgRow, col: &str) -> i64 {
+    row.try_get::<i64, _>(col).unwrap_or(0)
+}
+
+pub fn row_json(row: &PgRow, cols: &[&str]) -> Value {
+    let mut m = Map::new();
+    for c in cols {
+        if let Ok(v) = row.try_get::<i64, _>(*c) {
+            m.insert((*c).into(), json!(v));
+        } else if let Ok(v) = row.try_get::<Option<String>, _>(*c) {
+            m.insert((*c).into(), match v { Some(s) => Value::String(s), None => Value::Null });
+        } else {
+            m.insert((*c).into(), Value::Null);
+        }
+    }
+    Value::Object(m)
+}
+
+pub fn rows_json(rows: &[PgRow], cols: &[&str]) -> Value { Value::Array(rows.iter().map(|r| row_json(r, cols)).collect()) }
+
+pub async fn audit(pool: &PgPool, tenant_id: &str, actor: &str, action: &str, target_type: &str, target_id: &str, result: &str, detail: &str) {
+    let r = sqlx::query("INSERT INTO audit_log (id, tenant_id, ts, actor, action, target_type, target_id, result, detail) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+        .bind(new_id()).bind(tenant_id).bind(now_ts()).bind(actor).bind(action).bind(target_type).bind(target_id).bind(result).bind(detail)
+        .execute(pool).await;
+    if let Err(e) = r { tracing::warn!("audit write failed: {e}"); }
+}

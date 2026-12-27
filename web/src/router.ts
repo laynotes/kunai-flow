@@ -1,0 +1,28 @@
+import { createRouter, createWebHashHistory } from 'vue-router'
+
+const router = createRouter({
+  history: createWebHashHistory(),
+  routes: [
+    { path: '/', redirect: '/dashboard' },
+    { path: '/login', name: '登录', component: () => import('@/views/Login.vue'), meta: { public: true } },
+    { path: '/dashboard', name: '概览', component: () => import('@/views/Dashboard.vue') },
+    { path: '/flow-editor', name: '工作流编辑器', component: () => import('@/views/FlowEditor.vue'), meta: { fullscreen: true } },
+    { path: '/pipelines', name: '任务区', component: () => import('@/views/Pipelines.vue') },
+    { path: '/scheduler', name: '调度中心', component: () => import('@/views/Scheduler.vue') },
+    { path: '/builds', name: '构建记录', component: () => import('@/views/Builds.vue') },
+    { path: '/tests', name: 'AI 测试报告', component: () => import('@/views/Tests.vue') },
+    { path: '/deployments', name: '部署与回滚', component: () => import('@/views/Deployments.vue') },
+    { path: '/targets', name: '目标机与环境', component: () => import('@/views/Targets.vue') },
+    { path: '/servers', name: '服务器管理', component: () => import('@/views/Servers.vue') },
+    { path: '/toolchains', name: '环境插件', component: () => import('@/views/Toolchains.vue') },
+    { path: '/team', name: '团队与权限', component: () => import('@/views/Team.vue') },
+    { path: '/audit', name: '审计与告警', component: () => import('@/views/Audit.vue') }
+  ]
+})
+
+router.beforeEach(to => {
+  if (!to.meta.public && !localStorage.getItem('kf_token')) return '/login'
+  return true
+})
+
+export default router

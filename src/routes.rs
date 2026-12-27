@@ -1,0 +1,1415 @@
+use axum::{
+    body::{Body, Bytes},
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use futures::Stream;
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+
+use crate::{auth::Auth, crypto, db, engine::{self, Step}, error::{ApiResult, AppError}, state::AppState};
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/webhooks/git/{project_id}", post(webhook_git))
+        // auth & tenant
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/me", get(me))
+        .route("/api/auth/change-password", post(change_password))
+        .route("/api/auth/switch-tenant", post(switch_tenant))
+        .route("/api/tenants", get(list_tenants).post(create_tenant))
+        .route("/api/members", get(list_members).post(add_member))
+        .route("/api/members/{user_id}", put(update_member).delete(remove_member))
+        // projects & pipelines
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{id}", put(update_project).delete(delete_project))
+        .route("/api/projects/{id}/webhook", get(get_project_webhook))
+        .route("/api/projects/{id}/branches", get(project_branches))
+        .route("/api/git/branches", post(git_remote_branches))
+        .route("/api/projects/{id}/repo-workflows", get(repo_workflows))
+        .route("/api/projects/{id}/sync-workflows", post(sync_project_workflows))
+        .route("/api/servers", get(list_servers).post(create_server))
+        .route("/api/servers/{id}", put(update_server).delete(delete_server))
+        .route("/api/servers/{id}/test", post(test_server))
+        .route("/api/workflows/dry-run", post(workflow_dry_run))
+        .route("/api/builds/{id}/approval", post(decide_step_approval))
+        .route("/api/approvals/pending", get(pending_approvals))
+        .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route("/api/pipelines/{id}", put(update_pipeline).delete(delete_pipeline))
+        .route("/api/pipelines/{id}/run", post(run_pipeline))
+        // builds
+        .route("/api/builds", get(list_builds))
+        .route("/api/builds/{id}", get(get_build))
+        .route("/api/builds/{id}/logs/stream", get(stream_logs))
+        .route("/api/builds/{id}/cancel", post(cancel_build))
+        .route("/api/builds/{id}/retry", post(retry_build))
+        .route("/api/artifacts", get(list_artifacts))
+        .route("/api/artifacts/{id}/download", get(download_artifact))
+        // tests
+        .route("/api/test-cases", get(list_test_cases).post(create_test_case))
+        .route("/api/test-cases/{id}", put(update_test_case).delete(delete_test_case))
+        .route("/api/ai/generate-cases", post(ai_generate_cases))
+        .route("/api/test-runs", get(list_test_runs).post(create_test_run))
+        .route("/api/test-runs/{id}", get(get_test_run))
+        // environments & deployments
+        .route("/api/environments", get(list_environments).post(create_environment))
+        .route("/api/environments/{id}", put(update_environment).delete(delete_environment))
+        .route("/api/deployments", get(list_deployments).post(create_deployment))
+        .route("/api/deployments/{id}/approve", post(approve_deployment))
+        .route("/api/deployments/{id}/rollback", post(rollback_deployment))
+        // targets
+        .route("/api/targets", get(list_targets))
+        .route("/api/targets/check", post(check_target))
+        // credentials
+        .route("/api/credentials", get(list_credentials).post(create_credential))
+        .route("/api/credentials/{id}", delete(delete_credential))
+        // alerts
+        .route("/api/alert-rules", get(list_alert_rules).post(create_alert_rule))
+        .route("/api/alert-rules/{id}", put(update_alert_rule).delete(delete_alert_rule))
+        .route("/api/alert-rules/{id}/test", post(test_alert_rule))
+        .route("/api/alert-deliveries", get(list_alert_deliveries))
+        // audit
+        .route("/api/audit", get(list_audit))
+        .route("/api/audit/export", get(export_audit))
+        // static SPA
+        .merge(crate::scheduler::router())
+        .fallback(spa_fallback)
+        .with_state(state)
+}
+
+async fn healthz() -> Json<Value> { Json(json!({ "status": "ok" })) }
+
+fn audit_ok(auth: &Auth) -> String { auth.actor() }
+
+// ─────────────── 认证 / 租户 / 成员 ───────────────
+
+#[derive(Deserialize)]
+struct LoginReq { username: String, password: String, tenant_id: Option<String> }
+
+async fn login(State(s): State<Arc<AppState>>, Json(req): Json<LoginReq>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT id, username, password_hash, salt FROM app_user WHERE username = $1")
+        .bind(&req.username).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::unauthorized("用户名或密码错误"))?;
+    let stored = db::col_str(&row, "password_hash");
+    let salt = db::col_str(&row, "salt");
+    if !crypto::ct_eq(&crypto::hash_password(&req.password, &salt), &stored) {
+        return Err(AppError::unauthorized("用户名或密码错误"));
+    }
+    let uid = db::col_str(&row, "id");
+    let tid = req.tenant_id.unwrap_or_else(|| "default".into());
+    let mem = sqlx::query("SELECT role FROM tenant_member WHERE user_id = $1 AND tenant_id = $2")
+        .bind(&uid).bind(&tid).fetch_optional(&s.db).await?;
+    let role = if let Some(m) = mem {
+        db::col_str(&m, "role")
+    } else {
+        let first = sqlx::query("SELECT tenant_id, role FROM tenant_member WHERE user_id = $1 ORDER BY created_at LIMIT 1")
+            .bind(&uid).fetch_optional(&s.db).await?;
+        let Some(first) = first else { return Err(AppError::forbidden("账号未加入任何团队")); };
+        let tid = db::col_str(&first, "tenant_id");
+        let r = db::col_str(&first, "role");
+        return Ok(Json(finish_login(&s, &uid, &req.username, &tid, &r).await?));
+    };
+    Ok(Json(finish_login(&s, &uid, &req.username, &tid, &role).await?))
+}
+
+async fn finish_login(s: &Arc<AppState>, uid: &str, username: &str, tid: &str, role: &str) -> Result<Value, AppError> {
+    let token = crate::auth::issue_token(&s.db, uid, tid).await?;
+    db::audit(&s.db, tid, &format!("user:{username}"), "auth.login", "user", uid, "ok", "").await;
+    Ok(json!({ "token": token, "user": { "id": uid, "username": username, "tenant_id": tid, "role": role } }))
+}
+
+async fn logout(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    sqlx::query("DELETE FROM session WHERE token = $1").bind(&auth.token).execute(&s.db).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn me(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let trows = sqlx::query("SELECT t.id, t.name FROM tenant t JOIN tenant_member m ON m.tenant_id = t.id WHERE m.user_id = $1")
+        .bind(&auth.user_id).fetch_all(&s.db).await?;
+    let tenants: Vec<Value> = trows.iter().map(|r| json!({ "id": db::col_str(r, "id"), "name": db::col_str(r, "name") })).collect();
+    Ok(Json(json!({
+        "id": auth.user_id, "username": auth.username, "tenant_id": auth.tenant_id, "role": auth.role, "tenants": tenants
+    })))
+}
+
+#[derive(Deserialize)]
+struct ChangePwReq { old_password: String, new_password: String }
+async fn change_password(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<ChangePwReq>) -> ApiResult<Json<Value>> {
+    if req.new_password.len() < 8 { return Err(AppError::bad("新密码长度至少 8 位")); }
+    let row = sqlx::query("SELECT password_hash, salt FROM app_user WHERE id = $1").bind(&auth.user_id).fetch_one(&s.db).await?;
+    if !crypto::ct_eq(&crypto::hash_password(&req.old_password, &db::col_str(&row, "salt")), &db::col_str(&row, "password_hash")) {
+        return Err(AppError::bad("原密码不正确"));
+    }
+    let salt = hex::encode(rand::random::<[u8; 16]>());
+    let h = crypto::hash_password(&req.new_password, &salt);
+    sqlx::query("UPDATE app_user SET password_hash = $1, salt = $2 WHERE id = $3").bind(h).bind(salt).bind(&auth.user_id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM session WHERE user_id = $1 AND token != $2").bind(&auth.user_id).bind(&auth.token).execute(&s.db).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SwitchTenantReq { tenant_id: String }
+async fn switch_tenant(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<SwitchTenantReq>) -> ApiResult<Json<Value>> {
+    let m = sqlx::query("SELECT role FROM tenant_member WHERE user_id = $1 AND tenant_id = $2")
+        .bind(&auth.user_id).bind(&req.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::forbidden("不是该团队成员"))?;
+    let role = db::col_str(&m, "role");
+    let token = crate::auth::issue_token(&s.db, &auth.user_id, &req.tenant_id).await?;
+    Ok(Json(json!({ "token": token, "user": { "id": auth.user_id, "username": auth.username, "tenant_id": req.tenant_id, "role": role } })))
+}
+
+async fn list_tenants(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT t.id, t.name, m.role FROM tenant t JOIN tenant_member m ON m.tenant_id = t.id WHERE m.user_id = $1")
+        .bind(&auth.user_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| json!({ "id": db::col_str(r, "id"), "name": db::col_str(r, "name"), "role": db::col_str(r, "role") })).collect())))
+}
+
+#[derive(Deserialize)]
+struct CreateTenantReq { name: String }
+async fn create_tenant(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<CreateTenantReq>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    if req.name.trim().is_empty() { return Err(AppError::bad("租户名称不能为空")); }
+    let tid = db::new_id();
+    sqlx::query("INSERT INTO tenant (id, name, created_at) VALUES ($1, $2, $3)").bind(&tid).bind(req.name.trim()).bind(db::now_ts()).execute(&s.db).await?;
+    sqlx::query("INSERT INTO tenant_member (id, tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, 'admin', $4)")
+        .bind(db::new_id()).bind(&tid).bind(&auth.user_id).bind(db::now_ts()).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "tenant.create", "tenant", &tid, "ok", &req.name).await;
+    Ok(Json(json!({ "id": tid })))
+}
+
+async fn list_members(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT u.id, u.username, m.role, m.created_at FROM tenant_member m JOIN app_user u ON u.id = m.user_id WHERE m.tenant_id = $1 ORDER BY m.created_at")
+        .bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "name": db::col_str(r, "username"), "username": db::col_str(r, "username"),
+        "email": format!("{}@local", db::col_str(r, "username")), "role": db::col_str(r, "role"), "joined_at": db::col_str(r, "created_at"),
+        "joinedAt": db::col_str(r, "created_at")
+    })).collect())))
+}
+
+#[derive(Deserialize)]
+struct AddMemberReq { username: String, password: Option<String>, role: String }
+async fn add_member(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<AddMemberReq>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    if !["admin", "member", "viewer"].contains(&req.role.as_str()) { return Err(AppError::bad("非法角色")); }
+    let username = req.username.trim().to_string();
+    if username.is_empty() { return Err(AppError::bad("用户名不能为空")); }
+    let existing = sqlx::query("SELECT id FROM app_user WHERE username = $1").bind(&username).fetch_optional(&s.db).await?;
+    let uid = if let Some(u) = existing {
+        db::col_str(&u, "id")
+    } else {
+        let pw = req.password.clone().unwrap_or_else(|| "KunFlow@2026".into());
+        if pw.len() < 8 { return Err(AppError::bad("初始密码至少 8 位")); }
+        let salt = hex::encode(rand::random::<[u8; 16]>());
+        let h = crypto::hash_password(&pw, &salt);
+        let id = db::new_id();
+        sqlx::query("INSERT INTO app_user (id, username, password_hash, salt, created_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(&id).bind(&username).bind(h).bind(salt).bind(db::now_ts()).execute(&s.db).await?;
+        id
+    };
+    let exists_mem = sqlx::query("SELECT id FROM tenant_member WHERE user_id = $1 AND tenant_id = $2").bind(&uid).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
+    if exists_mem.is_some() { return Err(AppError::bad("该用户已是团队成员")); }
+    sqlx::query("INSERT INTO tenant_member (id, tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, $4, $5)")
+        .bind(db::new_id()).bind(&auth.tenant_id).bind(&uid).bind(&req.role).bind(db::now_ts()).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "member.add", "user", &uid, "ok", &format!("username={username} role={}", req.role)).await;
+    Ok(Json(json!({ "id": uid })))
+}
+
+#[derive(Deserialize)]
+struct UpdateMemberReq { role: String }
+async fn update_member(State(s): State<Arc<AppState>>, auth: Auth, Path(user_id): Path<String>, Json(req): Json<UpdateMemberReq>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    if user_id == auth.user_id { return Err(AppError::bad("不能修改自己的角色（避免误操作锁死）")); }
+    if !["admin", "member", "viewer"].contains(&req.role.as_str()) { return Err(AppError::bad("非法角色")); }
+    sqlx::query("UPDATE tenant_member SET role = $1 WHERE user_id = $2 AND tenant_id = $3")
+        .bind(&req.role).bind(&user_id).bind(&auth.tenant_id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM session WHERE user_id = $1 AND tenant_id = $2").bind(&user_id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "member.role", "user", &user_id, "ok", &req.role).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn remove_member(State(s): State<Arc<AppState>>, auth: Auth, Path(user_id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    if user_id == auth.user_id { return Err(AppError::bad("不能移除自己")); }
+    sqlx::query("DELETE FROM tenant_member WHERE user_id = $1 AND tenant_id = $2").bind(&user_id).bind(&auth.tenant_id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM session WHERE user_id = $1 AND tenant_id = $2").bind(&user_id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "member.remove", "user", &user_id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ─────────────── 项目 / 流水线 ───────────────
+
+const PROJ_COLS: &[&str] = &["id", "tenant_id", "name", "repo_url", "local_dir", "default_branch", "created_at", "git_cred_id"];
+
+async fn list_projects(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT id, tenant_id, name, repo_url, local_dir, default_branch, created_at, git_cred_id FROM project WHERE tenant_id = $1 ORDER BY created_at DESC")
+        .bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(db::rows_json(&rows, PROJ_COLS)))
+}
+
+#[derive(Deserialize)]
+struct ProjectReq {
+    name: String, repo_url: Option<String>, local_dir: Option<String>, default_branch: Option<String>,
+    git_token: Option<String>, git_credential_id: Option<String>,
+}
+
+
+async fn save_git_credential_if_any(s: &Arc<AppState>, tenant_id: &str, project_id: &str, req: &ProjectReq) -> ApiResult<String> {
+    if let Some(t) = req.git_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if t.len() > 512 { return Err(AppError::bad("令牌过长")); }
+        let ct = crypto::seal(&s.key, t).map_err(AppError::internal)?;
+        let cid = db::new_id();
+        sqlx::query("INSERT INTO credential (id, tenant_id, project_id, name, kind, ciphertext, updated_at) VALUES ($1, $2, $3, $4, 'git_token', $5, $6)")
+            .bind(&cid).bind(tenant_id).bind(project_id).bind(format!("git-token-{}", req.name.trim())).bind(ct).bind(db::now_ts())
+            .execute(&s.db).await?;
+        return Ok(cid);
+    }
+    if let Some(cid) = req.git_credential_id.as_deref() { return Ok(cid.to_string()); }
+    // 编辑时未传 token 则保留原项目的凭据
+    let row = sqlx::query("SELECT git_cred_id FROM project WHERE id = $1 AND tenant_id = $2").bind(project_id).bind(tenant_id).fetch_optional(&s.db).await?;
+    Ok(row.map(|r| db::col_str(&r, "git_cred_id")).unwrap_or_default())
+}
+
+async fn create_project(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<ProjectReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    if req.name.trim().is_empty() { return Err(AppError::bad("项目名不能为空")); }
+    let id = db::new_id();
+    let secret = hex::encode(rand::random::<[u8; 16]>());
+    let git_cred_id = save_git_credential_if_any(&s, &auth.tenant_id, &id, &req).await?;
+    sqlx::query("INSERT INTO project (id, tenant_id, name, repo_url, local_dir, default_branch, webhook_secret, created_at, git_cred_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+        .bind(&id).bind(&auth.tenant_id).bind(req.name.trim()).bind(req.repo_url.unwrap_or_default()).bind(req.local_dir.unwrap_or_default())
+        .bind(req.default_branch.unwrap_or_else(|| "main".into())).bind(&secret).bind(db::now_ts()).bind(&git_cred_id).execute(&s.db).await?;
+    sqlx::query("INSERT INTO environment (id, tenant_id, project_id, name, env_type, config_json, created_at) VALUES ($1, $2, $3, 'test', 'test', '{}', $4)")
+        .bind(db::new_id()).bind(&auth.tenant_id).bind(&id).bind(db::now_ts()).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "project.create", "project", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "id": id, "webhook_secret": secret, "webhook_path": format!("/webhooks/git/{id}") })))
+}
+
+async fn update_project(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<ProjectReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let git_cred_id = save_git_credential_if_any(&s, &auth.tenant_id, &id, &req).await?;
+    sqlx::query("UPDATE project SET name = $1, repo_url = $2, local_dir = $3, default_branch = $4, git_cred_id = $5 WHERE id = $6 AND tenant_id = $7")
+        .bind(&req.name).bind(req.repo_url.unwrap_or_default()).bind(req.local_dir.unwrap_or_default())
+        .bind(req.default_branch.unwrap_or_else(|| "main".into())).bind(&git_cred_id).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "project.update", "project", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_project(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    let prow = sqlx::query("SELECT name FROM project WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("项目不存在或不属于当前团队"))?;
+    let pname = db::col_str(&prow, "name");
+    let tid = &auth.tenant_id;
+    let stmts = [
+        "DELETE FROM approval_gate WHERE build_id IN (SELECT id FROM build WHERE project_id = $1 AND tenant_id = $2)",
+        "DELETE FROM artifact WHERE build_id IN (SELECT id FROM build WHERE project_id = $1 AND tenant_id = $2)",
+        "DELETE FROM build_log WHERE build_id IN (SELECT id FROM build WHERE project_id = $1 AND tenant_id = $2)",
+        "DELETE FROM test_result WHERE run_id IN (SELECT id FROM test_run WHERE tenant_id = $2 AND build_id IN (SELECT id FROM build WHERE project_id = $1 AND tenant_id = $2)) OR case_id IN (SELECT id FROM test_case WHERE project_id = $1 AND tenant_id = $2)",
+        "DELETE FROM test_run WHERE tenant_id = $2 AND build_id IN (SELECT id FROM build WHERE project_id = $1 AND tenant_id = $2)",
+        "DELETE FROM test_case WHERE project_id = $1 AND tenant_id = $2",
+        "DELETE FROM job_run WHERE job_id IN (SELECT id FROM schedule_job WHERE tenant_id = $2 AND pipeline_id IN (SELECT id FROM pipeline WHERE project_id = $1 AND tenant_id = $2))",
+        "DELETE FROM schedule_job WHERE tenant_id = $2 AND pipeline_id IN (SELECT id FROM pipeline WHERE project_id = $1 AND tenant_id = $2)",
+        "DELETE FROM deployment WHERE project_id = $1 AND tenant_id = $2",
+        "DELETE FROM environment WHERE project_id = $1 AND tenant_id = $2",
+        "DELETE FROM credential WHERE project_id = $1 AND tenant_id = $2",
+        "DELETE FROM build WHERE project_id = $1 AND tenant_id = $2",
+        "DELETE FROM pipeline WHERE project_id = $1 AND tenant_id = $2",
+        "DELETE FROM project WHERE id = $1 AND tenant_id = $2",
+    ];
+    for sql in stmts {
+        sqlx::query(sql).bind(&id).bind(tid).execute(&s.db).await.map_err(|e| AppError::internal(format!("清理项目关联数据失败: {e}")))?;
+    }
+    db::audit(&s.db, tid, &auth.actor(), "project.delete", "project", &id, "ok", &format!("删除项目 {pname} 及全部关联流水线/构建/环境/用例数据")).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_project_webhook(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let row = sqlx::query("SELECT webhook_secret FROM project WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("项目不存在"))?;
+    Ok(Json(json!({ "webhook_url": format!("/webhooks/git/{id}"), "webhook_secret": db::col_str(&row, "webhook_secret") })))
+}
+
+const PL_COLS: &[&str] = &["id", "tenant_id", "project_id", "name", "trigger_kind", "target_kind", "target_server", "steps_json", "toolchain_json", "env_json", "artifacts_json", "enabled", "created_at", "repo_workflow_path"];
+
+fn decode_pipeline(v: &Value) -> Value {
+    let mut o = v.clone();
+    if let Some(obj) = o.as_object_mut() {
+        for (k, jk) in [("steps_json", "steps"), ("toolchain_json", "toolchain"), ("env_json", "env"), ("artifacts_json", "artifacts")] {
+            let raw = obj.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or(json!(null));
+            obj.insert(jk.into(), parsed);
+        }
+        if let Some(b) = obj.get("enabled").and_then(|x| x.as_i64()) { obj.insert("enabled".into(), json!(b != 0)); }
+        let name = obj.get("name").cloned().unwrap_or(Value::Null);
+        obj.insert("pipeline_name".into(), name);
+    }
+    o
+}
+
+async fn list_pipelines(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT p.*, pr.name AS project_name FROM pipeline p LEFT JOIN project pr ON pr.id = p.project_id WHERE p.tenant_id = $1 ORDER BY p.created_at DESC")
+        .bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    let mut arr: Vec<Value> = rows.iter().map(|r| db::row_json(r, PL_COLS)).collect();
+    for (i, r) in rows.iter().enumerate() {
+        arr[i]["project_name"] = json!(db::col_str(r, "project_name"));
+        arr[i] = decode_pipeline(&arr[i]);
+    }
+    Ok(Json(Value::Array(arr)))
+}
+
+#[derive(Deserialize)]
+struct PipelineReq {
+    name: String, project_id: String,
+    trigger: Option<String>, trigger_kind: Option<String>,
+    target: Option<String>, target_kind: Option<String>,
+    server: Option<String>, target_server: Option<String>,
+    steps: Value, toolchain: Option<Value>, env: Option<Value>, artifacts: Option<Value>,
+    enabled: Option<bool>, repo_workflow_path: Option<String>
+}
+
+fn validate_pipeline(req: &PipelineReq) -> Result<Vec<Step>, AppError> {
+    if req.name.trim().is_empty() { return Err(AppError::bad("流水线名称不能为空")); }
+    let steps: Vec<Step> = serde_json::from_value(req.steps.clone()).map_err(|e| AppError::bad(format!("steps 格式错误: {e}")))?;
+    if steps.is_empty() { return Err(AppError::bad("至少需要一个步骤")); }
+    for s in &steps {
+        match s.kind.as_str() {
+            "shell" | "deploy" => if s.cmd.is_none() && s.action_id.is_none() { return Err(AppError::bad(format!("步骤 {} 缺少 cmd", s.name))); },
+            "remote_action" => if s.action_id.is_none() { return Err(AppError::bad(format!("步骤 {} 缺少 action_id", s.name))); },
+            "approval" => {}
+            _ => {}
+        }
+    }
+    Ok(steps)
+}
+
+async fn check_project_in_tenant(s: &Arc<AppState>, tenant_id: &str, project_id: &str) -> ApiResult<()> {
+    let ok = sqlx::query("SELECT id FROM project WHERE id = $1 AND tenant_id = $2").bind(project_id).bind(tenant_id).fetch_optional(&s.db).await?.is_some();
+    if ok { Ok(()) } else { Err(AppError::bad("项目不存在或不属于当前团队")) }
+}
+
+async fn create_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<PipelineReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    check_project_in_tenant(&s, &auth.tenant_id, &req.project_id).await?;
+    let steps = validate_pipeline(&req)?;
+    if let Err(e) = crate::dag::validate_graph(&steps) { return Err(AppError::bad(e)); }
+    let id = db::new_id();
+    let trig = req.trigger_kind.clone().or(req.trigger.clone()).unwrap_or_else(|| "manual".into());
+    let target = req.target_kind.clone().or(req.target.clone()).unwrap_or_else(|| "local".into());
+    if !["local", "remote", "docker"].contains(&target.as_str()) { return Err(AppError::bad("target 仅支持 local / remote / docker")); }
+    sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)")
+        .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(&req.name).bind(&trig).bind(&target)
+        .bind(&req.server.or(req.target_server).unwrap_or_default())
+        .bind(req.steps.to_string()).bind(req.toolchain.clone().unwrap_or(json!({})).to_string())
+        .bind(req.env.clone().unwrap_or(json!({})).to_string()).bind(req.artifacts.clone().unwrap_or(json!([])).to_string())
+        .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(db::now_ts()).bind(req.repo_workflow_path.clone().unwrap_or_default())
+        .execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.create", "pipeline", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<PipelineReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let steps = validate_pipeline(&req)?;
+    if let Err(e) = crate::dag::validate_graph(&steps) { return Err(AppError::bad(e)); }
+    let trig = req.trigger_kind.clone().or(req.trigger.clone()).unwrap_or_else(|| "manual".into());
+    let target = req.target_kind.clone().or(req.target.clone()).unwrap_or_else(|| "local".into());
+    let r = sqlx::query("UPDATE pipeline SET name = $1, trigger_kind = $2, target_kind = $3, target_server = $4, steps_json = $5, toolchain_json = $6, env_json = $7, artifacts_json = $8, enabled = $9, repo_workflow_path = $10 WHERE id = $11 AND tenant_id = $12")
+        .bind(&req.name).bind(&trig).bind(&target).bind(&req.server.or(req.target_server).unwrap_or_default())
+        .bind(req.steps.to_string()).bind(req.toolchain.clone().unwrap_or(json!({})).to_string())
+        .bind(req.env.clone().unwrap_or(json!({})).to_string()).bind(req.artifacts.clone().unwrap_or(json!([])).to_string())
+        .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(req.repo_workflow_path.clone().unwrap_or_default()).bind(&id).bind(&auth.tenant_id)
+        .execute(&s.db).await?;
+    if r.rows_affected() == 0 { return Err(AppError::not_found("流水线不存在")); }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.update", "pipeline", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    sqlx::query("DELETE FROM pipeline WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.delete", "pipeline", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RunReq { branch: Option<String>, commit_sha: Option<String>, params: Option<Value> }
+
+async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, body: Option<Json<RunReq>>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let row = sqlx::query("SELECT p.id, p.project_id, pr.default_branch FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
+        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("流水线不存在"))?;
+    let project_id = db::col_str(&row, "project_id");
+    let req = body.map(|j| j.0).unwrap_or(RunReq { branch: None, commit_sha: None, params: None });
+    let branch = req.branch.unwrap_or_else(|| db::col_str(&row, "default_branch"));
+    let bid = engine::create_build(&s, &auth.tenant_id, &id, &project_id, &branch, &req.commit_sha.unwrap_or_default(),
+        &auth.actor(), &req.params.unwrap_or(json!({})), None, None, 0).await?;
+    engine::spawn_build(s.clone(), bid.clone());
+    Ok(Json(json!({ "build_id": bid })))
+}
+
+
+async fn project_branches(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT repo_url, local_dir, default_branch, git_cred_id FROM project WHERE id = $1 AND tenant_id = $2")
+        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("项目不存在"))?;
+    let repo = db::col_str(&row, "repo_url");
+    let local = db::col_str(&row, "local_dir");
+    let url = if !repo.is_empty() { repo } else { local };
+    let default_branch = db::col_str(&row, "default_branch");
+    if url.is_empty() { return Ok(Json(json!({ "branches": [default_branch], "default_branch": default_branch }))); }
+    if url.starts_with('-') || url.len() > 512 { return Err(AppError::bad("非法仓库地址")); }
+    let state_arc = s.clone();
+    let cred_id = db::col_str(&row, "git_cred_id");
+    let mut askpass = None;
+    let mut envs = crate::git_auth::plain_git_env();
+    if let Some(tok) = crate::git_auth::decrypt_cred(&state_arc, &auth.tenant_id, &cred_id).await {
+        if let Ok(ap) = crate::git_auth::make_askpass(&tok) { envs = ap.env.clone(); askpass = Some(ap); }
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15),
+        tokio::process::Command::new("git").args(["ls-remote", "--heads", "--", &url]).envs(&envs).stdin(std::process::Stdio::null()).output()).await;
+    drop(askpass);
+    match out {
+        Ok(Ok(o)) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let mut branches: Vec<String> = txt.lines().filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.trim().to_string()))
+                .filter(|b| !b.is_empty()).collect();
+            branches.sort(); branches.dedup();
+            if branches.is_empty() { branches.push(default_branch.clone()); }
+            Ok(Json(json!({ "branches": branches, "default_branch": default_branch })))
+        }
+        Ok(Ok(o)) => Ok(Json(json!({ "branches": [default_branch.clone()], "default_branch": default_branch, "warning": crate::git_auth::friendly_git_error(&String::from_utf8_lossy(&o.stderr)) }))),
+        _ => Ok(Json(json!({ "branches": [default_branch.clone()], "default_branch": default_branch, "warning": "拉取远端分支超时，可手动输入分支名" })))
+    }
+}
+
+
+#[derive(Deserialize)]
+struct GitBranchesReq { repo_url: String, token: Option<String> }
+async fn git_remote_branches(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<GitBranchesReq>) -> ApiResult<Json<Value>> {
+    let _ = &s;
+    let url = req.repo_url.trim().to_string();
+    if url.is_empty() || url.starts_with('-') || url.len() > 512 { return Err(AppError::bad("请填写合法的仓库地址")); }
+    let mut askpass = None;
+    let mut envs = crate::git_auth::plain_git_env();
+    if let Some(t) = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if t.len() > 512 { return Err(AppError::bad("令牌过长")); }
+        let ap = crate::git_auth::make_askpass(t).map_err(AppError::bad)?;
+        envs = ap.env.clone();
+        askpass = Some(ap);
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15),
+        tokio::process::Command::new("git").args(["ls-remote", "--heads", "--", &url]).envs(&envs).stdin(std::process::Stdio::null()).output()).await;
+    drop(askpass);
+    match out {
+        Ok(Ok(o)) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let mut branches: Vec<String> = txt.lines().filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.trim().to_string()))
+                .filter(|b| !b.is_empty()).collect();
+            branches.sort(); branches.dedup();
+            Ok(Json(json!({ "branches": branches, "count": branches.len() })))
+        }
+        Ok(Ok(o)) => Err(AppError::bad(crate::git_auth::friendly_git_error(&String::from_utf8_lossy(&o.stderr)))),
+        _ => Err(AppError::bad("拉取远端分支超时（15 秒），请确认服务器能访问该仓库")),
+    }
+}
+
+// ─────────────── Git Webhook（HMAC 校验） ───────────────
+
+async fn webhook_git(State(s): State<Arc<AppState>>, Path(project_id): Path<String>, headers: HeaderMap, body: Bytes) -> ApiResult<Json<Value>> {
+    let prow = sqlx::query("SELECT tenant_id, webhook_secret, default_branch FROM project WHERE id = $1").bind(&project_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("project not found"))?;
+    let secret = db::col_str(&prow, "webhook_secret");
+    let tenant_id = db::col_str(&prow, "tenant_id");
+    let sig = headers.get("x-hub-signature-256").and_then(|v| v.to_str().ok());
+    let gl_token = headers.get("x-gitlab-token").and_then(|v| v.to_str().ok());
+    let valid = sig.map(|s| crypto::verify_github_signature(&secret, &body, Some(s))).unwrap_or(false)
+        || gl_token.map(|t| crypto::ct_eq(t, &secret)).unwrap_or(false);
+    if !valid {
+        db::audit(&s.db, &tenant_id, &format!("webhook:{project_id}"), "webhook.trigger", "project", &project_id, "denied", "invalid signature").await;
+        return Err(AppError::unauthorized("Webhook 签名校验失败"));
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let branch = v.get("ref").and_then(|r| r.as_str()).map(|r| r.trim_start_matches("refs/heads/").to_string())
+        .unwrap_or_else(|| db::col_str(&prow, "default_branch"));
+    let sha = v.get("after").and_then(|c| c.as_str())
+        .or_else(|| v.get("head_commit").and_then(|h| h.get("id")).and_then(|c| c.as_str())).unwrap_or("").to_string();
+    let actor = format!("webhook:{project_id}");
+    let rows = sqlx::query("SELECT id, name FROM pipeline WHERE project_id = $1 AND tenant_id = $2 AND enabled = 1 AND trigger_kind IN ('webhook', 'both')")
+        .bind(&project_id).bind(&tenant_id).fetch_all(&s.db).await?;
+    let mut ids = Vec::new();
+    for r in rows {
+        let pid = db::col_str(&r, "id");
+        let bid = engine::create_build(&s, &tenant_id, &pid, &project_id, &branch, &sha, &actor, &json!({}), None, None, 0).await.map_err(|e| AppError::internal(e.to_string()))?;
+        engine::spawn_build(s.clone(), bid.clone());
+        ids.push(bid);
+    }
+    Ok(Json(json!({ "triggered": ids.len(), "build_ids": ids })))
+}
+
+// ─────────────── 构建 / 日志 SSE / 重跑 / 制品 ───────────────
+
+const BLD_COLS: &[&str] = &["id", "pipeline_id", "project_id", "commit_sha", "branch", "status", "trigger_by", "workdir", "started_at", "finished_at"];
+
+async fn list_builds(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let status = q.get("status").cloned().unwrap_or_default();
+    // shortcut: 任务区统计一次最多读 5000 条构建，超过后需要服务端聚合接口
+    let limit: i64 = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(100).clamp(1, 5000);
+    let rows = if status.is_empty() {
+        sqlx::query("SELECT b.*, COALESCE(NULLIF(b.pipeline_name_snap, ''), p.name, '') AS pipeline_name, COALESCE(NULLIF(b.project_name_snap, ''), pr.name, '') AS project_name, COALESCE(NULLIF(b.target_kind_snap, ''), p.target_kind, '') AS target_kind FROM build b LEFT JOIN pipeline p ON p.id = b.pipeline_id LEFT JOIN project pr ON pr.id = b.project_id WHERE b.tenant_id = $1 ORDER BY b.started_at DESC LIMIT $2")
+            .bind(&auth.tenant_id).bind(limit).fetch_all(&s.db).await?
+    } else {
+        sqlx::query("SELECT b.*, COALESCE(NULLIF(b.pipeline_name_snap, ''), p.name, '') AS pipeline_name, COALESCE(NULLIF(b.project_name_snap, ''), pr.name, '') AS project_name, COALESCE(NULLIF(b.target_kind_snap, ''), p.target_kind, '') AS target_kind FROM build b LEFT JOIN pipeline p ON p.id = b.pipeline_id LEFT JOIN project pr ON pr.id = b.project_id WHERE b.tenant_id = $1 AND b.status = $2 ORDER BY b.started_at DESC LIMIT $3")
+            .bind(&auth.tenant_id).bind(&status).bind(limit).fetch_all(&s.db).await?
+    };
+    let mut arr: Vec<Value> = rows.iter().map(|r| db::row_json(r, BLD_COLS)).collect();
+    for (i, r) in rows.iter().enumerate() {
+        arr[i]["pipeline_name"] = json!(db::col_str(r, "pipeline_name"));
+        arr[i]["project_name"] = json!(db::col_str(r, "project_name"));
+        arr[i]["target_kind"] = json!(db::col_str(r, "target_kind"));
+    }
+    Ok(Json(Value::Array(arr)))
+}
+
+async fn get_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT b.*, COALESCE(NULLIF(b.pipeline_name_snap, ''), p.name, '') AS pipeline_name, p.steps_json, COALESCE(NULLIF(b.target_kind_snap, ''), p.target_kind, '') AS target_kind, p.target_server, COALESCE(NULLIF(b.project_name_snap, ''), pr.name, '') AS project_name FROM build b LEFT JOIN pipeline p ON p.id = b.pipeline_id LEFT JOIN project pr ON pr.id = b.project_id WHERE b.id = $1 AND b.tenant_id = $2")
+        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("构建不存在"))?;
+    let mut b = db::row_json(&row, BLD_COLS);
+    b["pipeline_name"] = json!(db::col_str(&row, "pipeline_name"));
+    b["project_name"] = json!(db::col_str(&row, "project_name"));
+    b["target_kind"] = json!(db::col_str(&row, "target_kind"));
+    b["target_server"] = json!(db::col_str(&row, "target_server"));
+    b["triggerBy"] = b.get("trigger_by").cloned().unwrap_or(Value::Null);
+    b["startedAt"] = b.get("started_at").cloned().unwrap_or(Value::Null);
+    b["finishedAt"] = b.get("finished_at").cloned().unwrap_or(Value::Null);
+    b["steps_state"] = serde_json::from_str::<Value>(&db::col_str(&row, "steps_state")).unwrap_or(json!([]));
+    let resolved_raw = db::col_str(&row, "resolved_steps_json");
+    let meta_src = if resolved_raw.is_empty() { db::col_str(&row, "steps_json") } else { resolved_raw };
+    let steps_meta: Value = serde_json::from_str(&meta_src).unwrap_or(json!([]));
+    b["steps_meta"] = steps_meta;
+    b["params"] = serde_json::from_str::<Value>(&db::col_str(&row, "params_json")).unwrap_or(json!({}));
+    b["parent_build_id"] = json!(db::col_opt(&row, "parent_build_id"));
+
+    let lrows = sqlx::query("SELECT seq, ts, stream, line FROM build_log WHERE build_id = $1 ORDER BY seq ASC LIMIT 5000").bind(&id).fetch_all(&s.db).await?;
+    let logs: Vec<Value> = lrows.iter().map(|r| json!({ "seq": db::col_i64(r, "seq"), "ts": db::col_str(r, "ts"), "stream": db::col_str(r, "stream"), "line": db::col_str(r, "line") })).collect();
+    let arows = sqlx::query("SELECT id, name, size, sha256, storage, path FROM artifact WHERE build_id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    let arts: Vec<Value> = arows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "name": db::col_str(r, "name"), "size": db::col_i64(r, "size"),
+        "size_text": format!("{} KiB", (db::col_i64(r, "size") + 1023) / 1024), "sha256": db::col_str(r, "sha256"), "storage": db::col_str(r, "storage"), "path": db::col_str(r, "path")
+    })).collect();
+    Ok(Json(json!({ "build": b, "logs": logs, "artifacts": arts })))
+}
+
+async fn stream_logs(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>> {
+    let mut rx = s.log_tx.subscribe();
+    let exists = sqlx::query("SELECT id FROM build WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
+    if exists.is_none() { return Err(AppError::not_found("构建不存在")); }
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                        if v.get("build_id").and_then(|b| b.as_str()) == Some(id.as_str()) {
+                            yield Ok(Event::default().data(msg));
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    yield Ok(Event::default().data(json!({ "lagged": n }).to_string()));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn cancel_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let row = sqlx::query("SELECT status FROM build WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("构建不存在"))?;
+    if db::col_str(&row, "status") == "queued" {
+        sqlx::query("UPDATE build SET status = 'canceled', finished_at = $1 WHERE id = $2").bind(db::now_ts()).bind(&id).execute(&s.db).await?;
+    }
+    if let Some(f) = s.cancel.lock().await.get(&id) { f.store(true, std::sync::atomic::Ordering::Relaxed); }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "build.cancel", "build", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RetryReq { from_failed: Option<bool> }
+
+async fn retry_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, body: Option<Json<RetryReq>>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let row = sqlx::query("SELECT * FROM build WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("构建不存在"))?;
+    let from_failed = body.and_then(|b| b.from_failed).unwrap_or(false);
+    let (workdir_override, _) = if from_failed {
+        let prev_states: Vec<engine::StepState> = serde_json::from_str(&db::col_str(&row, "steps_state")).unwrap_or_default();
+        let prefix: Vec<engine::StepState> = prev_states.into_iter().take_while(|s| s.status == "succeeded").collect();
+        let wd = db::col_str(&row, "workdir");
+        let new_id = db::new_id();
+        sqlx::query("INSERT INTO build (id, tenant_id, pipeline_id, project_id, commit_sha, branch, status, trigger_by, params_json, parent_build_id, workdir, steps_state, started_at) VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $9, $10, $11, $12)")
+            .bind(&new_id).bind(&auth.tenant_id).bind(db::col_str(&row, "pipeline_id")).bind(db::col_str(&row, "project_id"))
+            .bind(db::col_str(&row, "commit_sha")).bind(db::col_str(&row, "branch")).bind(&auth.actor()).bind(&db::col_str(&row, "params_json"))
+            .bind(&id).bind(&wd).bind(serde_json::to_string(&prefix).unwrap_or_else(|_| "[]".into())).bind(db::now_ts()).execute(&s.db).await?;
+        db::audit(&s.db, &auth.tenant_id, &auth.actor(), "build.retry", "build", &new_id, "ok", &format!("from_failed of {id}")).await;
+        engine::spawn_build(s.clone(), new_id.clone());
+        return Ok(Json(json!({ "build_id": new_id })));
+    } else { (None, 0) };
+    let params: Value = serde_json::from_str(&db::col_str(&row, "params_json")).unwrap_or(json!({}));
+    let bid = engine::create_build(&s, &auth.tenant_id, &db::col_str(&row, "pipeline_id"), &db::col_str(&row, "project_id"),
+        &db::col_str(&row, "branch"), &db::col_str(&row, "commit_sha"), &auth.actor(), &params, Some(&id), workdir_override, 0).await?;
+    engine::spawn_build(s.clone(), bid.clone());
+    Ok(Json(json!({ "build_id": bid })))
+}
+
+async fn list_artifacts(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let bid = q.get("build_id").cloned().unwrap_or_default();
+    let rows = if bid.is_empty() {
+        sqlx::query("SELECT * FROM artifact WHERE tenant_id = $1 ORDER BY build_id DESC LIMIT 100").bind(&auth.tenant_id).fetch_all(&s.db).await
+    } else {
+        sqlx::query("SELECT * FROM artifact WHERE tenant_id = $1 AND build_id = $2").bind(&auth.tenant_id).bind(&bid).fetch_all(&s.db).await
+    }?;
+    let list: Vec<Value> = rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "build_id": db::col_str(r, "build_id"), "name": db::col_str(r, "name"),
+        "size": db::col_i64(r, "size"), "sha256": db::col_str(r, "sha256"), "storage": db::col_str(r, "storage"), "path": db::col_str(r, "path")
+    })).collect();
+    Ok(Json(Value::Array(list)))
+}
+
+async fn download_artifact(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Response> {
+    let row = sqlx::query("SELECT name, path FROM artifact WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("制品不存在"))?;
+    let path = db::col_str(&row, "path");
+    let canon = std::fs::canonicalize(&path).map_err(|_| AppError::not_found("制品文件不存在或已被清理"))?;
+    let root = std::fs::canonicalize(&s.cfg.data_dir).map_err(|_| AppError::internal("data_dir error"))?;
+    if !canon.starts_with(&root) { return Err(AppError::forbidden("非法制品路径")); }
+    let file = tokio::fs::File::open(&canon).await.map_err(|e| AppError::internal(e.to_string()))?;
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+    let name = db::col_str(&row, "name").replace('"', "");
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .body(body).unwrap())
+}
+
+// ─────────────── 测试用例 / AI 生成 / 测试执行 ───────────────
+
+async fn list_test_cases(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let pid = q.get("project_id").cloned().unwrap_or_default();
+    let rows = if pid.is_empty() {
+        sqlx::query("SELECT * FROM test_case WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 500").bind(&auth.tenant_id).fetch_all(&s.db).await?
+    } else {
+        sqlx::query("SELECT * FROM test_case WHERE tenant_id = $1 AND project_id = $2 ORDER BY created_at DESC LIMIT 500").bind(&auth.tenant_id).bind(&pid).fetch_all(&s.db).await?
+    };
+    let list: Vec<Value> = rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "project_id": db::col_str(r, "project_id"), "suite": db::col_str(r, "suite_name"),
+        "name": db::col_str(r, "name"), "kind": db::col_str(r, "kind"), "method": db::col_str(r, "method"),
+        "path": db::col_str(r, "path"), "headers": serde_json::from_str::<Value>(&db::col_str(r, "headers_json")).unwrap_or(json!({})),
+        "body": db::col_opt(r, "body"), "expected_status": db::col_i64(r, "expected_status"), "expected": format!("{} {}", db::col_i64(r, "expected_status"), db::col_opt(r, "expected_contains").unwrap_or_default()),
+        "script": db::col_opt(r, "script"), "ai_generated": db::col_i64(r, "ai_generated") != 0, "created_at": db::col_str(r, "created_at")
+    })).collect();
+    Ok(Json(Value::Array(list)))
+}
+
+#[derive(Deserialize)]
+struct TestCaseReq {
+    project_id: String, suite_name: Option<String>, name: String, kind: Option<String>,
+    method: Option<String>, path: String, headers: Option<Value>, body: Option<String>,
+    expected_status: Option<i64>, expected_contains: Option<String>, script: Option<String>,
+}
+
+async fn create_test_case(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<TestCaseReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    check_project_in_tenant(&s, &auth.tenant_id, &req.project_id).await?;
+    let id = db::new_id();
+    let kind = req.kind.unwrap_or_else(|| "api".into());
+    sqlx::query("INSERT INTO test_case (id, tenant_id, project_id, suite_name, name, kind, method, path, headers_json, body, expected_status, expected_contains, script, ai_generated, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, $14)")
+        .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(req.suite_name.unwrap_or_else(|| "Manual".into())).bind(&req.name)
+        .bind(&kind).bind(req.method.unwrap_or_else(|| "GET".into())).bind(&req.path)
+        .bind(req.headers.unwrap_or(json!({})).to_string()).bind(&req.body).bind(req.expected_status.unwrap_or(200))
+        .bind(&req.expected_contains).bind(&req.script).bind(db::now_ts()).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "test_case.create", "test_case", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_test_case(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<TestCaseReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    sqlx::query("UPDATE test_case SET name = $1, method = $2, path = $3, headers_json = $4, body = $5, expected_status = $6, expected_contains = $7, script = $8 WHERE id = $9 AND tenant_id = $10")
+        .bind(&req.name).bind(req.method.unwrap_or_else(|| "GET".into())).bind(&req.path).bind(req.headers.unwrap_or(json!({})).to_string())
+        .bind(&req.body).bind(req.expected_status.unwrap_or(200)).bind(&req.expected_contains).bind(&req.script).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "test_case.update", "test_case", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_test_case(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    sqlx::query("DELETE FROM test_case WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct AiGenReq { project_id: String, openapi: String, workdir: Option<String> }
+async fn ai_generate_cases(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<AiGenReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    check_project_in_tenant(&s, &auth.tenant_id, &req.project_id).await?;
+    let wd = req.workdir.unwrap_or_else(|| s.cfg.data_dir.display().to_string());
+    let ids = engine::generate_cases_standalone(&s, &auth.tenant_id, &req.project_id, &req.openapi, &wd, None).await.map_err(AppError::bad)?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "ai.generate_cases", "project", &req.project_id, "ok", &format!("{} cases", ids.len())).await;
+    Ok(Json(json!({ "case_ids": ids, "count": ids.len() })))
+}
+
+#[derive(Deserialize)]
+struct TestRunReq { case_ids: Option<Vec<String>>, project_id: Option<String>, base_url: Option<String> }
+async fn create_test_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<TestRunReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let mut ids = req.case_ids.unwrap_or_default();
+    if ids.is_empty() {
+        let rows = if let Some(pid) = &req.project_id {
+            sqlx::query("SELECT id FROM test_case WHERE tenant_id = $1 AND project_id = $2 AND kind = 'api'").bind(&auth.tenant_id).bind(pid).fetch_all(&s.db).await?
+        } else {
+            sqlx::query("SELECT id FROM test_case WHERE tenant_id = $1 AND kind = 'api'").bind(&auth.tenant_id).fetch_all(&s.db).await?
+        };
+        ids = rows.iter().map(|r| db::col_str(r, "id")).collect();
+    }
+    let tenant_id = auth.tenant_id.clone();
+    let base_url = req.base_url.unwrap_or_default();
+    let state = s.clone();
+    let run_id = engine::execute_test_cases(&state, &tenant_id, None, &ids, &base_url, &state.cfg.data_dir.display().to_string(), &BTreeMap::new(), &BTreeMap::new())
+        .await.map_err(AppError::bad)?;
+    Ok(Json(json!({ "run_id": run_id })))
+}
+
+async fn list_test_runs(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let runs = sqlx::query("SELECT * FROM test_run WHERE tenant_id = $1 ORDER BY started_at DESC LIMIT 50").bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    let mut arr = Vec::new();
+    for r in runs {
+        let rid = db::col_str(&r, "id");
+        let res = sqlx::query("SELECT * FROM test_result WHERE run_id = $1 AND tenant_id = $2 ORDER BY name").bind(&rid).bind(&auth.tenant_id).fetch_all(&s.db).await?;
+        let results: Vec<Value> = res.iter().map(|x| json!({
+            "id": db::col_str(x, "id"), "case_id": db::col_str(x, "case_id"), "name": db::col_str(x, "name"),
+            "kind": db::col_str(x, "kind"), "status": db::col_str(x, "status"), "duration_ms": db::col_i64(x, "duration_ms"),
+            "error": db::col_opt(x, "error"), "evidence_path": db::col_opt(x, "evidence_path"), "ai_generated": db::col_i64(x, "ai_generated") != 0
+        })).collect();
+        arr.push(json!({
+            "id": rid, "build_id": db::col_opt(&r, "build_id"), "kind": db::col_str(&r, "kind"), "status": db::col_str(&r, "status"),
+            "total": db::col_i64(&r, "total"), "passed": db::col_i64(&r, "passed"), "base_url": db::col_opt(&r, "base_url"),
+            "started_at": db::col_str(&r, "started_at"), "results": results
+        }));
+    }
+    Ok(Json(Value::Array(arr)))
+}
+
+async fn get_test_run(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let all = list_test_runs(State(s), auth).await?.0;
+    Ok(Json(all.as_array().and_then(|a| a.iter().find(|x| x.get("id").and_then(|i| i.as_str()) == Some(id.as_str())).cloned()).unwrap_or(json!(null))))
+}
+
+// ─────────────── 环境 / 部署 / 审批 / 回滚 ───────────────
+
+
+async fn delete_environment(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    sqlx::query("DELETE FROM environment WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "environment.delete", "environment", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_environments(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let pid = q.get("project_id").cloned().unwrap_or_default();
+    let rows = if pid.is_empty() {
+        sqlx::query("SELECT e.*, p.name AS project_name FROM environment e LEFT JOIN project p ON p.id = e.project_id WHERE e.tenant_id = $1").bind(&auth.tenant_id).fetch_all(&s.db).await?
+    } else {
+        sqlx::query("SELECT e.*, p.name AS project_name FROM environment e LEFT JOIN project p ON p.id = e.project_id WHERE e.tenant_id = $1 AND e.project_id = $2").bind(&auth.tenant_id).bind(&pid).fetch_all(&s.db).await?
+    };
+    Ok(Json(Value::Array(rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "project_id": db::col_str(r, "project_id"), "project_name": db::col_str(r, "project_name"),
+        "name": db::col_str(r, "name"), "env_type": db::col_str(r, "env_type"), "type": db::col_str(r, "env_type"),
+        "config": serde_json::from_str::<Value>(&db::col_str(r, "config_json")).unwrap_or(json!({}))
+    })).collect())))
+}
+
+#[derive(Deserialize)]
+struct EnvReq { project_id: String, name: String, env_type: Option<String>, config: Option<Value> }
+async fn create_environment(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<EnvReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    check_project_in_tenant(&s, &auth.tenant_id, &req.project_id).await?;
+    let id = db::new_id();
+    let et = req.env_type.unwrap_or_else(|| "test".into());
+    if !["test", "staging", "prod"].contains(&et.as_str()) { return Err(AppError::bad("env_type 仅支持 test / staging / prod")); }
+    sqlx::query("INSERT INTO environment (id, tenant_id, project_id, name, env_type, config_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(&req.name).bind(&et)
+        .bind(req.config.unwrap_or(json!({})).to_string()).bind(db::now_ts()).execute(&s.db).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_environment(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<EnvReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    sqlx::query("UPDATE environment SET name = $1, env_type = $2, config_json = $3 WHERE id = $4 AND tenant_id = $5")
+        .bind(&req.name).bind(req.env_type.unwrap_or_else(|| "test".into())).bind(req.config.unwrap_or(json!({})).to_string())
+        .bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_deployments(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, p.name AS project_name FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN project p ON p.id = d.project_id WHERE d.tenant_id = $1 ORDER BY d.created_at DESC LIMIT 100")
+        .bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| {
+        let health_str = db::col_str(r, "health_json");
+        let mut hj: Value = serde_json::from_str(&health_str).unwrap_or(json!({}));
+        if let Some(o) = hj.as_object_mut() {
+            if !o.contains_key("services") {
+                o.insert("services".into(), json!([]));
+            }
+            if !o.contains_key("rootDiskUsedPct") {
+                o.insert("rootDiskUsedPct".into(), json!(0));
+            }
+        }
+        json!({
+            "id": db::col_str(r, "id"), "build_id": db::col_str(r, "build_id"), "buildId": db::col_str(r, "build_id"),
+            "project_id": db::col_str(r, "project_id"), "projectName": db::col_str(r, "project_name"), "project_name": db::col_str(r, "project_name"),
+            "environment_id": db::col_str(r, "environment_id"), "environment": db::col_str(r, "env_type"), "env_name": db::col_str(r, "env_name"),
+            "strategy": db::col_str(r, "strategy"), "status": db::col_str(r, "status"), "rollback_of": db::col_opt(r, "rollback_of"),
+            "rollbackOf": db::col_opt(r, "rollback_of"), "deployed_by": db::col_str(r, "deployed_by"), "deployedBy": db::col_str(r, "deployed_by"),
+            "approved_by": db::col_opt(r, "approved_by"), "error": db::col_opt(r, "error"),
+            "at": db::col_str(r, "created_at"), "created_at": db::col_str(r, "created_at"), "health": hj
+        })
+    }).collect())))
+}
+
+#[derive(Deserialize)]
+struct DepReq { build_id: String, environment_id: String, strategy: Option<String> }
+async fn create_deployment(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<DepReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let b = sqlx::query("SELECT status, project_id FROM build WHERE id = $1 AND tenant_id = $2").bind(&req.build_id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("构建不存在"))?;
+    if db::col_str(&b, "status") != "succeeded" { return Err(AppError::bad("只能部署状态为 succeeded 的构建")); }
+    let env_row = sqlx::query("SELECT project_id FROM environment WHERE id = $1 AND tenant_id = $2").bind(&req.environment_id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("环境不存在"))?;
+    if db::col_str(&env_row, "project_id") != db::col_str(&b, "project_id") {
+        return Err(AppError::bad("目标环境不属于该构建所属项目"));
+    }
+    let dep_id = engine::create_and_dispatch_deployment(&s, &auth.tenant_id, &req.build_id, &req.environment_id,
+        &req.strategy.unwrap_or_else(|| "rolling".into()), &auth.actor(), &auth.role, None, false).await.map_err(AppError::bad)?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "deployment.create", "deployment", &dep_id, "ok", &format!("build={}", req.build_id)).await;
+    Ok(Json(json!({ "id": dep_id })))
+}
+
+#[derive(Deserialize)]
+struct ApproveReq { approve: bool }
+async fn approve_deployment(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<ApproveReq>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    let row = sqlx::query("SELECT status FROM deployment WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("部署记录不存在"))?;
+    if db::col_str(&row, "status") != "awaiting_approval" { return Err(AppError::bad("该部署不在待审批状态")); }
+    if req.approve {
+        sqlx::query("UPDATE deployment SET status = 'queued', approved_by = $1 WHERE id = $2").bind(&auth.username).bind(&id).execute(&s.db).await?;
+        engine::spawn_deployment(s.clone(), id.clone());
+    } else {
+        sqlx::query("UPDATE deployment SET status = 'canceled', approved_by = $1, finished_at = $2 WHERE id = $3").bind(&auth.username).bind(db::now_ts()).bind(&id).execute(&s.db).await?;
+    }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "deployment.approve", "deployment", &id, "ok", &format!("approve={}", req.approve)).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn rollback_deployment(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let cur = sqlx::query("SELECT environment_id, build_id FROM deployment WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("部署记录不存在"))?;
+    let env_id = db::col_str(&cur, "environment_id");
+    let prev = sqlx::query("SELECT build_id FROM deployment WHERE environment_id = $1 AND tenant_id = $2 AND status = 'succeeded' AND build_id != $3 ORDER BY created_at DESC LIMIT 1")
+        .bind(&env_id).bind(&auth.tenant_id).bind(db::col_str(&cur, "build_id")).fetch_optional(&s.db).await?;
+    let Some(prev) = prev else { return Err(AppError::bad("没有可回滚到的历史成功部署")); };
+    let prev_build = db::col_str(&prev, "build_id");
+    let dep_id = engine::create_and_dispatch_deployment(&s, &auth.tenant_id, &prev_build, &env_id, "rollback", &auth.actor(), &auth.role, Some(&id), false)
+        .await.map_err(AppError::bad)?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "deployment.rollback", "deployment", &dep_id, "ok", &format!("rollback_of={id} -> build={prev_build}")).await;
+    Ok(Json(json!({ "id": dep_id, "rollback_to_build": prev_build })))
+}
+
+// ─────────────── 目标机与环境探测 ───────────────
+
+async fn probe_local_versions() -> serde_json::Value {
+    let script = "echo JAVA_VER=$(java -version 2>&1 | head -n 1); echo NODE_VER=$(node -v 2>/dev/null); echo MVN_VER=$(mvn -version 2>/dev/null | head -n 1); echo RUST_VER=$(rustc --version 2>/dev/null | head -n 1); echo GO_VER=$(go version 2>/dev/null | head -n 1)";
+    if let Ok(out) = tokio::process::Command::new("bash").arg("-lc").arg(script).output().await {
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        let pick = |p: &str| s.lines().find(|l| l.starts_with(p)).map(|l| l[p.len()..].to_string()).unwrap_or_default();
+        return json!({ "raw": s.trim(), "java": pick("JAVA_VER="), "node": pick("NODE_VER="), "maven": pick("MVN_VER="), "rust": pick("RUST_VER="), "go": pick("GO_VER=") });
+    }
+    json!({})
+}
+
+async fn list_targets(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let local_probe = probe_local_versions().await;
+    let mcp_result = tokio::time::timeout(std::time::Duration::from_secs(8), s.mcp.list_servers()).await;
+    match mcp_result {
+        Ok(Ok(servers)) => {
+            let list: Vec<Value> = servers.iter().map(|srv| {
+                let actions: Vec<Value> = srv.actions.iter().map(|(id, n)| json!({ "id": id, "name": n })).collect();
+                json!({
+                "id": srv.id, "name": srv.name, "kind": "SSH", "host": srv.host, "port": srv.port,
+                "mcpMode": "由 KunTerminal 控制", "online": true,
+                "actions": actions
+            }) }).collect();
+            Ok(Json(json!({ "mcp_connected": true, "local_probe": local_probe, "remote": list })))
+        }
+        Ok(Err(e)) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": e, "local_probe": local_probe, "remote": [] }))),
+        Err(_) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": "MCP list_servers 超时", "local_probe": local_probe, "remote": [] }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckTargetReq { server: String, services: Option<Vec<String>> }
+async fn check_target(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<CheckTargetReq>) -> ApiResult<Json<Value>> {
+    let sid = s.mcp.resolve_server(&req.server).await.map_err(AppError::bad)?;
+    let mut args = json!({ "serverId": sid });
+    if let Some(svcs) = req.services { args["services"] = json!(svcs); }
+    let v = s.mcp.call_tool("check_server", args, 30).await.map_err(AppError::bad)?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "target.check", "target", &req.server, "ok", "").await;
+    Ok(Json(v))
+}
+
+// ─────────────── 凭据（加密，只写不回显） ───────────────
+
+async fn list_credentials(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT id, name, kind, project_id, updated_at FROM credential WHERE tenant_id = $1 ORDER BY updated_at DESC").bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "name": db::col_str(r, "name"), "kind": db::col_str(r, "kind"),
+        "project_id": db::col_opt(r, "project_id"), "scope": db::col_opt(r, "project_id").unwrap_or_else(|| "全团队".into()),
+        "updated_at": db::col_str(r, "updated_at"), "hint": "••••••"
+    })).collect())))
+}
+
+#[derive(Deserialize)]
+struct CredReq { name: String, kind: Option<String>, project_id: Option<String>, value: String }
+async fn create_credential(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<CredReq>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    if req.value.is_empty() { return Err(AppError::bad("密文值不能为空")); }
+    if req.value.len() > 8192 { return Err(AppError::bad("凭据过长")); }
+    let ct = crypto::seal(&s.key, &req.value).map_err(AppError::internal)?;
+    let id = db::new_id();
+    sqlx::query("INSERT INTO credential (id, tenant_id, project_id, name, kind, ciphertext, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(&req.name).bind(req.kind.unwrap_or_else(|| "secret".into())).bind(ct).bind(db::now_ts())
+        .execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "credential.create", "credential", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_credential(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    sqlx::query("DELETE FROM credential WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "credential.delete", "credential", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ─────────────── 告警规则与投递 ───────────────
+
+async fn list_alert_rules(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT * FROM alert_rule WHERE tenant_id = $1 ORDER BY created_at DESC").bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "name": db::col_str(r, "name"), "event": db::col_str(r, "event"),
+        "channel": db::col_str(r, "channel"), "target": db::col_str(r, "target"), "enabled": db::col_i64(r, "enabled") != 0
+    })).collect())))
+}
+
+#[derive(Deserialize)]
+struct AlertRuleReq { name: String, event: String, channel: String, target: String, enabled: Option<bool> }
+async fn create_alert_rule(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<AlertRuleReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let id = db::new_id();
+    sqlx::query("INSERT INTO alert_rule (id, tenant_id, name, event, channel, target, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+        .bind(&id).bind(&auth.tenant_id).bind(&req.name).bind(&req.event).bind(&req.channel).bind(&req.target)
+        .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(db::now_ts()).execute(&s.db).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_alert_rule(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<AlertRuleReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    sqlx::query("UPDATE alert_rule SET name = $1, event = $2, channel = $3, target = $4, enabled = $5 WHERE id = $6 AND tenant_id = $7")
+        .bind(&req.name).bind(&req.event).bind(&req.channel).bind(&req.target).bind(if req.enabled.unwrap_or(true) { 1 } else { 0 })
+        .bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_alert_rule(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    sqlx::query("DELETE FROM alert_rule WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn test_alert_rule(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    engine::dispatch_alert_test(&s, &auth.tenant_id, &id).await.map(|msg| Json(json!({ "ok": true, "detail": msg }))).map_err(AppError::bad)
+}
+
+async fn list_alert_deliveries(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT * FROM alert_delivery WHERE tenant_id = $1 ORDER BY ts DESC LIMIT 100").bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| json!({
+        "id": db::col_str(r, "id"), "event": db::col_str(r, "event"), "channel": db::col_str(r, "channel"),
+        "status": db::col_str(r, "status"), "detail": db::col_str(r, "detail"), "ts": db::col_str(r, "ts")
+    })).collect())))
+}
+
+// ─────────────── 审计 ───────────────
+
+async fn query_audit_rows(s: &Arc<AppState>, tenant_id: &str, q: &HashMap<String, String>, limit: i64) -> ApiResult<Vec<sqlx::postgres::PgRow>> {
+    let mut sql = "SELECT * FROM audit_log WHERE tenant_id = $1".to_string();
+    let mut binds: Vec<String> = vec![tenant_id.to_string()];
+    let mut pos = 2;
+    if let Some(a) = q.get("actor").filter(|s| !s.is_empty()) { sql.push_str(&format!(" AND actor LIKE ${pos}")); binds.push(format!("%{a}%")); pos += 1; }
+    if let Some(a) = q.get("action").filter(|s| !s.is_empty()) { sql.push_str(&format!(" AND action LIKE ${pos}")); binds.push(format!("%{a}%")); pos += 1; }
+    if let Some(r) = q.get("result").filter(|s| !s.is_empty()) { sql.push_str(&format!(" AND result = ${pos}")); binds.push(r.clone()); }
+    sql.push_str(&format!(" ORDER BY ts DESC LIMIT {}", limit.min(5000).max(1)));
+    let mut query = sqlx::query(&sql);
+    for b in binds { query = query.bind(b); }
+    Ok(query.fetch_all(&s.db).await?)
+}
+
+fn audit_item(r: &sqlx::postgres::PgRow) -> Value {
+    let ts = db::col_str(r, "ts");
+    json!({
+        "id": db::col_str(r, "id"), "ts": ts, "actor": db::col_str(r, "actor"), "action": db::col_str(r, "action"),
+        "target_type": db::col_str(r, "target_type"), "target_id": db::col_str(r, "target_id"),
+        "target": format!("{} {}", db::col_str(r, "target_type"), db::col_str(r, "target_id")),
+        "result": db::col_str(r, "result"), "detail": db::col_str(r, "detail")
+    })
+}
+
+async fn list_audit(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    let rows = query_audit_rows(&s, &auth.tenant_id, &q, 500).await?;
+    Ok(Json(Value::Array(rows.iter().map(audit_item).collect())))
+}
+
+async fn export_audit(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
+    auth.require("admin")?;
+    let rows = query_audit_rows(&s, &auth.tenant_id, &q, 5000).await?;
+    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut csv = String::from("\u{feff}ts,actor,action,target_type,target_id,result,detail\n");
+    for r in &rows {
+        csv.push_str(&format!("{},{},{},{},{},{},{}\n",
+            esc(&db::col_str(r, "ts")), esc(&db::col_str(r, "actor")), esc(&db::col_str(r, "action")),
+            esc(&db::col_str(r, "target_type")), esc(&db::col_str(r, "target_id")), esc(&db::col_str(r, "result")), esc(&db::col_str(r, "detail"))));
+    }
+    Ok(Response::builder().header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"audit.csv\"").body(Body::from(csv)).unwrap())
+}
+
+// ─────────────── SPA 静态资源 ───────────────
+
+async fn spa_fallback(State(s): State<Arc<AppState>>, uri: axum::http::Uri) -> Response {
+    if uri.path().starts_with("/api/") { return AppError::not_found("API 不存在").into_response(); }
+    let rel = uri.path().trim_start_matches('/');
+    let candidate = if rel.is_empty() { s.cfg.web_dir.join("index.html") } else { s.cfg.web_dir.join(rel) };
+    let canon_root = std::fs::canonicalize(&s.cfg.web_dir);
+    let path = if candidate.is_file() {
+        if let Ok(cr) = &canon_root {
+            if let Ok(cc) = std::fs::canonicalize(&candidate) {
+                if cc.starts_with(cr) { cc } else { s.cfg.web_dir.join("index.html") }
+            } else { s.cfg.web_dir.join("index.html") }
+        } else { candidate }
+    } else { s.cfg.web_dir.join("index.html") };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let ct = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+            Response::builder().header(header::CONTENT_TYPE, ct).body(Body::from(bytes)).unwrap()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "web/dist not found, run npm run build in web/").into_response(),
+    }
+}
+
+
+// ─────────────── DAG Dry Run 预检 / 审批节点 / 仓库工作流文件 ───────────────
+
+#[derive(Deserialize)]
+struct DryRunReq { steps: Option<Value>, yaml: Option<String>, target: Option<String>, toolchain: Option<Value>, repo_url: Option<String> }
+async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<DryRunReq>) -> ApiResult<Json<Value>> {
+    let steps_val = if let Some(y) = req.yaml.as_deref().filter(|s| !s.trim().is_empty()) {
+        crate::workflow::yaml_to_spec(y).map_err(AppError::bad)?.get("steps").cloned().unwrap_or(json!([]))
+    } else { req.steps.unwrap_or(json!([])) };
+    let steps: Vec<Step> = serde_json::from_value(steps_val.clone()).map_err(|e| AppError::bad(format!("步骤格式错误: {e}")))?;
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let graph = match crate::dag::validate_graph(&steps) {
+        Ok(g) => Some(g),
+        Err(e) => { errors.push(e); None }
+    };
+    for (i, st) in steps.iter().enumerate() {
+        if let Some(expr) = st.if_expr.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Err(e) = crate::dag::validate_condition(expr) { errors.push(format!("步骤 {}({}) 条件语法错误: {}", i + 1, st.name, e)); }
+        }
+        match st.kind.as_str() {
+            "shell" | "deploy" => if st.cmd.as_deref().unwrap_or("").trim().is_empty() { errors.push(format!("步骤「{}」缺少 run 命令", st.name)); },
+            "remote_action" => if st.action_id.as_deref().unwrap_or("").trim().is_empty() { errors.push(format!("步骤「{}」缺少 action_id", st.name)); },
+            _ => {}
+        }
+        if st.kind == "shell" && st.cmd.as_deref().unwrap_or("").contains("deploy") {
+            warnings.push(format!("步骤「{}」包含部署动作，失败会中断后续依赖它的节点", st.name));
+        }
+    }
+    let mut levels: Vec<Vec<String>> = Vec::new();
+    if let Some(g) = graph {
+        let mut lv_of: Vec<usize> = vec![0; steps.len()];
+        for &i in &g.topo_order {
+            lv_of[i] = g.preds[i].iter().map(|&p| lv_of[p] + 1).max().unwrap_or(0);
+        }
+        let max_lv = lv_of.iter().max().copied().unwrap_or(0);
+        for lv in 0..=max_lv {
+            levels.push(steps.iter().enumerate().filter(|(i, _)| lv_of[*i] == lv).map(|(_, s)| s.name.clone()).collect());
+        }
+        // 不可达告警（顶层入度为 0 的多个入口）
+        let roots: Vec<&str> = (0..steps.len()).filter(|i| g.preds[*i].is_empty()).map(|i| steps[i].name.as_str()).collect();
+        if roots.len() > 1 { warnings.push(format!("存在 {} 个并行入口节点（无上游连线）：{}，它们会同时启动执行", roots.len(), roots.join("、 "))); }
+    }
+
+    let toolchain_report = if req.target.as_deref().unwrap_or("local") == "local" {
+        engine::dry_run_toolchain(&s.cfg.data_dir.display().to_string(), &req.toolchain.unwrap_or(json!({}))).await
+    } else { Vec::new() };
+    for t in &toolchain_report {
+        if !t["ok"].as_bool().unwrap_or(false) { errors.push(format!("本机工具链不匹配：{} 要求 {}，实际 {}", t["tool"], t["want"], t["got"])); }
+    }
+
+    Ok(Json(json!({ "ok": errors.is_empty(), "errors": errors, "warnings": warnings, "levels": levels, "toolchain_report": toolchain_report, "steps_count": steps.len() })))
+}
+
+/// 审批权限：管理员始终可审批；节点指定了 approvers（用户名 或 role:<角色>）时，名单内非 viewer 成员也可审批
+fn can_approve_step(auth: &Auth, approvers: &[String]) -> bool {
+    if auth.role == "viewer" { return false; }
+    if auth.role == "admin" { return true; }
+    let role_key = format!("role:{}", auth.role);
+    approvers.iter().any(|a| a == &auth.username || a == &role_key)
+}
+
+#[derive(Deserialize)]
+struct StepApprovalReq { step_index: i64, approve: bool }
+async fn decide_step_approval(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<StepApprovalReq>) -> ApiResult<Json<Value>> {
+    let gate = sqlx::query("SELECT g.status, g.required_approvers FROM approval_gate g JOIN build b ON b.id = g.build_id WHERE g.build_id = $1 AND g.step_index = $2 AND b.tenant_id = $3")
+        .bind(&id).bind(req.step_index).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
+    let gate = gate.ok_or_else(|| AppError::bad("该节点不在待审批状态（可能已处理）"))?;
+    if db::col_str(&gate, "status") != "pending" { return Err(AppError::bad("该节点不在待审批状态（可能已处理）")); }
+    let approvers: Vec<String> = serde_json::from_str(&db::col_str(&gate, "required_approvers")).unwrap_or_default();
+    if !can_approve_step(&auth, &approvers) { return Err(AppError::forbidden("当前账号无权审批该节点：需为节点指定审批人，或团队管理员")); }
+    let r = sqlx::query("UPDATE approval_gate SET status = $1, approver = $2, decided_at = $3 WHERE build_id = $4 AND step_index = $5 AND status = 'pending'")
+        .bind(if req.approve { "approved" } else { "rejected" }).bind(&auth.username).bind(db::now_ts()).bind(&id).bind(req.step_index).execute(&s.db).await?;
+    if r.rows_affected() == 0 { return Err(AppError::bad("该节点不在待审批状态（可能已处理）")); }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "build.step_approval", "build", &id, if req.approve { "ok" } else { "denied" }, &format!("step_index={} approve={}", req.step_index, req.approve)).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn pending_approvals(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT g.build_id, g.step_index, g.created_at, g.required_approvers, b.status, b.trigger_by FROM approval_gate g JOIN build b ON b.id = g.build_id WHERE g.status = 'pending' AND b.tenant_id = $1 ORDER BY g.created_at DESC")
+        .bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(|r| {
+        let approvers: Vec<String> = serde_json::from_str(&db::col_str(r, "required_approvers")).unwrap_or_default();
+        json!({
+            "build_id": db::col_str(r, "build_id"), "step_index": db::col_i64(r, "step_index"), "created_at": db::col_str(r, "created_at"),
+            "build_status": db::col_str(r, "status"), "trigger_by": db::col_str(r, "trigger_by"),
+            "approvers": approvers, "can_approve": can_approve_step(&auth, &approvers)
+        })
+    }).collect())))
+}
+
+async fn scan_project_workflow_files(s: &Arc<AppState>, tenant_id: &str, id: &str, branch: &str) -> Result<Vec<(String, String)>, AppError> {
+    let row = sqlx::query("SELECT repo_url, local_dir, git_cred_id FROM project WHERE id = $1 AND tenant_id = $2").bind(id).bind(tenant_id)
+        .fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("项目不存在"))?;
+    let repo_url = db::col_str(&row, "repo_url");
+    let local_dir = db::col_str(&row, "local_dir");
+    let tmp = s.cfg.data_dir.join("tmp-repo-scan").join(db::new_id());
+    let scan_root: std::path::PathBuf = if !repo_url.is_empty() {
+        std::fs::create_dir_all(&tmp).ok();
+        let mut ap_env = crate::git_auth::plain_git_env();
+        let mut ap_guard = None;
+        if let Some(tok) = crate::git_auth::decrypt_cred(s, tenant_id, &db::col_str(&row, "git_cred_id")).await {
+            if let Ok(ap) = crate::git_auth::make_askpass(&tok) { ap_env = ap.env.clone(); ap_guard = Some(ap); }
+        }
+        let out = tokio::time::timeout(std::time::Duration::from_secs(40),
+            tokio::process::Command::new("git").args(["clone", "--depth", "1", "--branch", branch, "--", &repo_url]).arg(&tmp).envs(&ap_env).stdin(std::process::Stdio::null()).output()).await;
+        drop(ap_guard);
+        match out {
+            Ok(Ok(o)) if o.status.success() => tmp.clone(),
+            Ok(Ok(o)) => { let _ = std::fs::remove_dir_all(&tmp); return Err(AppError::bad(format!("git clone 拉取失败: {}", String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>()))); }
+            _ => { let _ = std::fs::remove_dir_all(&tmp); return Err(AppError::bad("git clone 超时或失败")); }
+        }
+    } else if !local_dir.is_empty() { std::path::PathBuf::from(&local_dir) } else {
+        return Err(AppError::bad("项目未配置 Git 仓库地址或本地目录"));
+    };
+
+    let mut files = Vec::new();
+    let root_str = scan_root.display().to_string().trim_end_matches('/').to_string();
+    for sub in [".kunai-flow", ".github/workflows"] {
+        if let Ok(rd) = std::fs::read_dir(format!("{root_str}/{sub}")) {
+            for e in rd.flatten().take(20) {
+                let p = e.path();
+                let ext_ok = p.extension().map(|x| x == "yml" || x == "yaml").unwrap_or(false);
+                if p.is_file() && ext_ok {
+                    let rel = format!("{sub}/{}", e.file_name().to_string_lossy());
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        if content.len() <= 256 * 1024 { files.push((rel, content)); }
+                    }
+                }
+            }
+        }
+    }
+    if !repo_url.is_empty() { let _ = std::fs::remove_dir_all(&tmp); }
+    Ok(files)
+}
+
+async fn repo_workflows(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT default_branch FROM project WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id)
+        .fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("项目不存在"))?;
+    let branch = q.get("branch").cloned().filter(|b| !b.is_empty()).unwrap_or_else(|| db::col_str(&row, "default_branch"));
+    let files = scan_project_workflow_files(&s, &auth.tenant_id, &id, &branch).await?
+        .into_iter().map(|(path, content)| json!({ "path": path, "content": content })).collect::<Vec<_>>();
+    Ok(Json(json!({ "files": files, "count": files.len() })))
+}
+
+#[derive(Deserialize)]
+struct SyncWorkflowsReq { branch: Option<String> }
+
+async fn sync_project_workflows(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<SyncWorkflowsReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    check_project_in_tenant(&s, &auth.tenant_id, &id).await?;
+    let row = sqlx::query("SELECT default_branch FROM project WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id)
+        .fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("项目不存在"))?;
+    let branch = req.branch.clone().filter(|b| !b.is_empty()).unwrap_or_else(|| db::col_str(&row, "default_branch"));
+    let files = scan_project_workflow_files(&s, &auth.tenant_id, &id, &branch).await?;
+    let mut created = Vec::new();
+    for (path, content) in files {
+        let spec = match crate::workflow::yaml_to_spec(&content) {
+            Ok(v) => v,
+            Err(e) => { tracing::warn!("忽略仓库工作流 {path}: {e}"); continue; }
+        };
+        let steps = spec.get("steps").cloned().unwrap_or(json!([]));
+        if serde_json::from_value::<Vec<Step>>(steps.clone()).map(|v| v.is_empty()).unwrap_or(true) { continue; }
+        let exists = sqlx::query("SELECT id FROM pipeline WHERE project_id = $1 AND repo_workflow_path = $2 AND tenant_id = $3")
+            .bind(&id).bind(&path).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
+        if exists.is_some() { continue; }
+        let name = spec.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&path).to_string();
+        let pid = db::new_id();
+        sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path) VALUES ($1,$2,$3,$4,'manual','local','',$5,$6,$7,$8,1,$9,$10)")
+            .bind(&pid).bind(&auth.tenant_id).bind(&id).bind(&name)
+            .bind(steps.to_string())
+            .bind(spec.get("toolchain").cloned().unwrap_or(json!({})).to_string())
+            .bind(spec.get("env").cloned().unwrap_or(json!({})).to_string())
+            .bind(spec.get("artifacts").cloned().unwrap_or(json!([])).to_string())
+            .bind(db::now_ts()).bind(&path).execute(&s.db).await?;
+        db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.sync", "pipeline", &pid, "ok", &path).await;
+        created.push(json!({ "id": pid, "name": name, "path": path }));
+    }
+    Ok(Json(json!({ "count": created.len(), "created": created })))
+}
+
+// ─────────────── 服务器管理（SFTP / FTP 上传目标） ───────────────
+
+#[derive(Deserialize)]
+struct ServerReq {
+    name: String,
+    protocol: String,
+    host: String,
+    port: Option<i64>,
+    username: String,
+    password: Option<String>,
+    remote_dir: Option<String>,
+}
+
+fn normalize_server(req: &ServerReq) -> Result<(String, i64, String), AppError> {
+    if req.name.trim().is_empty() || req.host.trim().is_empty() || req.username.trim().is_empty() {
+        return Err(AppError::bad("名称、主机和用户名不能为空"));
+    }
+    let protocol = req.protocol.trim().to_lowercase();
+    if !["sftp", "ftp"].contains(&protocol.as_str()) { return Err(AppError::bad("协议仅支持 sftp / ftp")); }
+    let port = req.port.unwrap_or(if protocol == "sftp" { 22 } else { 21 });
+    if port < 1 || port > 65535 { return Err(AppError::bad("端口不合法")); }
+    Ok((protocol, port, req.remote_dir.clone().unwrap_or_default().trim().to_string()))
+}
+
+fn server_row_json(r: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": db::col_str(r, "id"), "name": db::col_str(r, "name"),
+        "protocol": db::col_str(r, "protocol"), "host": db::col_str(r, "host"),
+        "port": db::col_i64(r, "port"), "username": db::col_str(r, "username"),
+        "remote_dir": db::col_str(r, "remote_dir"), "created_at": db::col_str(r, "created_at"),
+        "has_password": r.get::<bool, _>("has_password")
+    })
+}
+
+async fn list_servers(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let rows = sqlx::query("SELECT id, name, protocol, host, port, username, remote_dir, created_at, (password_ciphertext <> '') AS has_password FROM server WHERE tenant_id = $1 ORDER BY created_at DESC")
+        .bind(&auth.tenant_id).fetch_all(&s.db).await?;
+    Ok(Json(Value::Array(rows.iter().map(server_row_json).collect())))
+}
+
+async fn create_server(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<ServerReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let (protocol, port, remote_dir) = normalize_server(&req)?;
+    let pw = req.password.as_deref().unwrap_or("").trim();
+    if pw.is_empty() { return Err(AppError::bad("请填写登录密码（加密存储，不回显）")); }
+    let ct = crypto::seal(&s.key, pw).map_err(AppError::bad)?;
+    let id = db::new_id();
+    sqlx::query("INSERT INTO server (id, tenant_id, name, protocol, host, port, username, password_ciphertext, remote_dir, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        .bind(&id).bind(&auth.tenant_id).bind(req.name.trim()).bind(&protocol).bind(req.host.trim())
+        .bind(port).bind(req.username.trim()).bind(ct).bind(&remote_dir).bind(db::now_ts())
+        .execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "server.create", "server", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<ServerReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let (protocol, port, remote_dir) = normalize_server(&req)?;
+    let old = sqlx::query("SELECT password_ciphertext FROM server WHERE id = $1 AND tenant_id = $2")
+        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("服务器不存在"))?;
+    let pw = req.password.as_deref().unwrap_or("").trim();
+    let ct = if pw.is_empty() { db::col_str(&old, "password_ciphertext") } else { crypto::seal(&s.key, pw).map_err(AppError::bad)? };
+    let r = sqlx::query("UPDATE server SET name=$1, protocol=$2, host=$3, port=$4, username=$5, password_ciphertext=$6, remote_dir=$7 WHERE id=$8 AND tenant_id=$9")
+        .bind(req.name.trim()).bind(&protocol).bind(req.host.trim()).bind(port).bind(req.username.trim())
+        .bind(ct).bind(&remote_dir).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    if r.rows_affected() == 0 { return Err(AppError::not_found("服务器不存在")); }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "server.update", "server", &id, "ok", &req.name).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("admin")?;
+    let r = sqlx::query("DELETE FROM server WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    if r.rows_affected() == 0 { return Err(AppError::not_found("服务器不存在")); }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "server.delete", "server", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn test_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let (code, out) = crate::upload::upload_files(&s, &auth.tenant_id, &id, &[], None).await.map_err(AppError::bad)?;
+    if code == 0 { Ok(Json(json!({ "ok": true, "detail": out }))) }
+    else { Err(AppError::bad(format!("连接失败: {}", out))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn auth(role: &str, username: &str) -> Auth {
+        Auth { user_id: "u".into(), username: username.into(), tenant_id: "default".into(), role: role.into(), token: String::new(), is_script_token: false }
+    }
+
+    #[test]
+    fn approval_permission_rules() {
+        let list = vec!["alice".to_string()];
+        assert!(can_approve_step(&auth("admin", "root"), &list), "管理员始终可审批");
+        assert!(can_approve_step(&auth("member", "alice"), &list), "名单内成员可审批");
+        assert!(!can_approve_step(&auth("member", "bob"), &list), "名单外成员不可审批");
+        assert!(!can_approve_step(&auth("viewer", "alice"), &list), "只读成员即使点名也不可审批");
+        assert!(!can_approve_step(&auth("member", "alice"), &[]), "未指定审批人时仅管理员可审批");
+        assert!(can_approve_step(&auth("member", "bob"), &["role:member".to_string()]), "role:<角色> 匹配");
+    }
+}
