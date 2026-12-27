@@ -15,6 +15,7 @@ import FlowNode from '@/components/FlowNode.vue'
 import { autoLayout, fromBackendSteps, hasCycle, newStep, toBackendSteps, NODE_KINDS, type FlowStepModel } from '@/flowTypes'
 import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
 import { api, errMsg } from '@/api'
+import { confirmDialog } from '@/confirm'
 import { createYamlEditor, type YamlEditorHandle } from '@/monaco'
 
 const router = useRouter()
@@ -214,21 +215,26 @@ watch(selectedNodeId, () => syncFlow())
 
 onConnect(params => {
   if (!params.source || !params.target) return
-  const src = steps.value.find(s => s.id === params.source)
-  if (!src || params.source === params.target) return
-  if ((src.next || []).includes(params.target)) return
-  src.next = [...(src.next || []), params.target]
+  const sm = String(params.source).match(/^j(\d+)__/)
+  if (sm) { const j = Number(sm[1]); expandedJob.value = j; activeJobIdx.value = j; steps.value = jobModels.value[j] || [] }
+  const sid = realStepId(params.source); const tid = realStepId(params.target)
+  if (!sid || !tid) return
+  const src = steps.value.find(s => s.id === sid)
+  if (!src || sid === tid) return
+  if ((src.next || []).includes(tid)) return
+  src.next = [...(src.next || []), tid]
   if (hasCycle(steps.value)) {
-    src.next = src.next.filter(x => x !== params.target)
+    src.next = src.next.filter(x => x !== tid)
     message.warning('不允许形成闭环连线（DAG 工作流必须无环）')
     return
   }
   syncFlow()
-  message.success(`已连接 → ${steps.value.find(s => s.id === params.target)?.name}`)
+  message.success(`已连接 → ${steps.value.find(s => s.id === tid)?.name}`)
 })
 
 onNodeDragStop(({ node }) => {
-  const s = steps.value.find(x => x.id === node.id)
+  const rid = realStepId(String(node.id))
+  const s = steps.value.find(x => x.id === rid)
   if (s) s.position = { x: node.position.x, y: node.position.y }
 })
 onNodeClick(({ node }) => {
@@ -291,10 +297,25 @@ function removeEdge(source: string, target: string) {
 }
 
 // 画布右键菜单：节点 / 连线 / 空白处分别提供添加、删除、布局操作
-const canvasCtx = reactive<{ show: boolean; x: number; y: number; items: CtxItem[]; nodeId: string; edge: any; flowPos: any }>({ show: false, x: 0, y: 0, items: [], nodeId: '', edge: null, flowPos: null })
+const canvasCtx = reactive<{ show: boolean; x: number; y: number; items: CtxItem[]; nodeId: string; jobIdx: number; edge: any; flowPos: any }>({ show: false, x: 0, y: 0, items: [], nodeId: '', jobIdx: -1, edge: null, flowPos: null })
 function onDocClick() { canvasCtx.show = false }
 document.addEventListener('click', onDocClick)
 const addKindChildren = (prefix: string): CtxItem[] => Object.entries(NODE_KINDS).map(([k, v]) => ({ key: prefix + k, label: '+ ' + v.label }))
+function realStepId(nodeId: string): string | null {
+  const m = String(nodeId).match(/^j(\d+)__k(\d+)$/)
+  if (m) { const list = jobModels.value[Number(m[1])] || []; return list[Number(m[2])]?.id || null }
+  return nodeId
+}
+function removeJobBranch(i: number) {
+  if (i < 0 || i >= jobDefs.value.length) return
+  jobDefs.value.splice(i, 1); jobModels.value.splice(i, 1)
+  if (expandedJob.value === i) expandedJob.value = null
+  else if (expandedJob.value !== null && expandedJob.value > i) expandedJob.value--
+  if (activeJobIdx.value >= jobDefs.value.length) activeJobIdx.value = Math.max(0, jobDefs.value.length - 1)
+  selectedNodeId.value = ''
+  syncPlanFlow()
+  message.success('已删除任务分支（保存后生效）')
+}
 function showCanvasCtx(e: MouseEvent) {
   if (mode.value !== 'canvas') return
   e.preventDefault(); e.stopPropagation()
@@ -303,16 +324,46 @@ function showCanvasCtx(e: MouseEvent) {
   const edgeEl = el.closest('.vue-flow__edge') as HTMLElement | null
   canvasCtx.x = Math.max(8, Math.min(e.clientX, window.innerWidth - 200))
   canvasCtx.y = Math.max(8, Math.min(e.clientY, window.innerHeight - 320))
+  canvasCtx.jobIdx = -1
   if (nodeEl) {
     const nid = nodeEl.getAttribute('data-id') || ''
-    canvasCtx.nodeId = nid; canvasCtx.edge = null
-    selectedNodeId.value = nid
-    canvasCtx.items = [
-      { key: 'edit-node', label: '编辑节点属性' },
-      { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
-      { divider: true },
-      { key: 'del-node', label: '删除此节点', danger: true }
-    ]
+    canvasCtx.edge = null
+    const jm = nid.match(/^j(\d+)__k(\d+)$/)
+    if (jm) {
+      const j = Number(jm[1]); const k = Number(jm[2])
+      expandedJob.value = j; activeJobIdx.value = j
+      steps.value = jobModels.value[j] || []
+      loadFormFromJob(j)
+      const realId = steps.value[k]?.id || ''
+      canvasCtx.nodeId = realId; selectedNodeId.value = realId
+      canvasCtx.items = [
+        { key: 'edit-node', label: '编辑节点属性' },
+        { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
+        { divider: true },
+        { key: 'del-node', label: '删除此节点', danger: true }
+      ]
+    } else if (nid.startsWith('job__')) {
+      const j = Number(nid.slice(5))
+      canvasCtx.nodeId = ''; canvasCtx.jobIdx = j
+      canvasCtx.items = [
+        { key: 'toggle-job', label: expandedJob.value === j ? '收起该任务分支' : '展开/编辑该任务分支' },
+        { key: 'add-to-job', label: '+ 添加节点到该分支', children: addKindChildren('addjob:') },
+        { divider: true },
+        { key: 'del-job', label: '删除该任务分支', danger: true }
+      ]
+    } else if (nid === '__start' || nid === '__end') {
+      canvasCtx.nodeId = ''
+      canvasCtx.show = false
+      return
+    } else {
+      canvasCtx.nodeId = nid; selectedNodeId.value = nid
+      canvasCtx.items = [
+        { key: 'edit-node', label: '编辑节点属性' },
+        { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
+        { divider: true },
+        { key: 'del-node', label: '删除此节点', danger: true }
+      ]
+    }
   } else if (edgeEl) {
     const eid = edgeEl.getAttribute('data-id') || ''
     canvasCtx.edge = vfEdges.value.find((x: any) => x.id === eid) || null
@@ -335,13 +386,38 @@ function showCanvasCtx(e: MouseEvent) {
 function onCanvasCtxSelect(key: string) {
   canvasCtx.show = false
   if (key === 'edit-node') { selectedNodeId.value = canvasCtx.nodeId; return }
-  if (key === 'del-node') { removeNode(canvasCtx.nodeId); return }
-  if (key === 'del-edge') { if (canvasCtx.edge) removeEdge(canvasCtx.edge.source, canvasCtx.edge.target); return }
-  if (key.startsWith('add-after:')) addNodeAt(key.slice(10), undefined, canvasCtx.nodeId)
-  else if (key.startsWith('add-here:')) addNodeAt(key.slice(9), canvasCtx.flowPos || undefined)
+  if (key === 'del-node') { if (canvasCtx.nodeId) removeNode(canvasCtx.nodeId); return }
+  if (key === 'toggle-job') { toggleExpandJob(canvasCtx.jobIdx); return }
+  if (key === 'del-job') { delJobBranch(canvasCtx.jobIdx); return }
+  if (key === 'del-edge') {
+    if (!canvasCtx.edge) return
+    const s = realStepId(canvasCtx.edge.source); const t = realStepId(canvasCtx.edge.target)
+    if (!s || !t || s.startsWith('__') || t.startsWith('__')) { message.warning('开始/结束的连线不能删除'); return }
+    const mm = String(canvasCtx.edge.source).match(/^j(\d+)__/)
+    if (mm) { const j = Number(mm[1]); expandedJob.value = j; activeJobIdx.value = j; steps.value = jobModels.value[j] || [] }
+    removeEdge(s, t); return
+  }
+  if (key.startsWith('add-after:')) {
+    if (planMode.value && expandedJob.value === null) { message.warning('请先点击展开任务分支再添加节点'); return }
+    addNodeAt(key.slice(10), undefined, canvasCtx.nodeId)
+  } else if (key.startsWith('add-here:')) {
+    if (planMode.value && expandedJob.value === null) { message.warning('请先点击展开任务分支再添加节点'); return }
+    addNodeAt(key.slice(9), canvasCtx.flowPos || undefined)
+  } else if (key.startsWith('addjob:')) {
+    const j = canvasCtx.jobIdx
+    if (expandedJob.value !== j) toggleExpandJob(j)
+    const list = jobModels.value[j] || []
+    addNodeAt(key.slice(7), undefined, list.length ? list[list.length - 1].id : undefined)
+  }
   else if (key === 'auto-layout') doAutoLayout()
   else if (key === 'auto-wire') autoWireChain()
   else if (key === 'fit-view') fitView({ padding: 0.2, duration: 300 })
+}
+async function delJobBranch(i: number) {
+  if (i < 0) return
+  const name = jobDefs.value[i]?.name || ''
+  if (!await confirmDialog(dialog, { title: '删除任务分支', content: `确认删除任务分支「${name}」？（保存后生效）`, positiveText: '确认删除', negativeText: '取消' })) return
+  removeJobBranch(i)
 }
 
 function doAutoLayout() {
