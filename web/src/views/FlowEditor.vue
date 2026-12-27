@@ -32,6 +32,38 @@ const detectedByTool = ref<Record<string, string[]>>({})
 const steps = ref<FlowStepModel[]>([])
 const jobDefs = ref<any[]>([])
 const activeJobIdx = ref(0)
+const planMode = ref(false)
+function syncPlanFlow() {
+  const n = jobDefs.value.length
+  const nodes: any[] = [{ id: '__start', type: 'workflow', position: { x: 30, y: 60 + Math.max(0, (n - 1) * 80) }, data: { name: '开始', kind: 'plan_start', summary: '流程开始', if_expr: '' } }]
+  jobDefs.value.forEach((j, i) => {
+    nodes.push({
+      id: 'job__' + i, type: 'workflow', position: { x: 330, y: 40 + i * 160 },
+      data: { name: j.name || j.key || ('job ' + (i + 1)), kind: 'plan_job', summary: (j.steps || []).map((s: any) => s.name || s.kind || '').filter(Boolean).join(' → '), if_expr: '' }
+    })
+  })
+  nodes.push({ id: '__end', type: 'workflow', position: { x: 640, y: 60 + Math.max(0, (n - 1) * 80) }, data: { name: '结束', kind: 'plan_end', summary: '流程结束', if_expr: '' } })
+  const edges: any[] = []
+  jobDefs.value.forEach((_, i) => {
+    edges.push({ id: 'ps' + i, source: '__start', target: 'job__' + i })
+    edges.push({ id: 'pe' + i, source: 'job__' + i, target: '__end' })
+  })
+  vfNodes.value = nodes; vfEdges.value = edges
+}
+function enterJob(i: number) {
+  if (!planMode.value) stashActiveJob()
+  activeJobIdx.value = i
+  planMode.value = false
+  loadJobToEditor(i)
+}
+function backToPlan() {
+  if (jobDefs.value.length <= 1) return
+  stashActiveJob()
+  planMode.value = true
+  selectedNodeId.value = ''
+  syncPlanFlow()
+  nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+}
 function stashActiveJob() {
   const j = jobDefs.value[activeJobIdx.value]
   if (!j) return
@@ -52,13 +84,6 @@ function loadJobToEditor(i: number) {
   if (j.artifacts) form.artifacts = [...j.artifacts]
   syncFlow()
   nextTick(() => fitView({ padding: 0.2, duration: 300 }))
-}
-function switchJob(i: number) {
-  if (i === activeJobIdx.value) return
-  stashActiveJob()
-  activeJobIdx.value = i
-  loadJobToEditor(i)
-  dirty.value = true
 }
 const vfNodes = ref<any[]>([])
 const vfEdges = ref<any[]>([])
@@ -142,6 +167,7 @@ function stepSummary(s: any): string {
 }
 
 function syncFlow() {
+  if (planMode.value) return
   vfNodes.value = steps.value.map(s => ({
     id: s.id, type: 'workflow', position: { ...s.position },
     data: {
@@ -179,7 +205,11 @@ onNodeDragStop(({ node }) => {
   const s = steps.value.find(x => x.id === node.id)
   if (s) s.position = { x: node.position.x, y: node.position.y }
 })
-onNodeClick(({ node }) => { selectedNodeId.value = node.id })
+onNodeClick(({ node }) => {
+  if (node.id.startsWith('job__')) { enterJob(Number(node.id.slice(5))); return }
+  if (node.id === '__start' || node.id === '__end') return
+  selectedNodeId.value = node.id
+})
 onPaneClick(() => { selectedNodeId.value = '' })
 
 function onKeydown(e: KeyboardEvent) {
@@ -436,14 +466,15 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
   }
   if (!form.name.trim()) { message.warning('请填写工作流名称（顶部工具栏）'); return null }
   if (!form.project_id) { message.warning('请先到任务区创建项目，再创建工作流'); selectedNodeId.value = ''; return null }
-  if (!steps.value.length) { message.warning('画布上至少需要一个节点'); return null }
+  const multiPlan = jobDefs.value.length > 1 && planMode.value
+  if (!multiPlan && !steps.value.length) { message.warning('画布上至少需要一个节点'); return null }
   saving.value = true
   try {
     const pid = form.project_id
-    if (jobDefs.value.length > 1) stashActiveJob()
+    if (jobDefs.value.length > 1 && !planMode.value) stashActiveJob()
     const payload: any = {
       project_id: pid, name: form.name.trim(), trigger: 'manual', target: form.target, server: form.target_server.trim(),
-      steps: toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, enabled: true,
+      steps: multiPlan ? (jobDefs.value[0].steps || []) : toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, enabled: true,
       repo_workflow_path: form.repo_workflow_path.trim()
     }
     if (jobDefs.value.length > 1) payload.jobs = jobDefs.value
@@ -509,8 +540,13 @@ function loadFromPipeline(p: any) {
   jobDefs.value = Array.isArray(p.jobs) ? JSON.parse(JSON.stringify(p.jobs)) : []
   activeJobIdx.value = 0
   if (jobDefs.value.length > 1) {
+    planMode.value = true
     loadJobToEditor(0)
+    syncPlanFlow()
+    selectedNodeId.value = ''
+    nextTick(() => fitView({ padding: 0.2, duration: 300 }))
   } else {
+    planMode.value = false
     const mapped = fromBackendSteps(p.steps || [])
     steps.value = autoLayout(mapped)
     selectedNodeId.value = ''
@@ -601,9 +637,8 @@ function insertSnippetExample() {
             <n-button size="tiny" @click="autoWireChain">顺序串联</n-button>
           </div>
           <div v-if="jobDefs.length > 1" class="job-tabs">
-            <span class="kf-muted">任务分支：</span>
-            <n-button v-for="(j, i) in jobDefs" :key="j.key || i" size="tiny" :type="i === activeJobIdx ? 'primary' : 'default'" @click="switchJob(i)">{{ j.name }}</n-button>
-            <span class="kf-muted" style="margin-left:8px">每个分支独立编辑步骤与工具链，保存后生效</span>
+            <n-button v-if="!planMode" size="tiny" @click="backToPlan">← 三端总览</n-button>
+            <span class="kf-muted">{{ planMode ? '点击任务节点进入编辑该分支步骤' : ('当前编辑：' + (jobDefs[activeJobIdx]?.name || '')) }}</span>
           </div>
 
           <div class="vf-host" @contextmenu="showCanvasCtx">
@@ -618,7 +653,7 @@ function insertSnippetExample() {
             </VueFlow>
           </div>
 
-          <div v-if="!hintDismissed" class="canvas-hint">
+          <div v-if="!hintDismissed" class="canvas-hint" :style="{ top: jobDefs.length > 1 ? '92px' : '54px' }">
             拖拽节点移动位置 · 从右侧圆点拉线到目标节点左侧圆点连线 · 右键空白处/节点/连线可添加或删除 · 也可按 Delete 删除
             <span class="hint-close" @click="dismissHint">×</span>
           </div>

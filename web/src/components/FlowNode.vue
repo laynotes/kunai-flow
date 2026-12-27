@@ -2,6 +2,13 @@
 import { Handle, Position } from '@vue-flow/core'
 import { NODE_KINDS } from '@/flowTypes'
 
+const PLAN_KINDS: Record<string, { label: string; color: string; bg: string }> = {
+  plan_start: { label: '开始', color: '#334155', bg: '#f1f5f9' },
+  plan_job: { label: '任务分支', color: '#2563eb', bg: '#eff6ff' },
+  plan_end: { label: '结束', color: '#334155', bg: '#f1f5f9' }
+}
+function meta(kind: string) { return NODE_KINDS[kind] || PLAN_KINDS[kind] || { label: kind, color: '#334155', bg: '#f1f5f9' } }
+
 defineProps<{
   id: string
   selected?: boolean
@@ -16,8 +23,8 @@ defineProps<{
 <template>
   <div class="vf-node" :class="{ selected, running: data.status === 'running', failed: data.status === 'failed' }">
     <Handle type="target" :position="Position.Left" class="vf-handle" />
-    <div class="vf-top" :style="{ background: NODE_KINDS[data.kind]?.bg || '#f1f5f9' }">
-      <span class="vf-kind" :style="{ color: NODE_KINDS[data.kind]?.color || '#334155' }">{{ NODE_KINDS[data.kind]?.label || data.kind }}</span>
+    <div class="vf-top" :style="{ background: meta(data.kind).bg }">
+      <span class="vf-kind" :style="{ color: meta(data.kind).color }">{{ meta(data.kind).label }}</span>
       <span class="vf-status">
         <template v-if="data.status === 'succeeded'">✔</template>
         <template v-else-if="data.status === 'failed'">✖</template>
