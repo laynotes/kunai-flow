@@ -54,6 +54,7 @@ struct BCtx {
     cancel: Arc<AtomicBool>,
     target_kind: String,
     target_server: Option<String>,
+    local_workdir: String,
 }
 
 impl BCtx {
@@ -515,7 +516,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let start_seq: i64 = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM build_log WHERE build_id = $1").bind(&build_id).fetch_one(&state.db).await.map(|r| db::col_i64(&r, "max_seq")).unwrap_or(0);
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: build_id.clone(), seq: Arc::new(AtomicI64::new(start_seq)), secrets: Arc::new(secrets),
-        workdir: get_s("workdir"), env, params: params.clone(), cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
+        workdir: get_s("workdir"), local_workdir: get_s("workdir"), env, params: params.clone(), cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
     };
 
     // 恢复重跑起点：若 steps_state 里已有前置成功步骤则从其之后继续
@@ -873,7 +874,13 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
         "upload" => {
             let sid = step.server_id.clone().ok_or("upload 步骤缺少 server_id（请先在「服务器管理」添加服务器）")?;
             let pat = step.local.clone().unwrap_or_default();
-            let workdir = PathBuf::from(&ctx.workdir);
+            let mut workdir = PathBuf::from(&ctx.workdir);
+            if ctx.target_kind == "ssh" && !ctx.local_workdir.is_empty() {
+                let ssh_sid = ctx.target_server.clone().ok_or("SSH 执行缺少服务器")?;
+                ctx.log("stdout", &format!("同步 SSH 构建目录到本地用于上传 -> {}", ctx.local_workdir)).await;
+                crate::ssh::sync_dir(&ctx.state, &ctx.tenant_id, &ssh_sid, &ctx.local_workdir, &ctx.workdir, false).await?;
+                workdir = PathBuf::from(&ctx.local_workdir);
+            }
             let pattern = workdir.join(&pat).to_string_lossy().to_string();
             let mut files: Vec<String> = glob::glob(&pattern).map_err(|e| format!("上传路径 glob 无效: {e}"))?
                 .filter_map(|r| r.ok()).filter(|p| p.is_file() && p.starts_with(&workdir))
@@ -1275,7 +1282,7 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
 
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
-        workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
+        workdir: workdir.clone(), local_workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
         cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server,
     };
 
