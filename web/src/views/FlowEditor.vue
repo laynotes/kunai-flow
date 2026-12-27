@@ -31,49 +31,17 @@ const customTypes = ref<any[]>([])
 const detectedByTool = ref<Record<string, string[]>>({})
 const steps = ref<FlowStepModel[]>([])
 const jobDefs = ref<any[]>([])
+const jobModels = ref<FlowStepModel[][]>([])
 const activeJobIdx = ref(0)
 const planMode = ref(false)
-function syncPlanFlow() {
-  const n = jobDefs.value.length
-  const nodes: any[] = [{ id: '__start', type: 'workflow', position: { x: 30, y: 60 + Math.max(0, (n - 1) * 80) }, data: { name: '开始', kind: 'plan_start', summary: '流程开始', if_expr: '' } }]
-  jobDefs.value.forEach((j, i) => {
-    nodes.push({
-      id: 'job__' + i, type: 'workflow', position: { x: 330, y: 40 + i * 160 },
-      data: { name: j.name || j.key || ('job ' + (i + 1)), kind: 'plan_job', summary: (j.steps || []).map((s: any) => s.name || s.kind || '').filter(Boolean).join(' → '), if_expr: '' }
-    })
-  })
-  nodes.push({ id: '__end', type: 'workflow', position: { x: 640, y: 60 + Math.max(0, (n - 1) * 80) }, data: { name: '结束', kind: 'plan_end', summary: '流程结束', if_expr: '' } })
-  const edges: any[] = []
-  jobDefs.value.forEach((_, i) => {
-    edges.push({ id: 'ps' + i, source: '__start', target: 'job__' + i })
-    edges.push({ id: 'pe' + i, source: 'job__' + i, target: '__end' })
-  })
-  vfNodes.value = nodes; vfEdges.value = edges
-}
-function enterJob(i: number) {
-  if (!planMode.value) stashActiveJob()
-  activeJobIdx.value = i
-  planMode.value = false
-  loadJobToEditor(i)
-}
-function backToPlan() {
-  if (jobDefs.value.length <= 1) return
-  stashActiveJob()
-  planMode.value = true
-  selectedNodeId.value = ''
-  syncPlanFlow()
-  nextTick(() => fitView({ padding: 0.2, duration: 300 }))
-}
-function stashActiveJob() {
-  const j = jobDefs.value[activeJobIdx.value]
-  if (!j) return
-  j.steps = toBackendSteps(steps.value)
+const expandedJob = ref<number | null>(null)
+
+function syncFormToJob(i: number) {
+  const j = jobDefs.value[i]; if (!j) return
   j.toolchain = tcFromForm(); j.env = envObjFromForm(); j.artifacts = [...form.artifacts]
 }
-function loadJobToEditor(i: number) {
+function loadFormFromJob(i: number) {
   const j = jobDefs.value[i]; if (!j) return
-  steps.value = autoLayout(fromBackendSteps(j.steps || []))
-  selectedNodeId.value = ''
   if (j.toolchain) {
     form.jdk = j.toolchain.jdk || null; form.maven = j.toolchain.maven || null; form.node = j.toolchain.node || null; form.rust = j.toolchain.rust || null; form.go = j.toolchain.go || null
     const ctc: Record<string, string> = {}
@@ -82,7 +50,62 @@ function loadJobToEditor(i: number) {
   }
   if (j.env) form.envRows = Object.entries(j.env).map(([k, v]: any) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
   if (j.artifacts) form.artifacts = [...j.artifacts]
-  syncFlow()
+}
+function syncPlanFlow() {
+  const n = jobDefs.value.length
+  const nodes: any[] = []
+  const edges: any[] = []
+  const marker = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: '#64748b' }
+  const link = (id: string, source: string, target: string) => edges.push({ id, source, target, type: 'smoothstep', markerEnd: marker, style: { stroke: '#94a3b8', strokeWidth: 1.6 } })
+  const expanded = expandedJob.value
+  const expandedCount = expanded !== null ? Math.max(1, (jobModels.value[expanded] || []).length) : 0
+  const endX = Math.max(640, 310 + expandedCount * 260 + 240)
+  const startY = 60 + Math.max(0, (n - 1) * 80)
+  nodes.push({ id: '__start', type: 'workflow', position: { x: 20, y: startY }, data: { name: '开始', kind: 'plan_start', summary: '流程开始', if_expr: '' } })
+  nodes.push({ id: '__end', type: 'workflow', position: { x: endX, y: startY }, data: { name: '结束', kind: 'plan_end', summary: '流程结束', if_expr: '' } })
+  jobDefs.value.forEach((j, i) => {
+    const y = 40 + i * 170
+    const list = jobModels.value[i] || []
+    if (expanded === i && list.length) {
+      const idx = new Map<string, number>()
+      list.forEach((s, k) => idx.set(s.id, k))
+      list.forEach((s, k) => {
+        nodes.push({ id: `j${i}__k${k}`, type: 'workflow', position: { x: 310 + k * 260, y }, data: {
+          name: s.name, kind: s.kind, summary: stepSummary(s), if_expr: s.if_expr,
+          timeout_secs: s.timeout_secs, retries: s.retries, continue_on_error: s.continue_on_error
+        } })
+        const outs = (s.next || []).map(t => idx.get(t)).filter((v): v is number => v !== undefined)
+        if (outs.length) outs.forEach(t => link(`e${i}-${k}-${t}`, `j${i}__k${k}`, `j${i}__k${t}`))
+        else link(`e${i}-${k}-end`, `j${i}__k${k}`, '__end')
+      })
+      const hasPred = new Set<number>()
+      list.forEach(s => (s.next || []).forEach(t => { const ti = idx.get(t); if (ti !== undefined) hasPred.add(ti) }))
+      list.forEach((_, k) => { if (!hasPred.has(k)) link(`__start-${i}-${k}`, '__start', `j${i}__k${k}`) })
+    } else {
+      nodes.push({ id: 'job__' + i, type: 'workflow', position: { x: 310, y }, data: {
+        name: j.name || j.key || ('job ' + (i + 1)), kind: 'plan_job',
+        summary: list.map((s: any) => s.name || s.kind || '').filter(Boolean).join(' → '), if_expr: ''
+      } })
+      link('ps' + i, '__start', 'job__' + i)
+      link('pe' + i, 'job__' + i, '__end')
+    }
+  })
+  vfNodes.value = nodes; vfEdges.value = edges
+}
+function toggleExpandJob(i: number) {
+  if (expandedJob.value === i) {
+    syncFormToJob(i)
+    expandedJob.value = null
+    selectedNodeId.value = ''
+  } else {
+    if (expandedJob.value !== null) syncFormToJob(expandedJob.value)
+    expandedJob.value = i
+    activeJobIdx.value = i
+    steps.value = jobModels.value[i] || []
+    loadFormFromJob(i)
+    selectedNodeId.value = ''
+  }
+  syncPlanFlow()
   nextTick(() => fitView({ padding: 0.2, duration: 300 }))
 }
 const vfNodes = ref<any[]>([])
@@ -167,7 +190,7 @@ function stepSummary(s: any): string {
 }
 
 function syncFlow() {
-  if (planMode.value) return
+  if (planMode.value) { syncPlanFlow(); return }
   vfNodes.value = steps.value.map(s => ({
     id: s.id, type: 'workflow', position: { ...s.position },
     data: {
@@ -206,9 +229,19 @@ onNodeDragStop(({ node }) => {
   if (s) s.position = { x: node.position.x, y: node.position.y }
 })
 onNodeClick(({ node }) => {
-  if (node.id.startsWith('job__')) { enterJob(Number(node.id.slice(5))); return }
-  if (node.id === '__start' || node.id === '__end') return
-  selectedNodeId.value = node.id
+  const id = String(node.id)
+  if (id === '__start' || id === '__end') return
+  if (id.startsWith('job__')) { toggleExpandJob(Number(id.slice(5))); return }
+  const m = id.match(/^j(\d+)__k(\d+)$/)
+  if (m) {
+    const i = Number(m[1]); const k = Number(m[2])
+    expandedJob.value = i; activeJobIdx.value = i
+    steps.value = jobModels.value[i] || []
+    selectedNodeId.value = steps.value[k]?.id || ''
+    syncPlanFlow()
+    return
+  }
+  selectedNodeId.value = id
 })
 onPaneClick(() => { selectedNodeId.value = '' })
 
@@ -235,7 +268,10 @@ function addNodeAt(kind: string, pos?: { x: number; y: number }, parentId?: stri
   mode.value = 'canvas'
   syncFlow()
 }
-function addNode(kind: string) { addNodeAt(kind, undefined, selectedStep.value?.id) }
+function addNode(kind: string) {
+  if (planMode.value && expandedJob.value === null) { message.warning('请先点击要编辑的任务分支节点展开，再添加节点'); return }
+  addNodeAt(kind, undefined, selectedStep.value?.id)
+}
 
 function removeNode(id: string) {
   if (!id) return
@@ -466,18 +502,21 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
   }
   if (!form.name.trim()) { message.warning('请填写工作流名称（顶部工具栏）'); return null }
   if (!form.project_id) { message.warning('请先到任务区创建项目，再创建工作流'); selectedNodeId.value = ''; return null }
-  const multiPlan = jobDefs.value.length > 1 && planMode.value
+  const multiPlan = jobDefs.value.length > 1
   if (!multiPlan && !steps.value.length) { message.warning('画布上至少需要一个节点'); return null }
   saving.value = true
   try {
     const pid = form.project_id
-    if (jobDefs.value.length > 1 && !planMode.value) stashActiveJob()
     const payload: any = {
       project_id: pid, name: form.name.trim(), trigger: 'manual', target: form.target, server: form.target_server.trim(),
-      steps: multiPlan ? (jobDefs.value[0].steps || []) : toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, enabled: true,
+      steps: toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, enabled: true,
       repo_workflow_path: form.repo_workflow_path.trim()
     }
-    if (jobDefs.value.length > 1) payload.jobs = jobDefs.value
+    if (multiPlan) {
+      if (expandedJob.value !== null) syncFormToJob(expandedJob.value)
+      const jobs = jobDefs.value.map((j: any, i: number) => ({ ...j, steps: toBackendSteps(jobModels.value[i] || []) }))
+      payload.jobs = jobs; payload.steps = jobs[0]?.steps || []
+    }
     let id = editId.value
     if (id) await api.put(`/pipelines/${id}`, payload)
     else { const r = await api.post('/pipelines', payload); id = r.id; editId.value = id }
@@ -538,12 +577,14 @@ function loadFromPipeline(p: any) {
   form.customTc = ctc
   form.envRows = Object.entries(p.env || {}).map(([k, v]) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
   jobDefs.value = Array.isArray(p.jobs) ? JSON.parse(JSON.stringify(p.jobs)) : []
+  jobModels.value = jobDefs.value.map((j: any) => autoLayout(fromBackendSteps(j.steps || [])))
   activeJobIdx.value = 0
+  expandedJob.value = null
   if (jobDefs.value.length > 1) {
     planMode.value = true
-    loadJobToEditor(0)
-    syncPlanFlow()
+    steps.value = jobModels.value[0] || []
     selectedNodeId.value = ''
+    syncPlanFlow()
     nextTick(() => fitView({ padding: 0.2, duration: 300 }))
   } else {
     planMode.value = false
@@ -637,8 +678,7 @@ function insertSnippetExample() {
             <n-button size="tiny" @click="autoWireChain">顺序串联</n-button>
           </div>
           <div v-if="jobDefs.length > 1" class="job-tabs">
-            <n-button v-if="!planMode" size="tiny" @click="backToPlan">← 三端总览</n-button>
-            <span class="kf-muted">{{ planMode ? '点击任务节点进入编辑该分支步骤' : ('当前编辑：' + (jobDefs[activeJobIdx]?.name || '')) }}</span>
+            <span class="kf-muted">点击任务节点展开/收起该分支，直接在画布上编辑步骤；点击节点后在右侧改属性</span>
           </div>
 
           <div class="vf-host" @contextmenu="showCanvasCtx">
