@@ -395,7 +395,7 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
                 }
             }
             let (_code, out) = if target == "ssh" { ctx.run_ssh_output(&cmd).await? } else { ctx.run_remote_output(&cmd, false).await? };
-            let first = out.lines().next().unwrap_or("").trim_end();
+            let first = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
             let got = if kind == "maven" { parse_maven_minor(first) } else { parse_major_of_version_line(first, kind) };
             let ok = if kind == "rust" {
                 let v = first.strip_prefix("rustc ").unwrap_or(first).split_whitespace().next().unwrap_or("");
