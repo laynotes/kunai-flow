@@ -214,7 +214,7 @@ onMounted(load)
         </div>
       </aside>
       <section class="env-detail">
-        <n-card v-if="selectedTarget === 'local'" size="small">
+        <n-card v-if="selectedTarget === 'local'" size="small" style="margin-bottom:14px">
           <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
           <template #header-extra><n-button size="tiny" text type="primary" @click="load">重新探测</n-button></template>
           <div class="tc-grid">
@@ -244,7 +244,7 @@ onMounted(load)
           </div>
           <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
         </n-card>
-        <n-card v-else-if="selectedServer" size="small">
+        <n-card v-else-if="selectedServer" size="small" style="margin-bottom:14px">
           <template #header><div class="kf-flex"><b>{{ selectedServer.name }}</b><span class="kf-muted kf-mono">{{ selectedServer.host }}:{{ selectedServer.port }}</span></div></template>
           <template #header-extra><n-button size="tiny" text type="primary" :loading="serverProbeLoading[selectedServer.id]" @click="probeServer(selectedServer)">重新探测</n-button></template>
           <div v-if="serverProbeLoading[selectedServer.id] && !serverInstalls[selectedServer.id]" class="kf-muted">探测中…</div>
@@ -264,10 +264,7 @@ onMounted(load)
           </div>
         </n-card>
         <n-empty v-else description="从左侧选择本机或服务器" style="margin:40px 0" />
-      </section>
-    </div>
-
-    <n-card size="small" style="margin-bottom:14px">
+        <n-card size="small" style="margin-bottom:14px">
       <template #header><div class="kf-flex"><b>自定义插件类型</b><n-tag size="tiny" :bordered="false" type="info">任意命令行工具</n-tag></div></template>
       <template #header-extra><n-button size="tiny" type="primary" @click="openAddType">+ 新增插件类型</n-button></template>
       <div v-if="!customTypes.length" class="kf-muted">还没有自定义插件类型。新增后可在工作流「工具链版本」中按版本要求校验（如 python、pnpm、gradle）。</div>
@@ -354,6 +351,8 @@ onMounted(load)
       </n-table>
       <div class="kf-muted" style="margin-top:10px">流水线环境变量中使用 cred:&lt;凭据ID&gt; 引用密文，执行时注入进程环境并在日志中自动脱敏为 ***。</div>
     </n-card>
+      </section>
+    </div>
 
     <n-modal v-model:show="showAddType" style="width:480px">
       <n-card title="新增自定义插件类型" :bordered="false" size="small">
