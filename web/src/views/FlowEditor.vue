@@ -591,8 +591,8 @@ async function switchMode(next: 'canvas' | 'yaml') {
 async function refreshYaml(forceGenerate = false) {
   try {
     if (jobDefs.value.length > 1) {
-      // 默认展示仓库工作流原文（多 job / needs / matrix 结构），点「从画布生成」时由当前编辑结果生成
-      if (!forceGenerate && editId.value && form.repo_workflow_path.trim()) {
+      // 未改过画布时展示仓库原文；画布已改过（dirty）则从画布最新状态生成，避免编辑器与画布不一致
+      if (!forceGenerate && !dirty.value && editId.value && form.repo_workflow_path.trim()) {
         const r = await api.get(`/pipelines/${editId.value}/workflow-yaml`)
         yamlText.value = r.content || ''
         yamlErrorList.value = []
@@ -630,10 +630,10 @@ async function applyYaml(showTip = true): Promise<boolean> {
       planMode.value = jobDefs.value.length > 1
       expandedJob.value = null; activeJobIdx.value = 0
       steps.value = jobModels.value[0] || []
+      loadFormFromJob(0)
       selectedNodeId.value = ''
       mode.value = 'canvas'
       if (planMode.value) { syncPlanFlow(); fitPlanSoon() } else {
-        steps.value = autoLayout(fromBackendSteps(jobs[0].steps || []))
         syncFlow()
         nextTick(() => fitView({ padding: 0.2, duration: 300 }))
       }
@@ -788,11 +788,9 @@ async function runWorkflow() {
 }
 
 async function loadLists() {
-  const [p, pr, c, m, sv, ct, tg] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/credentials'), api.get('/members'), api.get('/servers'), api.get('/toolchain-types'), api.get('/targets')])
+  // 首屏只拉快速接口；/targets 工具链探测较慢，后台异步加载不阻塞画布首次渲染
+  const [p, pr, c, m, sv, ct] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/credentials'), api.get('/members'), api.get('/servers'), api.get('/toolchain-types')])
   pipelines.value = p; projects.value = pr; creds.value = c; members.value = m || []; servers.value = sv || []; customTypes.value = ct || []
-  const dv: Record<string, string[]> = {}
-  for (const i of (tg.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
-  detectedByTool.value = dv
 }
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
@@ -841,7 +839,12 @@ watch(() => form.project_id, (pid) => {
 
 onMounted(async () => {
   suppressDirty = true
-  api.get('/targets').then(r => { localProbe.value = r.local_probe || {} }).catch(() => {})
+  api.get('/targets').then(r => {
+    localProbe.value = r.local_probe || {}
+    const dv: Record<string, string[]> = {}
+    for (const i of (r.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
+    detectedByTool.value = dv
+  }).catch(() => {})
   await loadLists()
   if (route.query.id || route.query.clone) {
     const key = route.query.id || route.query.clone
@@ -859,7 +862,7 @@ onMounted(async () => {
     steps.value = autoLayout(steps.value)
     doAutoLayout()
   }
-  if (branchOptions.value.length === 0) await loadRepoBranches()
+  if (branchOptions.value.length === 0) loadRepoBranches().catch(() => {})
   await nextTick()
   dirty.value = false
   suppressDirty = false
