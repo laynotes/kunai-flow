@@ -141,11 +141,24 @@ fn redact_url_credentials(u: &str) -> String {
 
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
+// 登录 shell（bash -lc）会重读 profile 覆盖 PATH/JAVA_HOME，用前置导出保证工具链选择生效
+fn with_env_prelude(script: &str, env: &BTreeMap<String, String>) -> String {
+    let mut pre = String::new();
+    if let Some(bin) = env.get("KF_TOOLCHAIN_BIN").filter(|s| !s.is_empty()) {
+        pre.push_str(&format!("export PATH={}:\"$PATH\"; ", shell_quote(bin)));
+    }
+    if let Some(jh) = env.get("JAVA_HOME").filter(|s| !s.is_empty()) {
+        pre.push_str(&format!("export JAVA_HOME={}; ", shell_quote(jh)));
+    }
+    if pre.is_empty() { script.to_string() } else { format!("{pre}{script}") }
+}
+
 async fn run_streaming_local(
     state: &Arc<AppState>, tenant_id: &str, build_id: &str, seq: &Arc<AtomicI64>, secrets: &[String],
     workdir: &str, script: &str, env: &BTreeMap<String, String>, timeout_secs: u64, cancel: &Arc<AtomicBool>,
 ) -> Result<i32, String> {
-    let mut child = Command::new("bash").arg("-lc").arg(script)
+    let script = with_env_prelude(script, env);
+    let mut child = Command::new("bash").arg("-lc").arg(&script)
         .current_dir(workdir).envs(env.clone())
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true)
         .spawn().map_err(|e| format!("启动进程失败: {e}"))?;
@@ -255,7 +268,8 @@ fn parse_go_version(line: &str) -> Option<String> {
 async fn probe_toolchain_versions_local(workdir: &str, env: &BTreeMap<String, String>) -> HashMap<String, String> {
     let script = "echo JAVA_VER=$(java -version 2>&1 | head -n 1); echo NODE_VER=$(node -v 2>/dev/null); echo MVN_VER=$(mvn -version 2>/dev/null | head -n 1); echo RUST_VER=$(rustc --version 2>/dev/null | head -n 1); echo GO_VER=$(go version 2>/dev/null | head -n 1); echo JAVA_HOME_VAL=${JAVA_HOME:-}";
     let mut map = HashMap::new();
-    if let Ok(out) = Command::new("bash").arg("-lc").arg(script).current_dir(workdir).envs(env.clone()).output().await {
+    let script = with_env_prelude(script, env);
+    if let Ok(out) = Command::new("bash").arg("-lc").arg(&script).current_dir(workdir).envs(env.clone()).output().await {
         for l in String::from_utf8_lossy(&out.stdout).lines() {
             if let Some((k, v)) = l.split_once('=') { map.insert(k.to_string(), v.trim().to_string()); }
         }
@@ -276,19 +290,19 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
     let target = if ctx.target_kind == "remote" { "remote" } else { "local" };
     let mut errs = Vec::new();
     if target == "local" {
-        // 尝试常见 sdkman 目录补齐 JAVA_HOME
-        if let Some(want) = jdk {
-            if let Ok(entries) = std::fs::read_dir(PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".sdkman/candidates/java")) {
-                for e in entries.flatten() {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name != "current" && (name.starts_with(&format!("{want}.")) || name == want) {
-                        let p = e.path().display().to_string();
-                        ctx.env.insert("JAVA_HOME".into(), p.clone());
-                        ctx.env.insert("PATH".into(), format!("{p}/bin:{}", ctx.env.get("PATH").cloned().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())));
-                        break;
-                    }
-                }
+        // 从本机多版本工具链（自动检测 + 自定义路径）中按流水线要求选匹配安装，注入 PATH / JAVA_HOME
+        let installs = crate::toolchain::detect_installs(&ctx.state, &ctx.tenant_id).await;
+        for (tool, want) in [("java", jdk), ("node", node), ("maven", maven), ("rust", rust), ("go", go)] {
+            let Some(w) = want else { continue };
+            let Some(inst) = installs.iter().find(|i| i.tool == tool && crate::toolchain::version_matches(tool, w, &i.version)) else { continue };
+            let bin = Path::new(&inst.path);
+            let Some(bin_dir) = bin.parent() else { continue };
+            if tool == "java" {
+                if let Some(home) = bin_dir.parent() { ctx.env.insert("JAVA_HOME".into(), home.display().to_string()); }
             }
+            let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+            ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}:{}", bin_dir.display(), cur) });
+            ctx.log("stdout", &format!("使用本机工具链 {tool} {w} -> {}", inst.path)).await;
         }
         let m = probe_toolchain_versions_local(&ctx.workdir, &ctx.env).await;
         if let Some(want) = jdk {
@@ -1063,6 +1077,7 @@ async fn run_playwright_case(state: &Arc<AppState>, row: &sqlx::postgres::PgRow,
     let out_dir = state.cfg.data_dir.join("evidence").join(db::col_str(row, "id"));
     std::fs::create_dir_all(&out_dir).ok();
     let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
+    let cmd = with_env_prelude(&cmd, env);
     let out = Command::new("bash").arg("-lc").arg(&cmd).current_dir(workdir).envs(env.clone())
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output().await;
     match out {

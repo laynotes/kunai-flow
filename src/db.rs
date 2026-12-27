@@ -46,6 +46,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS job_run (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, job_id VARCHAR(36) NOT NULL, job_type VARCHAR(16) NOT NULL, job_name VARCHAR(128) NOT NULL, ref_id VARCHAR(36), trigger_by VARCHAR(128) NOT NULL, status VARCHAR(24) NOT NULL, command TEXT NOT NULL, log TEXT NOT NULL, started_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32))",
         "CREATE TABLE IF NOT EXISTS trigger_token (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, token_hash VARCHAR(128) NOT NULL, hint VARCHAR(64) NOT NULL, created_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS server (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, protocol VARCHAR(16) NOT NULL, host VARCHAR(255) NOT NULL, port BIGINT NOT NULL, username VARCHAR(128) NOT NULL, password_ciphertext TEXT NOT NULL, remote_dir VARCHAR(512) NOT NULL DEFAULT '', created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS toolchain_install (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, tool VARCHAR(16) NOT NULL, path VARCHAR(512) NOT NULL, created_at VARCHAR(32) NOT NULL)",
     ];
     for t in tables {
         sqlx::query(t).execute(pool).await?;

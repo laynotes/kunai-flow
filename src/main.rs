@@ -11,6 +11,7 @@ mod routes;
 mod scheduler;
 mod workflow;
 mod state;
+mod toolchain;
 mod upload;
 
 use std::{sync::{Arc}, time::Duration};

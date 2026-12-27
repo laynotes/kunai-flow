@@ -16,6 +16,40 @@ const checkResult = ref<string | null>(null)
 const showCheck = ref(false)
 const newCred = ref({ name: '', project_id: null as string | null, value: '' })
 
+const TOOL_META = [
+  { key: 'java', label: 'Java', note: 'JDK 大版本：8 / 11 / 17 / 21' },
+  { key: 'node', label: 'Node.js', note: '主版本号，如 22 / 24 / 26' },
+  { key: 'maven', label: 'Maven', note: '主.次版本，如 3.9 / 3.8' },
+  { key: 'rust', label: 'Rust', note: 'rustc 版本号' },
+  { key: 'go', label: 'Go', note: '完整版本号，如 1.26.4' }
+]
+const installs = ref<any[]>([])
+const addingTool = ref('')
+const addPath = ref('')
+const adding = ref(false)
+const installsByTool = computed(() => {
+  const m: Record<string, any[]> = {}
+  for (const t of TOOL_META) m[t.key] = []
+  for (const i of installs.value) (m[i.tool] ||= []).push(i)
+  return m
+})
+function startAdd(tool: string) { addingTool.value = tool; addPath.value = '' }
+function cancelAdd() { addingTool.value = ''; addPath.value = '' }
+async function submitAdd() {
+  if (!addPath.value.trim()) return message.warning('请填写路径')
+  adding.value = true
+  try {
+    const r = await api.post('/toolchain-installs', { tool: addingTool.value, path: addPath.value.trim() })
+    message.success(`已添加自定义路径（${r.version}）`)
+    cancelAdd()
+    load()
+  } catch (e) { message.error(errMsg(e)) } finally { adding.value = false }
+}
+async function delInstall(inst: any) {
+  try { await api.del(`/toolchain-installs/${inst.id}`); message.success('已删除自定义路径'); load() }
+  catch (e) { message.error(errMsg(e)) }
+}
+
 const hostColumns = [
   { title: '目标', key: 'name', width: 220 },
   { title: '地址', key: 'addr', width: 180 },
@@ -32,6 +66,7 @@ async function load() {
   try {
     const [t, c, p] = await Promise.all([api.get('/targets'), api.get('/credentials'), api.get('/projects')])
     targetsInfo.value = t; creds.value = c; projects.value = p
+    installs.value = t.local_toolchains || []
   } catch (e) { message.error(errMsg(e)) } finally { loading.value = false }
 }
 async function saveCred() {
@@ -54,17 +89,6 @@ async function doCheck(row: any) {
     showCheck.value = true
   } catch (e) { message.error(errMsg(e)) }
 }
-const probeRows = computed(() => {
-  const lp = targetsInfo.value.local_probe || {}
-  const raw = (v: string) => v || ''
-  return [
-    { tool: 'Java', ver: raw(lp.java), hint: 'JDK 8 / 11 / 17 / 21' },
-    { tool: 'Node.js', ver: raw(lp.node), hint: '22 / 24 LTS' },
-    { tool: 'Maven', ver: raw(lp.maven), hint: '3.9 / 3.8' },
-    { tool: 'Rust', ver: raw(lp.rust), hint: 'rustc' },
-    { tool: 'Go', ver: raw(lp.go), hint: 'go version' }
-  ].map(r => ({ ...r, ok: !!r.ver }))
-})
 const mcpFriendlyError = computed(() => {
   const e = String(targetsInfo.value.mcp_error || '')
   if (!e) return ''
@@ -85,32 +109,50 @@ onMounted(load)
       <n-button size="small" :loading="loading" @click="load">刷新探测</n-button>
     </div>
 
-    <n-grid :cols="2" :x-gap="14" style="margin-bottom:14px">
-      <n-gi><n-card size="small" title="本机工具链（实时探测）">
-        <div v-for="r in probeRows" :key="r.tool" class="kf-flex" style="justify-content:space-between;padding:4px 0;border-bottom:1px dashed #f1f5f9">
-          <div class="kf-flex">
-            <b style="width:70px">{{ r.tool }}</b>
-            <span v-if="r.ok" class="kf-mono kf-muted" style="font-size:11.5px;max-width:330px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="r.ver">{{ r.ver }}</span>
-            <span v-else class="kf-muted">未安装</span>
+    <n-card size="small" style="margin-bottom:14px">
+      <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
+      <template #header-extra><n-button size="tiny" text type="primary" @click="load">重新探测</n-button></template>
+      <div class="tc-grid">
+        <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
+          <div class="tc-label">
+            <b>{{ t.label }}</b>
+            <span class="kf-muted">{{ t.note }}</span>
           </div>
-          <n-tag size="tiny" :bordered="false" :type="r.ok ? 'success' : 'default'">{{ r.ok ? '已检测' : '未安装' }}</n-tag>
+          <div class="tc-list">
+            <div v-for="inst in installsByTool[t.key]" :key="inst.id || inst.path" class="tc-item">
+              <n-tag size="small" :bordered="false" :type="inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
+              <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+              <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
+              <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
+            </div>
+            <div v-if="!installsByTool[t.key].length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
+            <div v-if="addingTool === t.key" class="tc-add-form">
+              <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home" @keydown.enter="submitAdd" />
+              <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+              <n-button size="small" @click="cancelAdd">取消</n-button>
+            </div>
+          </div>
+          <div>
+            <n-button size="tiny" :disabled="addingTool === t.key" @click="startAdd(t.key)">+ 自定义路径</n-button>
+          </div>
         </div>
-        <div class="kf-muted" style="margin-top:6px">探测命令只读，不修改环境；工具链需提前由目标机自行安装（sdkman / nvm / rustup / 包管理器）。</div>
-      </n-card></n-gi>
-      <n-gi><n-card size="small" title="KunTerminal MCP 连接状态">
-        <div v-if="targetsInfo.mcp_connected" class="kf-flex">
-          <n-tag type="success" :bordered="false">MCP 已连接</n-tag><span>已授权主机 {{ targetsInfo.remote.length }} 台</span>
-        </div>
-        <template v-else>
-          <n-tag type="warning" :bordered="false">MCP 未连接 / 未配置</n-tag>
-          <p class="kf-muted">{{ mcpFriendlyError }}</p>
-          <details style="margin-top:6px">
-            <summary class="kf-muted" style="cursor:pointer;font-size:12px">技术详情</summary>
-            <pre class="kf-log" style="max-height:120px;margin-top:6px">{{ targetsInfo.mcp_error }}</pre>
-          </details>
-        </template>
-      </n-card></n-gi>
-    </n-grid>
+      </div>
+      <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录（JavaVirtualMachines / sdkman / nvm / rustup 等）；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
+    </n-card>
+
+    <n-card size="small" title="KunTerminal MCP 连接状态" style="margin-bottom:14px">
+      <div v-if="targetsInfo.mcp_connected" class="kf-flex">
+        <n-tag type="success" :bordered="false">MCP 已连接</n-tag><span>已授权主机 {{ targetsInfo.remote.length }} 台</span>
+      </div>
+      <template v-else>
+        <n-tag type="warning" :bordered="false">MCP 未连接 / 未配置</n-tag>
+        <p class="kf-muted">{{ mcpFriendlyError }}</p>
+        <details style="margin-top:6px">
+          <summary class="kf-muted" style="cursor:pointer;font-size:12px">技术详情</summary>
+          <pre class="kf-log" style="max-height:120px;margin-top:6px">{{ targetsInfo.mcp_error }}</pre>
+        </details>
+      </template>
+    </n-card>
 
     <n-card size="small" title="KunTerminal 已授权主机（MCP 实时列表）" style="margin-bottom:14px">
       <KfTable :columns="hostColumns" :data="targetsInfo.remote.map((r: any) => ({ ...r, addr: `${r.host}:${r.port}`, acts: r.actions.map((a: any) => a.name).join(', ') }))" empty="暂无已授权主机：请在 KunTerminal「系统设置 → MCP 服务」开启本机接入并勾选要共享的连接">
@@ -151,3 +193,15 @@ onMounted(load)
     </n-modal>
   </div>
 </template>
+
+<style scoped>
+.tc-grid { display: flex; flex-direction: column; }
+.tc-row { display: grid; grid-template-columns: 150px 1fr auto; gap: 10px; align-items: flex-start; padding: 9px 0; border-bottom: 1px dashed #eef2f7; }
+.tc-row:last-child { border-bottom: none; }
+.tc-label { display: flex; flex-direction: column; gap: 2px; }
+.tc-label .kf-muted { font-size: 11px; }
+.tc-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.tc-item { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.tc-path { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.tc-add-form { display: flex; gap: 6px; align-items: center; }
+</style>

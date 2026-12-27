@@ -68,6 +68,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // targets
         .route("/api/targets", get(list_targets))
         .route("/api/targets/check", post(check_target))
+        .route("/api/toolchain-installs", post(add_toolchain_install))
+        .route("/api/toolchain-installs/{id}", delete(delete_toolchain_install))
         // credentials
         .route("/api/credentials", get(list_credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
@@ -953,6 +955,7 @@ async fn probe_local_versions() -> serde_json::Value {
 
 async fn list_targets(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
     let local_probe = probe_local_versions().await;
+    let local_toolchains = crate::toolchain::detect_installs(&s, &auth.tenant_id).await;
     let mcp_result = tokio::time::timeout(std::time::Duration::from_secs(8), s.mcp.list_servers()).await;
     match mcp_result {
         Ok(Ok(servers)) => {
@@ -963,11 +966,37 @@ async fn list_targets(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<J
                 "mcpMode": "由 KunTerminal 控制", "online": true,
                 "actions": actions
             }) }).collect();
-            Ok(Json(json!({ "mcp_connected": true, "local_probe": local_probe, "remote": list })))
+            Ok(Json(json!({ "mcp_connected": true, "local_probe": local_probe, "local_toolchains": local_toolchains, "remote": list })))
         }
-        Ok(Err(e)) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": e, "local_probe": local_probe, "remote": [] }))),
-        Err(_) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": "MCP list_servers 超时", "local_probe": local_probe, "remote": [] }))),
+        Ok(Err(e)) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": e, "local_probe": local_probe, "local_toolchains": local_toolchains, "remote": [] }))),
+        Err(_) => Ok(Json(json!({ "mcp_connected": false, "mcp_error": "MCP list_servers 超时", "local_probe": local_probe, "local_toolchains": local_toolchains, "remote": [] }))),
     }
+}
+
+#[derive(Deserialize)]
+struct ToolchainInstallReq { tool: String, path: String }
+
+async fn add_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<ToolchainInstallReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let tool = req.tool.trim();
+    if !crate::toolchain::TOOLS.contains(&tool) { return Err(AppError::bad("不支持的工具类型")); }
+    let path = req.path.trim();
+    if path.is_empty() { return Err(AppError::bad("请填写路径")); }
+    let bin = crate::toolchain::resolve_custom(tool, path).ok_or_else(|| AppError::bad("该路径下未找到可执行文件（可填可执行文件本身或安装目录）"))?;
+    let (version, raw) = crate::toolchain::probe_bin(&bin, tool).await.ok_or_else(|| AppError::bad("无法识别该路径的工具版本"))?;
+    let id = db::new_id();
+    sqlx::query("INSERT INTO toolchain_install (id, tenant_id, tool, path, created_at) VALUES ($1,$2,$3,$4,$5)")
+        .bind(&id).bind(&auth.tenant_id).bind(tool).bind(path).bind(db::now_ts()).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.install.add", "toolchain_install", &id, "ok", &format!("{tool} {path}")).await;
+    Ok(Json(json!({ "id": id, "tool": tool, "version": version, "raw": raw, "path": bin.display().to_string(), "source": "custom" })))
+}
+
+async fn delete_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let r = sqlx::query("DELETE FROM toolchain_install WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    if r.rows_affected() == 0 { return Err(AppError::not_found("自定义路径不存在")); }
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.install.delete", "toolchain_install", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,154 @@
+use std::{collections::HashSet, path::{Path, PathBuf}, sync::Arc};
+use tokio::process::Command;
+
+use crate::{db, state::AppState};
+
+pub const TOOLS: [&str; 5] = ["java", "node", "maven", "rust", "go"];
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Install {
+    pub tool: String,
+    pub version: String,
+    pub raw: String,
+    pub path: String,
+    pub source: String,
+    pub default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
+
+fn bin_name(tool: &str) -> &'static str {
+    match tool { "java" => "java", "node" => "node", "maven" => "mvn", "rust" => "rustc", "go" => "go", _ => "" }
+}
+
+fn push_glob(out: &mut Vec<PathBuf>, pat: &str) {
+    let pat = if let Some(rest) = pat.strip_prefix("~/") { home().join(rest).display().to_string() } else { pat.to_string() };
+    if let Ok(it) = glob::glob(&pat) { out.extend(it.flatten()); }
+}
+
+fn candidate_bins(tool: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let pats: &[&str] = match tool {
+        "java" => &["~/Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java", "/Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java", "~/.sdkman/candidates/java/*/bin/java", "/usr/lib/jvm/*/bin/java"],
+        "node" => &["~/.nvm/versions/node/*/bin/node", "~/.fnm/node-versions/*/installation/bin/node", "~/.volta/tools/image/node/*/bin/node", "/usr/local/n/versions/node/*/bin/node", "/opt/homebrew/opt/node*/bin/node", "/usr/local/opt/node*/bin/node"],
+        "maven" => &["~/.sdkman/candidates/maven/*/bin/mvn", "~/apps/apache-maven-*/bin/mvn", "/opt/apache-maven-*/bin/mvn", "/usr/share/maven/bin/mvn", "/opt/homebrew/opt/maven/bin/mvn", "/usr/local/opt/maven/bin/mvn"],
+        "rust" => &["~/.rustup/toolchains/*/bin/rustc"],
+        "go" => &["/usr/local/go/bin/go", "/usr/local/go*/bin/go", "~/sdk/go*/bin/go", "/opt/homebrew/opt/go/bin/go"],
+        _ => &[],
+    };
+    for pat in pats { push_glob(&mut out, pat); }
+    out
+}
+
+fn which(bin: &str) -> Option<PathBuf> {
+    let path = std::env::var("PATH").ok()?;
+    path.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join(bin)).find(|p| p.is_file())
+}
+
+/// 用户填的可以是可执行文件本身，也可以是安装目录
+pub fn resolve_custom(tool: &str, raw_path: &str) -> Option<PathBuf> {
+    let raw = raw_path.trim();
+    if raw.is_empty() { return None; }
+    let p = if let Some(rest) = raw.strip_prefix("~/") { home().join(rest) } else { PathBuf::from(raw) };
+    if p.is_file() { return Some(p); }
+    let b = bin_name(tool);
+    for c in [p.join(b), p.join("bin").join(b), p.join("Contents/Home/bin").join(b), p.join("Home/bin").join(b)] {
+        if c.is_file() { return Some(c); }
+    }
+    None
+}
+
+pub async fn probe_bin(bin: &Path, tool: &str) -> Option<(String, String)> {
+    let args: &[&str] = match tool {
+        "java" => &["-version"],
+        "node" => &["-v"],
+        "maven" => &["-version"],
+        "rust" => &["--version"],
+        "go" => &["version"],
+        _ => return None,
+    };
+    let out = Command::new(bin).args(args).output().await.ok()?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let version = match tool {
+        "java" => {
+            let q = first.split('"').nth(1)?;
+            if let Some(r) = q.strip_prefix("1.") { r.split('.').next()?.to_string() } else { q.split('.').next()?.to_string() }
+        }
+        "node" => first.trim_start_matches('v').split('.').next()?.to_string(),
+        "maven" => {
+            let mut it = first.split_whitespace();
+            let mut ver = String::new();
+            while let Some(w) = it.next() {
+                if w == "Maven" { if let Some(v) = it.next() { ver = v.split('.').take(2).collect::<Vec<_>>().join("."); } break; }
+            }
+            if ver.is_empty() { return None; }
+            ver
+        }
+        "rust" => first.strip_prefix("rustc ").unwrap_or(first).split_whitespace().next()?.to_string(),
+        "go" => first.split_whitespace().find_map(|t| t.strip_prefix("go").filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).map(|v| v.to_string()))?,
+        _ => return None,
+    };
+    Some((version, first.to_string()))
+}
+
+pub fn version_matches(tool: &str, want: &str, got: &str) -> bool {
+    match tool {
+        "java" | "node" => got == want,
+        "maven" => got == want || (want == "3.9" && got == "3.8"),
+        "rust" => want == "stable" || got == want || got.starts_with(&format!("{want}.")),
+        "go" => got == want || got.starts_with(&format!("{want}.")),
+        _ => got == want,
+    }
+}
+
+pub async fn detect_installs(state: &Arc<AppState>, tenant_id: &str) -> Vec<Install> {
+    let mut out: Vec<Install> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tool in TOOLS {
+        let mut bins: Vec<(PathBuf, bool)> = Vec::new();
+        if let Some(b) = which(bin_name(tool)) { bins.push((b, true)); }
+        for b in candidate_bins(tool) { if b.is_file() { bins.push((b, false)); } }
+        for (b, is_default) in bins {
+            if let Some((version, raw)) = probe_bin(&b, tool).await {
+                if !seen.insert(format!("{}:{}", tool, version)) { continue; }
+                out.push(Install { tool: tool.into(), version, raw, path: b.display().to_string(), source: "auto".into(), default: is_default, id: None });
+            }
+        }
+        let rows = sqlx::query("SELECT id, path FROM toolchain_install WHERE tenant_id = $1 AND tool = $2 ORDER BY created_at")
+            .bind(tenant_id).bind(tool).fetch_all(&state.db).await.unwrap_or_default();
+        for r in rows {
+            let id = db::col_str(&r, "id");
+            let p = db::col_str(&r, "path");
+            let bin = resolve_custom(tool, &p);
+            let probed = match &bin { Some(b) => probe_bin(b, tool).await, None => None };
+            match (bin, probed) {
+                (Some(b), Some((version, raw))) => out.push(Install { tool: tool.into(), version, raw, path: b.display().to_string(), source: "custom".into(), default: false, id: Some(id) }),
+                _ => out.push(Install { tool: tool.into(), version: "?".into(), raw: "路径不可用".into(), path: p, source: "custom".into(), default: false, id: Some(id) }),
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_rules_and_custom_path() {
+        assert!(version_matches("java", "21", "21"));
+        assert!(version_matches("maven", "3.9", "3.8"));
+        assert!(version_matches("rust", "1.98", "1.98.1"));
+        assert!(version_matches("rust", "stable", "1.100.1"));
+        assert!(version_matches("go", "1.24", "1.24.4"));
+        assert!(!version_matches("node", "22", "26"));
+        let d = std::env::temp_dir().join(format!("kf-tc-{}", db::new_id()));
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::fs::write(d.join("bin/mvn"), "x").unwrap();
+        assert_eq!(resolve_custom("maven", d.to_str().unwrap()).unwrap(), d.join("bin/mvn"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
