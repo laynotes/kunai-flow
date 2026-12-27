@@ -51,10 +51,10 @@ async function logout() {
 const menuOptions: MenuOption[] = [
   { type: 'group', label: '交付流水线', key: 'g1', children: [
     { label: '概览', key: '/dashboard' }, { label: '任务区', key: '/pipelines' }, { label: '调度中心', key: '/scheduler' },
-    { label: '构建记录', key: '/builds' }, { label: 'AI 测试报告', key: '/tests' }, { label: '部署与回滚', key: '/deployments' }
+    { label: '构建记录', key: '/builds' }
   ] },
   { type: 'group', label: '基础设施', key: 'g2', children: [
-    { label: '目标机与环境', key: '/targets' }, { label: '服务器管理', key: '/servers' }, { label: '环境插件', key: '/toolchains' }, { label: '团队与权限', key: '/team' }, { label: '审计与告警', key: '/audit' }
+    { label: '服务器管理', key: '/servers' }, { label: '环境插件', key: '/toolchains' }, { label: '团队与权限', key: '/team' }, { label: '审计与告警', key: '/audit' }
   ] }
 ]
 </script>

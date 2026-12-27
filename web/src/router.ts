@@ -12,7 +12,7 @@ const router = createRouter({
     { path: '/builds', name: '构建记录', component: () => import('@/views/Builds.vue') },
     { path: '/tests', name: 'AI 测试报告', component: () => import('@/views/Tests.vue') },
     { path: '/deployments', name: '部署与回滚', component: () => import('@/views/Deployments.vue') },
-    { path: '/targets', name: '目标机与环境', component: () => import('@/views/Targets.vue') },
+    { path: '/targets', redirect: '/toolchains' },
     { path: '/servers', name: '服务器管理', component: () => import('@/views/Servers.vue') },
     { path: '/toolchains', name: '环境插件', component: () => import('@/views/Toolchains.vue') },
     { path: '/team', name: '团队与权限', component: () => import('@/views/Team.vue') },

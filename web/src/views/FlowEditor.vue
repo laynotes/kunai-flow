@@ -27,6 +27,8 @@ const projects = ref<any[]>([])
 const creds = ref<any[]>([])
 const members = ref<any[]>([])
 const servers = ref<any[]>([])
+const customTypes = ref<any[]>([])
+const detectedByTool = ref<Record<string, string[]>>({})
 const steps = ref<FlowStepModel[]>([])
 const vfNodes = ref<any[]>([])
 const vfEdges = ref<any[]>([])
@@ -70,7 +72,8 @@ const form = reactive<any>({
   trigger: 'manual', target: 'local', target_server: '',
   jdk: null, maven: null, node: null, rust: null, go: null,
   envRows: [] as { key: string; source: 'plain' | 'cred'; value: string }[],
-  artifacts: [] as string[], enabled: true, repo_workflow_path: ''
+  artifacts: [] as string[], enabled: true, repo_workflow_path: '',
+  customTc: {} as Record<string, string>
 })
 const artifactInput = ref('')
 function addArtifact() {
@@ -269,7 +272,8 @@ function removeOutEdge(targetId: string) {
   if (selectedStep.value) selectedStep.value.next = selectedStep.value.next.filter(n => n !== targetId)
 }
 
-const tcFromForm = () => Object.fromEntries(Object.entries({ jdk: form.jdk, maven: form.maven, node: form.node, rust: form.rust, go: form.go }).filter(([, v]) => v))
+const tcFromForm = () => Object.fromEntries(Object.entries({ jdk: form.jdk, maven: form.maven, node: form.node, rust: form.rust, go: form.go, ...(form.customTc || {}) }).filter(([, v]) => v))
+function tcOpts(tool: string, base: string[]) { return [...new Set([...base, ...(detectedByTool.value[tool] || [])])].map(v => ({ label: v, value: v })) }
 const envObjFromForm = () => {
   const o: Record<string, string> = {}
   for (const r of form.envRows) if (r.key.trim()) o[r.key.trim()] = r.source === 'cred' && r.value ? `cred:${r.value}` : r.value
@@ -314,6 +318,9 @@ async function applyYaml(showTip = true): Promise<boolean> {
     steps.value = autoLayout(mapped)
     const tc = r.toolchain || {}
     form.jdk = tc.jdk || null; form.maven = tc.maven || null; form.node = tc.node || null; form.rust = tc.rust || null; form.go = tc.go || null
+    const ctc: Record<string, string> = {}
+    for (const [k, v] of Object.entries(tc)) if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
+    form.customTc = ctc
     if (r.artifacts) form.artifacts = [...r.artifacts]
     if (r.env) {
       form.envRows = Object.entries(r.env).map(([k, v]) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
@@ -442,8 +449,11 @@ async function runWorkflow() {
 }
 
 async function loadLists() {
-  const [p, pr, c, m, sv] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/credentials'), api.get('/members'), api.get('/servers')])
-  pipelines.value = p; projects.value = pr; creds.value = c; members.value = m || []; servers.value = sv || []
+  const [p, pr, c, m, sv, ct, tg] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/credentials'), api.get('/members'), api.get('/servers'), api.get('/toolchain-types'), api.get('/targets')])
+  pipelines.value = p; projects.value = pr; creds.value = c; members.value = m || []; servers.value = sv || []; customTypes.value = ct || []
+  const dv: Record<string, string[]> = {}
+  for (const i of (tg.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
+  detectedByTool.value = dv
 }
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
@@ -457,6 +467,9 @@ function loadFromPipeline(p: any) {
     jdk: p.toolchain?.jdk || null, maven: p.toolchain?.maven || null, node: p.toolchain?.node || null, rust: p.toolchain?.rust || null, go: p.toolchain?.go || null,
     artifacts: [...(p.artifacts || [])], enabled: p.enabled !== false, repo_workflow_path: p.repo_workflow_path || ''
   })
+  const ctc: Record<string, string> = {}
+  for (const [k, v] of Object.entries(p.toolchain || {})) if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
+  form.customTc = ctc
   form.envRows = Object.entries(p.env || {}).map(([k, v]) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
   const mapped = fromBackendSteps(p.steps || [])
   steps.value = autoLayout(mapped)
@@ -664,11 +677,15 @@ function insertSnippetExample() {
 
               <div class="sec-title">工具链版本 <span class="sec-tip">留空不校验</span></div>
               <div class="tc-grid">
-                <div class="tc-item"><label>JDK</label><n-select v-model:value="form.jdk" size="small" clearable :placeholder="tcPlaceholder('JAVA_VER')" :options="['8','11','17','21'].map(v => ({label:v,value:v}))" /></div>
-                <div class="tc-item"><label>Maven</label><n-select v-model:value="form.maven" size="small" clearable :placeholder="tcPlaceholder('MVN_VER')" :options="['3.9','3.8'].map(v => ({label:v,value:v}))" /></div>
-                <div class="tc-item"><label>Node.js</label><n-select v-model:value="form.node" size="small" clearable :placeholder="tcPlaceholder('NODE_VER')" :options="['22','24'].map(v => ({label:v,value:v}))" /></div>
-                <div class="tc-item"><label>Rust</label><n-select v-model:value="form.rust" size="small" clearable filterable tag :placeholder="tcPlaceholder('RUST_VER')" :options="['stable','1.98','1.95'].map(v => ({label:v,value:v}))" /></div>
-                <div class="tc-item"><label>Go</label><n-select v-model:value="form.go" size="small" clearable filterable tag :placeholder="tcPlaceholder('GO_VER')" :options="['1.24','1.23','1.22'].map(v => ({label:v,value:v}))" /></div>
+                <div class="tc-item"><label>JDK</label><n-select v-model:value="form.jdk" size="small" clearable :placeholder="tcPlaceholder('JAVA_VER')" :options="tcOpts('java', ['8','11','17','21'])" /></div>
+                <div class="tc-item"><label>Maven</label><n-select v-model:value="form.maven" size="small" clearable :placeholder="tcPlaceholder('MVN_VER')" :options="tcOpts('maven', ['3.9','3.8'])" /></div>
+                <div class="tc-item"><label>Node.js</label><n-select v-model:value="form.node" size="small" clearable :placeholder="tcPlaceholder('NODE_VER')" :options="tcOpts('node', ['22','24'])" /></div>
+                <div class="tc-item"><label>Rust</label><n-select v-model:value="form.rust" size="small" clearable filterable tag :placeholder="tcPlaceholder('RUST_VER')" :options="tcOpts('rust', ['stable','1.98','1.95'])" /></div>
+                <div class="tc-item"><label>Go</label><n-select v-model:value="form.go" size="small" clearable filterable tag :placeholder="tcPlaceholder('GO_VER')" :options="tcOpts('go', ['1.24','1.23','1.22'])" /></div>
+                <div v-for="ct in customTypes" :key="ct.id" class="tc-item">
+                  <label>{{ ct.label }}</label>
+                  <n-select v-model:value="form.customTc[ct.key]" size="small" clearable filterable tag :placeholder="`${ct.key} 版本`" :options="tcOpts(ct.key, [])" />
+                </div>
               </div>
 
               <div class="sec-title">环境变量</div>

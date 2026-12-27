@@ -17,9 +17,27 @@ pub struct Install {
     pub id: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CustomType {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    pub bin: String,
+    pub version_args: String,
+}
+
+pub async fn load_custom_types(state: &Arc<AppState>, tenant_id: &str) -> Vec<CustomType> {
+    let rows = sqlx::query("SELECT id, key, label, bin, version_args FROM toolchain_type WHERE tenant_id = $1 ORDER BY created_at")
+        .bind(tenant_id).fetch_all(&state.db).await.unwrap_or_default();
+    rows.iter().map(|r| CustomType {
+        id: db::col_str(r, "id"), key: db::col_str(r, "key"), label: db::col_str(r, "label"),
+        bin: db::col_str(r, "bin"), version_args: db::col_str(r, "version_args"),
+    }).collect()
+}
+
 fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
 
-fn bin_name(tool: &str) -> &'static str {
+pub fn bin_name(tool: &str) -> &'static str {
     match tool { "java" => "java", "node" => "node", "maven" => "mvn", "rust" => "rustc", "go" => "go", _ => "" }
 }
 
@@ -48,16 +66,19 @@ fn which(bin: &str) -> Option<PathBuf> {
 }
 
 /// 用户填的可以是可执行文件本身，也可以是安装目录
-pub fn resolve_custom(tool: &str, raw_path: &str) -> Option<PathBuf> {
+pub fn resolve_custom_bin(bin: &str, raw_path: &str) -> Option<PathBuf> {
     let raw = raw_path.trim();
     if raw.is_empty() { return None; }
     let p = if let Some(rest) = raw.strip_prefix("~/") { home().join(rest) } else { PathBuf::from(raw) };
     if p.is_file() { return Some(p); }
-    let b = bin_name(tool);
-    for c in [p.join(b), p.join("bin").join(b), p.join("Contents/Home/bin").join(b), p.join("Home/bin").join(b)] {
+    for c in [p.join(bin), p.join("bin").join(bin), p.join("Contents/Home/bin").join(bin), p.join("Home/bin").join(bin)] {
         if c.is_file() { return Some(c); }
     }
     None
+}
+
+pub fn resolve_custom(tool: &str, raw_path: &str) -> Option<PathBuf> {
+    resolve_custom_bin(bin_name(tool), raw_path)
 }
 
 pub async fn probe_bin(bin: &Path, tool: &str) -> Option<(String, String)> {
@@ -94,13 +115,34 @@ pub async fn probe_bin(bin: &Path, tool: &str) -> Option<(String, String)> {
     Some((version, first.to_string()))
 }
 
+fn extract_version_token(line: &str) -> Option<String> {
+    for tok in line.split_whitespace() {
+        let Some(i) = tok.find(|c: char| c.is_ascii_digit()) else { continue };
+        let mut out = String::new();
+        for ch in tok[i..].chars() {
+            if ch.is_ascii_digit() || ch == '.' { out.push(ch) } else { break }
+        }
+        let out = out.trim_matches('.').to_string();
+        if !out.is_empty() { return Some(out); }
+    }
+    None
+}
+
+pub async fn probe_custom_bin(bin: &Path, version_args: &str) -> Option<(String, String)> {
+    let args: Vec<&str> = version_args.split_whitespace().collect();
+    let out = Command::new(bin).args(if args.is_empty() { vec!["--version"] } else { args }).output().await.ok()?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let version = extract_version_token(first)?;
+    Some((version, first.to_string()))
+}
+
 pub fn version_matches(tool: &str, want: &str, got: &str) -> bool {
     match tool {
         "java" | "node" => got == want,
         "maven" => got == want || (want == "3.9" && got == "3.8"),
         "rust" => want == "stable" || got == want || got.starts_with(&format!("{want}.")),
-        "go" => got == want || got.starts_with(&format!("{want}.")),
-        _ => got == want,
+        _ => got == want || got.starts_with(&format!("{want}.")),
     }
 }
 
@@ -130,6 +172,28 @@ pub async fn detect_installs(state: &Arc<AppState>, tenant_id: &str) -> Vec<Inst
             }
         }
     }
+    for ct in load_custom_types(state, tenant_id).await {
+        let mut bins: Vec<(PathBuf, bool)> = Vec::new();
+        if let Some(b) = which(&ct.bin) { bins.push((b, true)); }
+        for (b, is_default) in bins {
+            if let Some((version, raw)) = probe_custom_bin(&b, &ct.version_args).await {
+                if !seen.insert(format!("{}:{}", ct.key, version)) { continue; }
+                out.push(Install { tool: ct.key.clone(), version, raw, path: b.display().to_string(), source: "auto".into(), default: is_default, id: None });
+            }
+        }
+        let rows = sqlx::query("SELECT id, path FROM toolchain_install WHERE tenant_id = $1 AND tool = $2 ORDER BY created_at")
+            .bind(tenant_id).bind(&ct.key).fetch_all(&state.db).await.unwrap_or_default();
+        for r in rows {
+            let id = db::col_str(&r, "id");
+            let p = db::col_str(&r, "path");
+            let bin = resolve_custom_bin(&ct.bin, &p);
+            let probed = match &bin { Some(b) => probe_custom_bin(b, &ct.version_args).await, None => None };
+            match (bin, probed) {
+                (Some(b), Some((version, raw))) => out.push(Install { tool: ct.key.clone(), version, raw, path: b.display().to_string(), source: "custom".into(), default: false, id: Some(id) }),
+                _ => out.push(Install { tool: ct.key.clone(), version: "?".into(), raw: "路径不可用".into(), path: p, source: "custom".into(), default: false, id: Some(id) }),
+            }
+        }
+    }
     out
 }
 
@@ -145,10 +209,19 @@ mod tests {
         assert!(version_matches("rust", "stable", "1.100.1"));
         assert!(version_matches("go", "1.24", "1.24.4"));
         assert!(!version_matches("node", "22", "26"));
+        assert!(version_matches("python", "3.11", "3.11.4"));
         let d = std::env::temp_dir().join(format!("kf-tc-{}", db::new_id()));
         std::fs::create_dir_all(d.join("bin")).unwrap();
         std::fs::write(d.join("bin/mvn"), "x").unwrap();
         assert_eq!(resolve_custom("maven", d.to_str().unwrap()).unwrap(), d.join("bin/mvn"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn custom_version_token_extraction() {
+        assert_eq!(extract_version_token("Python 3.11.4").as_deref(), Some("3.11.4"));
+        assert_eq!(extract_version_token("go version go1.26.4 darwin/arm64").as_deref(), Some("1.26.4"));
+        assert_eq!(extract_version_token("pip 24.0 from /x").as_deref(), Some("24.0"));
+        assert_eq!(extract_version_token("no version here"), None);
     }
 }

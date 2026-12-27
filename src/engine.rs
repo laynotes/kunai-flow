@@ -285,7 +285,11 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
     let maven = tc.get("maven").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
     let rust = tc.get("rust").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
     let go = tc.get("go").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "system");
-    if jdk.is_none() && node.is_none() && maven.is_none() && rust.is_none() && go.is_none() { return Ok(()); }
+    let custom_wants: Vec<(String, String)> = tc.as_object().map(|o| o.iter()
+        .filter(|(k, _)| !["jdk", "maven", "node", "rust", "go"].contains(&k.as_str()))
+        .filter_map(|(k, v)| v.as_str().filter(|s| !s.is_empty() && *s != "system").map(|s| (k.clone(), s.to_string())))
+        .collect()).unwrap_or_default();
+    if jdk.is_none() && node.is_none() && maven.is_none() && rust.is_none() && go.is_none() && custom_wants.is_empty() { return Ok(()); }
 
     let target = if ctx.target_kind == "remote" { "remote" } else { "local" };
     let mut errs = Vec::new();
@@ -303,6 +307,14 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
             let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
             ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}:{}", bin_dir.display(), cur) });
             ctx.log("stdout", &format!("使用本机工具链 {tool} {w} -> {}", inst.path)).await;
+        }
+        for (key, want) in &custom_wants {
+            let Some(inst) = installs.iter().find(|i| i.tool == *key && crate::toolchain::version_matches(key, want, &i.version)) else { continue };
+            let bin = Path::new(&inst.path);
+            let Some(bin_dir) = bin.parent() else { continue };
+            let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+            ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}:{}", bin_dir.display(), cur) });
+            ctx.log("stdout", &format!("使用本机插件 {key} {want} -> {}", inst.path)).await;
         }
         let m = probe_toolchain_versions_local(&ctx.workdir, &ctx.env).await;
         if let Some(want) = jdk {
@@ -333,6 +345,11 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
             ctx.log("stdout", &format!("preflight Go want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
             let ok = got.as_deref().map(|v| v == want || v.starts_with(&format!("{want}."))).unwrap_or(false);
             if !ok { errs.push(format!("Go 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
+        }
+        for (key, want) in &custom_wants {
+            let ok = installs.iter().any(|i| i.tool == *key && crate::toolchain::version_matches(key, want, &i.version));
+            ctx.log("stdout", &format!("preflight 插件 {key} want={want} ok={ok}")).await;
+            if !ok { errs.push(format!("插件 {key} 版本要求 {want}，未找到匹配安装")); }
         }
     } else {
         for (label, cmd, want, kind) in [

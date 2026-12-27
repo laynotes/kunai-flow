@@ -70,6 +70,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/targets/check", post(check_target))
         .route("/api/toolchain-installs", post(add_toolchain_install))
         .route("/api/toolchain-installs/{id}", delete(delete_toolchain_install))
+        .route("/api/toolchain-types", get(list_toolchain_types).post(create_toolchain_type))
+        .route("/api/toolchain-types/{id}", delete(delete_toolchain_type))
         // credentials
         .route("/api/credentials", get(list_credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
@@ -964,15 +966,22 @@ struct ToolchainInstallReq { tool: String, path: String }
 
 async fn add_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<ToolchainInstallReq>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
-    let tool = req.tool.trim();
-    if !crate::toolchain::TOOLS.contains(&tool) { return Err(AppError::bad("不支持的工具类型")); }
-    let path = req.path.trim();
+    let tool = req.tool.trim().to_string();
+    let path = req.path.trim().to_string();
     if path.is_empty() { return Err(AppError::bad("请填写路径")); }
-    let bin = crate::toolchain::resolve_custom(tool, path).ok_or_else(|| AppError::bad("该路径下未找到可执行文件（可填可执行文件本身或安装目录）"))?;
-    let (version, raw) = crate::toolchain::probe_bin(&bin, tool).await.ok_or_else(|| AppError::bad("无法识别该路径的工具版本"))?;
+    let (bin_name, version_args, is_builtin) = if crate::toolchain::TOOLS.contains(&tool.as_str()) {
+        (crate::toolchain::bin_name(&tool).to_string(), String::new(), true)
+    } else {
+        let ct = crate::toolchain::load_custom_types(&s, &auth.tenant_id).await.into_iter().find(|t| t.key == tool)
+            .ok_or_else(|| AppError::bad("不支持的工具类型"))?;
+        (ct.bin, ct.version_args, false)
+    };
+    let bin = crate::toolchain::resolve_custom_bin(&bin_name, &path).ok_or_else(|| AppError::bad("该路径下未找到可执行文件（可填可执行文件本身或安装目录）"))?;
+    let probed = if is_builtin { crate::toolchain::probe_bin(&bin, &tool).await } else { crate::toolchain::probe_custom_bin(&bin, &version_args).await };
+    let (version, raw) = probed.ok_or_else(|| AppError::bad("无法识别该路径的工具版本"))?;
     let id = db::new_id();
     sqlx::query("INSERT INTO toolchain_install (id, tenant_id, tool, path, created_at) VALUES ($1,$2,$3,$4,$5)")
-        .bind(&id).bind(&auth.tenant_id).bind(tool).bind(path).bind(db::now_ts()).execute(&s.db).await?;
+        .bind(&id).bind(&auth.tenant_id).bind(&tool).bind(&path).bind(db::now_ts()).execute(&s.db).await?;
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.install.add", "toolchain_install", &id, "ok", &format!("{tool} {path}")).await;
     Ok(Json(json!({ "id": id, "tool": tool, "version": version, "raw": raw, "path": bin.display().to_string(), "source": "custom" })))
 }
@@ -982,6 +991,51 @@ async fn delete_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Pa
     let r = sqlx::query("DELETE FROM toolchain_install WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
     if r.rows_affected() == 0 { return Err(AppError::not_found("自定义路径不存在")); }
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.install.delete", "toolchain_install", &id, "ok", "").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ToolchainTypeReq { key: String, label: String, bin: String, version_args: Option<String> }
+
+fn valid_toolchain_key(k: &str) -> bool {
+    let mut cs = k.chars();
+    match cs.next() { Some(c) if c.is_ascii_lowercase() => {}, _ => return false }
+    k.len() <= 24 && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+async fn list_toolchain_types(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    let ts = crate::toolchain::load_custom_types(&s, &auth.tenant_id).await;
+    Ok(Json(serde_json::to_value(ts).unwrap_or(json!([]))))
+}
+
+async fn create_toolchain_type(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<ToolchainTypeReq>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let key = req.key.trim().to_lowercase();
+    let label = req.label.trim().to_string();
+    let bin = req.bin.trim().to_string();
+    if !valid_toolchain_key(&key) { return Err(AppError::bad("插件标识需以小写字母开头，仅含小写字母/数字/下划线，最长 24 位")); }
+    if ["jdk", "maven", "node", "rust", "go", "java"].contains(&key.as_str()) { return Err(AppError::bad("该标识为内置插件保留")); }
+    if label.is_empty() || bin.is_empty() { return Err(AppError::bad("请填写名称和可执行文件名")); }
+    if sqlx::query("SELECT id FROM toolchain_type WHERE tenant_id = $1 AND key = $2").bind(&auth.tenant_id).bind(&key).fetch_optional(&s.db).await?.is_some() {
+        return Err(AppError::bad("插件标识已存在"));
+    }
+    let version_args = req.version_args.unwrap_or_default().trim().to_string();
+    let version_args = if version_args.is_empty() { "--version".to_string() } else { version_args };
+    let id = db::new_id();
+    sqlx::query("INSERT INTO toolchain_type (id, tenant_id, key, label, bin, version_args, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(&id).bind(&auth.tenant_id).bind(&key).bind(&label).bind(&bin).bind(&version_args).bind(db::now_ts()).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.type.create", "toolchain_type", &id, "ok", &format!("{key} {bin}")).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_toolchain_type(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let row = sqlx::query("SELECT key FROM toolchain_type WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("自定义插件不存在"))?;
+    let key = db::col_str(&row, "key");
+    sqlx::query("DELETE FROM toolchain_type WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM toolchain_install WHERE tenant_id = $1 AND tool = $2").bind(&auth.tenant_id).bind(&key).execute(&s.db).await?;
+    db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.type.delete", "toolchain_type", &id, "ok", &key).await;
     Ok(Json(json!({ "ok": true })))
 }
 

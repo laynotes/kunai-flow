@@ -1,76 +1,141 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { useMessage } from 'naive-ui'
+import { useDialog, useMessage } from 'naive-ui'
 import { api, errMsg } from '@/api'
+import { confirmDialog } from '@/confirm'
+import { session } from '@/store'
+import { toLocal } from '@/time'
 import { stackPresets, type PluginSpec, type StackSpec } from '@/toolchains'
 
 const router = useRouter()
 const message = useMessage()
+const dialog = useDialog()
 const activeTab = ref('java')
 const loading = ref(false)
-const localProbe = ref<Record<string, string>>({})
+const installs = ref<any[]>([])
+const customTypes = ref<any[]>([])
+const creds = ref<any[]>([])
+const projects = ref<any[]>([])
+const addingTool = ref('')
+const addPath = ref('')
+const adding = ref(false)
+
+const TOOL_META = [
+  { key: 'java', label: 'Java', note: 'JDK 大版本：8 / 11 / 17 / 21' },
+  { key: 'node', label: 'Node.js', note: '主版本号，如 22 / 24 / 26' },
+  { key: 'maven', label: 'Maven', note: '主.次版本，如 3.9 / 3.8' },
+  { key: 'rust', label: 'Rust', note: 'rustc 版本号' },
+  { key: 'go', label: 'Go', note: '完整版本号，如 1.26.4' }
+]
+const installsByTool = computed(() => {
+  const m: Record<string, any[]> = {}
+  for (const t of TOOL_META) m[t.key] = []
+  for (const ct of customTypes.value) m[ct.key] = []
+  for (const i of installs.value) (m[i.tool] ||= []).push(i)
+  return m
+})
 
 const selected = reactive<Record<string, Record<string, string>>>({})
 for (const s of Object.values(stackPresets)) {
   selected[s.key] = {}
   for (const p of s.plugins) selected[s.key][p.key] = p.defaultValue
 }
-
 const stacks = computed(() => Object.values(stackPresets))
 
 let autoSelected = false
-async function loadProbe() {
+async function load() {
   loading.value = true
   try {
-    const r = await api.get('/targets')
-    localProbe.value = r.local_probe || {}
-    if (!autoSelected) {
-      autoSelected = true
-      // 首次加载把默认版本对齐本机实际已装版本（如 JDK 21），避免默认值显示"未匹配"
-      for (const s of Object.values(stackPresets)) {
-        for (const pl of s.plugins) {
-          const got = extractVersion(localProbe.value[pl.probeKey] || '', pl.probeKey)
-          if (got && pl.options.includes(got)) selected[s.key][pl.key] = got
-        }
-      }
-    }
+    const [t, ct, c, p] = await Promise.all([api.get('/targets'), api.get('/toolchain-types'), api.get('/credentials'), api.get('/projects')])
+    installs.value = t.local_toolchains || []
+    customTypes.value = ct || []
+    creds.value = c; projects.value = p
+    if (!autoSelected) { autoSelected = true; autoPickDefaults() }
   } catch (e) { message.error(errMsg(e)) } finally { loading.value = false }
 }
-
-function extractVersion(raw: string, key: string): string {
-  if (!raw) return ''
-  if (key === 'java') {
-    const m = raw.match(/"([^"]+)"/)
-    if (m) return m[1].startsWith('1.') ? (m[1].split('.')[1] || '') : (m[1].split('.')[0] || '')
+function autoPickDefaults() {
+  for (const s of Object.values(stackPresets)) {
+    for (const pl of s.plugins) {
+      const hit = installs.value.find((i: any) => i.tool === pl.probeKey && pl.options.includes(i.version))
+      if (hit) selected[s.key][pl.key] = hit.version
+    }
   }
-  if (key === 'maven') {
-    const m = raw.match(/Maven\s+([\d.]+)/)
-    return m ? m[1].split('.').slice(0, 2).join('.') : ''
-  }
-  if (key === 'rust') return raw.replace(/^rustc\s+/, '').split(/\s+/)[0] || ''
-  if (key === 'go') {
-    const tok = raw.split(/\s+/).find(t => /^go\d/.test(t))
-    return tok ? tok.slice(2) : ''
-  }
-  const m = raw.match(/\d+/)
-  return m ? m[0] : ''
 }
-
+function versionMatches(key: string, want: string, got: string): boolean {
+  if (key === 'jdk' || key === 'node') return got === want
+  if (key === 'maven') return got === want || (want === '3.9' && got === '3.8')
+  if (key === 'rust') return want === 'stable' || got === want || got.startsWith(`${want}.`)
+  return got === want || got.startsWith(`${want}.`)
+}
 function matchState(p: PluginSpec, stackKey: string) {
   const want = selected[stackKey]?.[p.key] ?? ''
-  const raw = localProbe.value[p.probeKey] || ''
-  const got = extractVersion(raw, p.probeKey)
   if (!want) return { type: 'info' as const, label: '未启用此插件', detail: '流水线 preflight 将跳过该插件' }
-  if (!got) return { type: 'warning' as const, label: '本机未检测到', detail: '本机未安装该工具；若流水线配置在异机执行，会在远端目标机上探测' }
-  let ok = false
-  if (p.key === 'jdk') ok = got === want
-  else if (p.key === 'maven') ok = got === want || (want === '3.9' && got === '3.8')
-  else if (p.key === 'rust') ok = want === 'stable' || got === want || got.startsWith(`${want}.`)
-  else ok = got === want || got.startsWith(`${want}.`)
-  return ok
-    ? { type: 'success' as const, label: `本机匹配 · ${got}`, detail: raw }
-    : { type: 'warning' as const, label: `本机未匹配 · 当前 ${got}`, detail: '本机版本与所选不一致；可在异机目标上执行或调整版本' }
+  const list = installs.value.filter((i: any) => i.tool === p.probeKey)
+  if (!list.length) return { type: 'warning' as const, label: '本机未检测到', detail: '本机没有该插件的可用安装，可添加自定义路径' }
+  const hit = list.find((i: any) => versionMatches(p.key, want, i.version))
+  if (hit) return { type: 'success' as const, label: `本机匹配 · ${hit.version}`, detail: hit.path }
+  return { type: 'warning' as const, label: `本机未匹配 · 已装 ${list.map((i: any) => i.version).join(' / ')}`, detail: '本机版本与所选不一致；可在上方本机工具链中添加对应版本的目录' }
+}
+
+function startAdd(tool: string) { addingTool.value = tool; addPath.value = '' }
+function cancelAdd() { addingTool.value = ''; addPath.value = '' }
+async function submitAdd() {
+  if (!addPath.value.trim()) return message.warning('请填写路径')
+  adding.value = true
+  try {
+    const r = await api.post('/toolchain-installs', { tool: addingTool.value, path: addPath.value.trim() })
+    message.success(`已添加自定义路径（${r.version}）`)
+    cancelAdd()
+    load()
+  } catch (e) { message.error(errMsg(e)) } finally { adding.value = false }
+}
+async function delInstall(inst: any) {
+  try { await api.del(`/toolchain-installs/${inst.id}`); message.success('已删除自定义路径'); load() }
+  catch (e) { message.error(errMsg(e)) }
+}
+
+const showAddType = ref(false)
+const savingType = ref(false)
+const newType = ref({ key: '', label: '', bin: '', version_args: '--version' })
+function openAddType() {
+  newType.value = { key: '', label: '', bin: '', version_args: '--version' }
+  showAddType.value = true
+}
+async function saveType() {
+  if (!newType.value.key.trim() || !newType.value.label.trim() || !newType.value.bin.trim()) return message.warning('请填写插件标识、名称和可执行文件名')
+  savingType.value = true
+  try {
+    await api.post('/toolchain-types', newType.value)
+    message.success('自定义插件类型已添加')
+    showAddType.value = false
+    load()
+  } catch (e) { message.error(errMsg(e)) } finally { savingType.value = false }
+}
+async function delType(t: any) {
+  if (!await confirmDialog(dialog, { title: '删除自定义插件', content: `确认删除自定义插件「${t.label}（${t.key}）」？它的自定义路径也会一起删除。`, positiveText: '确认删除', negativeText: '取消' })) return
+  try { await api.del(`/toolchain-types/${t.id}`); message.success('已删除'); load() }
+  catch (e) { message.error(errMsg(e)) }
+}
+
+const showAddCred = ref(false)
+const newCred = ref({ name: '', project_id: null as string | null, value: '' })
+const credentialCols = [
+  { title: '名称', key: 'name', width: 220 }, { title: '作用域', key: 'scope', width: 160 },
+  { title: '值（加密不回显）', key: 'hint', width: 150 }, { title: '更新时间', key: 'updated_at', width: 180 }, { title: '操作', key: 'op', width: 90 }
+]
+async function saveCred() {
+  if (!newCred.value.name || !newCred.value.value) return message.warning('请填写名称与密文')
+  try {
+    await api.post('/credentials', newCred.value)
+    showAddCred.value = false
+    newCred.value = { name: '', project_id: null, value: '' }
+    message.success('凭据已 AES-256-GCM 加密保存（不可回读）')
+    load()
+  } catch (e) { message.error(errMsg(e)) }
+}
+async function delCred(id: string) {
+  try { await api.del(`/credentials/${id}`); load() } catch (e) { message.error(errMsg(e)) }
 }
 
 function createWithStack(stack: StackSpec) {
@@ -79,24 +144,85 @@ function createWithStack(stack: StackSpec) {
   router.push({ path: '/pipelines', query: q })
 }
 
-onMounted(loadProbe)
+onMounted(load)
 </script>
 
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">环境插件</h1><div class="kf-sub">按语言分类管理构建环境声明 · preflight 探测版本 · 不自动下载安装</div></div>
+      <div><h1 class="kf-title">环境插件</h1><div class="kf-sub">本机工具链多版本 · 自定义插件类型与目录 · 按语言环境生成流水线</div></div>
       <div class="kf-flex">
-        <n-button size="small" :loading="loading" @click="loadProbe">刷新本机探测</n-button>
+        <n-button size="small" :loading="loading" @click="load">刷新探测</n-button>
         <n-button size="small" type="primary" @click="createWithStack(stackPresets[activeTab])">按当前环境新建流水线</n-button>
       </div>
     </div>
 
-    <n-card size="small">
+    <n-card size="small" style="margin-bottom:14px">
+      <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
+      <template #header-extra><n-button size="tiny" text type="primary" @click="load">重新探测</n-button></template>
+      <div class="tc-grid">
+        <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
+          <div class="tc-label">
+            <b>{{ t.label }}</b>
+            <span class="kf-muted">{{ t.note }}</span>
+          </div>
+          <div class="tc-list">
+            <div v-for="inst in installsByTool[t.key]" :key="inst.id || inst.path" class="tc-item">
+              <n-tag size="small" :bordered="false" :type="inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
+              <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+              <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
+              <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
+            </div>
+            <div v-if="!installsByTool[t.key].length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
+            <div v-if="addingTool === t.key" class="tc-add-form">
+              <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home" @keydown.enter="submitAdd" />
+              <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+              <n-button size="small" @click="cancelAdd">取消</n-button>
+            </div>
+          </div>
+          <div>
+            <n-button size="tiny" :disabled="addingTool === t.key" @click="startAdd(t.key)">+ 自定义路径</n-button>
+          </div>
+        </div>
+      </div>
+      <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
+    </n-card>
+
+    <n-card size="small" style="margin-bottom:14px">
+      <template #header><div class="kf-flex"><b>自定义插件类型</b><n-tag size="tiny" :bordered="false" type="info">任意命令行工具</n-tag></div></template>
+      <template #header-extra><n-button size="tiny" type="primary" @click="openAddType">+ 新增插件类型</n-button></template>
+      <div v-if="!customTypes.length" class="kf-muted">还没有自定义插件类型。新增后可在工作流「工具链版本」中按版本要求校验（如 python、pnpm、gradle）。</div>
+      <div v-for="ct in customTypes" :key="ct.id" class="tc-row">
+        <div class="tc-label">
+          <b>{{ ct.label }}</b>
+          <span class="kf-muted">{{ ct.key }} · {{ ct.bin }} {{ ct.version_args }}</span>
+        </div>
+        <div class="tc-list">
+          <div v-for="inst in installsByTool[ct.key] || []" :key="inst.id || inst.path" class="tc-item">
+            <n-tag size="small" :bordered="false" :type="inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
+            <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+            <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
+            <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
+          </div>
+          <div v-if="!(installsByTool[ct.key] || []).length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
+          <div v-if="addingTool === ct.key" class="tc-add-form">
+            <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /opt/python/bin" @keydown.enter="submitAdd" />
+            <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+            <n-button size="small" @click="cancelAdd">取消</n-button>
+          </div>
+        </div>
+        <div class="kf-flex" style="gap:6px">
+          <n-button size="tiny" :disabled="addingTool === ct.key" @click="startAdd(ct.key)">+ 自定义路径</n-button>
+          <n-button size="tiny" text type="error" @click="delType(ct)">删除</n-button>
+        </div>
+      </div>
+    </n-card>
+
+    <n-card size="small" style="margin-bottom:14px">
+      <template #header><b>环境端口径（按语言预设）</b></template>
       <n-tabs v-model:value="activeTab" type="line" animated>
         <n-tab-pane v-for="s in stacks" :key="s.key" :name="s.key" :tab="s.label">
           <div class="kf-muted" style="margin-bottom:14px">{{ s.desc }}</div>
-
           <n-grid :cols="2" :x-gap="14" :y-gap="14">
             <n-gi v-for="p in s.plugins" :key="p.key">
               <n-card size="small" embedded>
@@ -115,29 +241,80 @@ onMounted(loadProbe)
                     placeholder="选择或输入版本（留空则不检查）" @update:value="(v: string | null) => selected[s.key][p.key] = v || ''" />
                 </div>
                 <div class="kf-flex" style="margin:8px 0">
-                  <n-tag size="small" :bordered="false" :type="matchState(p, s.key).type">
-                    {{ matchState(p, s.key).label }}
-                  </n-tag>
-                  <span class="kf-muted">{{ localProbe[p.probeKey] || matchState(p, s.key).detail }}</span>
+                  <n-tag size="small" :bordered="false" :type="matchState(p, s.key).type">{{ matchState(p, s.key).label }}</n-tag>
+                  <span class="kf-muted">{{ matchState(p, s.key).detail }}</span>
                 </div>
                 <div class="kf-muted">{{ p.envHint }}</div>
               </n-card>
             </n-gi>
           </n-grid>
-
           <n-card size="small" style="margin-top:16px;background:#f8fafc">
-            <div class="kf-flex" style="justify-content:space-between">
-              <div>
-                <b>生成的流水线默认参数</b>
-                <div class="kf-muted" style="margin-top:4px">构建命令：<code class="kf-mono">{{ s.buildCmd }}</code> · 制品路径：<code class="kf-mono">{{ s.artifacts }}</code></div>
-              </div>
+            <div>
+              <b>生成的流水线默认参数</b>
+              <div class="kf-muted" style="margin-top:4px">构建命令：<code class="kf-mono">{{ s.buildCmd }}</code> · 制品路径：<code class="kf-mono">{{ s.artifacts }}</code></div>
             </div>
           </n-card>
         </n-tab-pane>
       </n-tabs>
     </n-card>
 
-    <n-alert type="warning" :show-icon="true" style="margin-top:14px"
-      title="执行与隔离边界：本机执行直接在控制面子进程运行；Docker 执行需控制面机器已安装 Docker。工具链版本必须由目标机提前安装（推荐 sdkman / nvm / rustup 管理），流水线不会自动下载安装。" />
+    <n-card size="small">
+      <template #header><div class="kf-flex"><b>凭据库（AES-256-GCM 加密，只写不回显）</b></div></template>
+      <template #header-extra>
+        <n-button v-if="session.role === 'admin'" size="small" type="primary" @click="showAddCred = true">新增凭据</n-button>
+      </template>
+      <n-table :bordered="false" :single-line="false" size="small">
+        <thead><tr><th v-for="c in credentialCols" :key="c.key">{{ c.title }}</th></tr></thead>
+        <tbody>
+          <tr v-for="c in creds" :key="c.id">
+            <td>{{ c.name }}</td><td>{{ c.scope }}</td><td>{{ c.hint }}</td><td class="kf-muted">{{ toLocal(c.updated_at) }}</td>
+            <td><n-button v-if="session.role === 'admin'" size="tiny" text type="error" @click="delCred(c.id)">删除</n-button></td>
+          </tr>
+          <tr v-if="!creds.length"><td colspan="5" class="kf-muted">还没有凭据，点击右上角「新增凭据」添加</td></tr>
+        </tbody>
+      </n-table>
+      <div class="kf-muted" style="margin-top:10px">流水线环境变量中使用 cred:&lt;凭据ID&gt; 引用密文，执行时注入进程环境并在日志中自动脱敏为 ***。</div>
+    </n-card>
+
+    <n-modal v-model:show="showAddType" style="width:480px">
+      <n-card title="新增自定义插件类型" :bordered="false" size="small">
+        <n-form label-width="100" size="small">
+          <n-form-item label="插件标识"><n-input v-model:value="newType.key" placeholder="如 python / pnpm / gradle（小写字母开头）" class="kf-mono" /></n-form-item>
+          <n-form-item label="显示名称"><n-input v-model:value="newType.label" placeholder="如 Python" /></n-form-item>
+          <n-form-item label="可执行文件名"><n-input v-model:value="newType.bin" placeholder="如 python3（PATH 中查找）" class="kf-mono" /></n-form-item>
+          <n-form-item label="版本探测参数"><n-input v-model:value="newType.version_args" placeholder="--version" class="kf-mono" /></n-form-item>
+        </n-form>
+        <div class="kf-muted" style="font-size:12px">保存后可在「自定义插件类型」里添加自定义目录；工作流「工具链版本」会出现该插件，按版本号前缀匹配（如要求 3.11 匹配 3.11.x）。</div>
+        <template #footer><div class="kf-flex" style="justify-content:flex-end">
+          <n-button size="small" @click="showAddType = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="savingType" @click="saveType">保存</n-button>
+        </div></template>
+      </n-card>
+    </n-modal>
+
+    <n-modal v-model:show="showAddCred" style="width:440px">
+      <n-card title="新增凭据" :bordered="false" size="small">
+        <n-form label-width="90" size="small">
+          <n-form-item label="名称"><n-input v-model:value="newCred.name" placeholder="GIT_TOKEN" /></n-form-item>
+          <n-form-item label="所属项目"><n-select v-model:value="newCred.project_id" :options="projects.map(p => ({ label: p.name, value: p.id }))" clearable placeholder="全团队通用" /></n-form-item>
+          <n-form-item label="密文值"><n-input v-model:value="newCred.value" type="password" show-password-on="click" /></n-form-item>
+        </n-form>
+        <template #footer><div class="kf-flex" style="justify-content:flex-end">
+          <n-button size="small" @click="showAddCred = false">取消</n-button><n-button size="small" type="primary" @click="saveCred">加密保存</n-button>
+        </div></template>
+      </n-card>
+    </n-modal>
   </div>
 </template>
+
+<style scoped>
+.tc-grid { display: flex; flex-direction: column; }
+.tc-row { display: grid; grid-template-columns: 150px 1fr auto; gap: 10px; align-items: flex-start; padding: 9px 0; border-bottom: 1px dashed #eef2f7; }
+.tc-row:last-child { border-bottom: none; }
+.tc-label { display: flex; flex-direction: column; gap: 2px; }
+.tc-label .kf-muted { font-size: 11px; }
+.tc-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.tc-item { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.tc-path { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.tc-add-form { display: flex; gap: 6px; align-items: center; }
+</style>
