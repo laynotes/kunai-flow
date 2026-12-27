@@ -398,10 +398,10 @@ onMounted(load)
 .tc-add-form { display: flex; gap: 6px; align-items: center; }
 .srv-block { padding: 8px 0; border-top: 1px dashed #eef2f7; }
 .srv-block:first-of-type { border-top: none; }
-.env-layout { display: flex; gap: 14px; align-items: flex-start; }
-.env-side { width: 220px; flex: 0 0 220px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; }
+.env-layout { display: flex; gap: 14px; align-items: stretch; }
+.env-side { width: 220px; flex: 0 0 220px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; min-height: 360px; }
 .env-side-hd { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 2px; }
-.env-side-list { padding: 8px; }
+.env-side-list { padding: 8px; flex: 1; overflow: auto; }
 .env-item { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 7px; cursor: pointer; font-size: 13px; }
 .env-item:hover { background: #f1f5f9; }
 .env-item.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
