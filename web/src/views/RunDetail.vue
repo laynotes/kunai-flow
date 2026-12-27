@@ -86,16 +86,18 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   <div class="kf-page">
     <div class="kf-head">
       <div>
-        <h1 class="kf-title">运行链路
-          <n-tag v-if="run" size="small" :bordered="false" :type="statusType[run.status] || 'info'" style="vertical-align:middle">{{ statusText[run.status] || run.status }}</n-tag>
-        </h1>
+        <div class="kf-flex" style="gap:10px">
+          <n-button size="small" @click="router.push('/pipelines')">← 返回任务区</n-button>
+          <h1 class="kf-title" style="margin:0">运行链路
+            <n-tag v-if="run" size="small" :bordered="false" :type="statusType[run.status] || 'info'" style="vertical-align:middle">{{ statusText[run.status] || run.status }}</n-tag>
+          </h1>
+        </div>
         <div class="kf-sub" v-if="run">
           {{ run.pipeline_name }} · {{ run.branch || '-' }} · 触发人 {{ run.trigger_by }} · {{ toLocal(run.created_at) }}
           <span class="kf-mono" style="margin-left:6px">#{{ run.id.slice(0, 8) }}</span>
         </div>
       </div>
       <div class="kf-flex">
-        <n-button size="small" @click="router.push('/pipelines')">← 返回任务区</n-button>
         <n-button size="small" @click="refresh">刷新</n-button>
       </div>
     </div>
@@ -142,11 +144,11 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 </template>
 
 <style scoped>
-.chain { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.chain { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 12px; }
 .chain-node { padding: 8px 14px; border-radius: 8px; background: #f1f5f9; font-weight: 600; font-size: 12px; border: 1px solid #e2e8f0; }
 .chain-arrow { color: #94a3b8; }
-.chain-jobs { display: flex; gap: 10px; flex-wrap: wrap; flex: 1; }
-.chain-job { min-width: 170px; border: 1px solid #e2e8f0; border-left: 3px solid #94a3b8; border-radius: 8px; padding: 8px 10px; cursor: pointer; background: #fff; display: flex; flex-direction: column; gap: 4px; }
+.chain-jobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; min-width: 0; }
+.chain-job { min-width: 0; border: 1px solid #e2e8f0; border-left: 3px solid #94a3b8; border-radius: 8px; padding: 8px 10px; cursor: pointer; background: #fff; display: flex; flex-direction: column; gap: 4px; }
 .chain-job:hover { border-color: #93c5fd; }
 .chain-job.active { box-shadow: 0 0 0 2px #bfdbfe; border-color: #2563eb; }
 .chain-job.st-succeeded { border-left-color: #16a34a; }

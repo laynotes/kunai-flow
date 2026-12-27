@@ -114,6 +114,7 @@ function durationText(b: any) {
 }
 function openBuild(id?: string) { if (id) router.push('/builds?id=' + id) }
 function projectRuns(pid: string) { return runs.value.filter((r: any) => r.project_id === pid).slice(0, 8) }
+function workflowRuns(pl: any) { return runs.value.filter((r: any) => r.pipeline_id === pl.id).slice(0, 5) }
 const runPlanOpen = ref<Record<string, boolean>>({})
 function workflowJobs(pl: any): any[] { return Array.isArray(pl.jobs) ? pl.jobs : [] }
 const collapsedWf = ref<string[]>([])
@@ -739,8 +740,30 @@ async function doRun() {
           </n-card>
 
           <n-card size="small" class="d-card">
-            <template #header><b>DAG 编排预览（{{ (selectedWorkflow.steps || []).length }} 个节点）</b></template>
-            <div class="flow-chain">
+            <template #header><b>{{ workflowJobs(selectedWorkflow).length > 1 ? '编排预览（多任务并行 · ' + workflowJobs(selectedWorkflow).length + ' 个任务）' : 'DAG 编排预览（' + (selectedWorkflow.steps || []).length + ' 个节点）' }}</b></template>
+            <div v-if="workflowJobs(selectedWorkflow).length > 1" class="pp-chain">
+              <div class="pp-node">开始</div>
+              <div class="pp-arrow">→</div>
+              <div class="pp-branches">
+                <div v-for="j in workflowJobs(selectedWorkflow)" :key="j.key" class="pp-branch">
+                  <div class="pp-job-head">
+                    <b>{{ j.name }}</b>
+                    <n-tag size="tiny" :bordered="false" type="info">{{ j.target === 'ssh' ? ('SSH · ' + (j.server || '')) : j.target === 'docker' ? 'Docker' : '本机' }}</n-tag>
+                  </div>
+                  <div class="pp-steps">
+                    <div v-for="(s, si) in (j.steps || [])" :key="si" class="pp-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }">
+                      <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}</div>
+                      <div class="fn-name">{{ s.name }}</div>
+                      <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
+                    </div>
+                    <div v-if="!(j.steps || []).length" class="kf-muted" style="font-size:11px">暂无步骤</div>
+                  </div>
+                </div>
+              </div>
+              <div class="pp-arrow">→</div>
+              <div class="pp-node">结束</div>
+            </div>
+            <div v-else class="flow-chain">
               <template v-for="(col, ci) in flowColumns(selectedWorkflow)" :key="ci">
                 <div class="flow-col" :class="{ parallel: col.length > 1 }">
                   <div v-if="col.length > 1" class="col-parallel-tag">并行 ×{{ col.length }}</div>
@@ -757,23 +780,43 @@ async function doRun() {
           </n-card>
 
           <n-card size="small" class="d-card">
-            <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>最近打包历史</b><n-button size="tiny" text type="primary" @click="router.push('/builds')">全部构建记录 →</n-button></div></template>
-            <div v-if="recentBuilds(selectedWorkflow.id).length" class="hist-list">
-              <div class="hist-row hist-head">
-                <span>状态</span><span>构建</span><span>分支</span><span>耗时</span><span>触发人</span><span>开始时间</span><span></span><span></span>
+            <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>{{ workflowJobs(selectedWorkflow).length > 1 ? '最近运行（每次执行含 ' + workflowJobs(selectedWorkflow).length + ' 个任务）' : '最近打包历史' }}</b><n-button size="tiny" text type="primary" @click="router.push('/builds')">全部构建记录 →</n-button></div></template>
+            <template v-if="workflowJobs(selectedWorkflow).length > 1">
+              <div v-if="workflowRuns(selectedWorkflow).length">
+                <div v-for="r in workflowRuns(selectedWorkflow)" :key="r.id" class="wf-run-row" @click="router.push('/runs/' + r.id)">
+                  <n-tag size="tiny" :bordered="false" :type="buildStatusMap[r.status]?.type || 'info'">{{ buildStatusMap[r.status]?.label || r.status }}</n-tag>
+                  <span class="kf-mono hist-id">#{{ r.id.slice(0, 8) }}</span>
+                  <span class="wf-run-jobs">
+                    <span v-for="j in r.jobs" :key="j.id" class="job-pill">
+                      {{ j.job_name || j.job_key }}
+                      <span class="kf-muted">{{ buildStatusMap[j.status]?.label || j.status }}</span>
+                    </span>
+                  </span>
+                  <span class="kf-muted">{{ r.branch || '-' }}</span>
+                  <span class="kf-muted kf-mono">{{ toLocal(r.created_at) }}</span>
+                  <n-button size="tiny" text type="primary" @click.stop="router.push('/runs/' + r.id)">查看链路</n-button>
+                </div>
               </div>
-              <div v-for="b in recentBuilds(selectedWorkflow.id)" :key="b.id" class="hist-row">
-                <n-tag size="tiny" :bordered="false" :type="buildStatusMap[b.status]?.type || 'info'">{{ buildStatusMap[b.status]?.label || b.status }}</n-tag>
-                <span class="kf-mono hist-id" tabindex="0" role="button" @click="router.push('/builds?id=' + b.id)" @keydown.enter="router.push('/builds?id=' + b.id)">#{{ b.id.slice(0, 8) }}</span>
-                <span class="hist-branch">{{ b.branch || '-' }}</span>
-                <span class="kf-muted">{{ durationText(b) }}</span>
-                <span class="kf-muted hist-trigger">{{ b.trigger_by }}</span>
-                <span class="kf-muted kf-mono" :title="timeAgo(b.started_at)">{{ toLocal(b.started_at) }}</span>
-                <n-button size="tiny" text type="primary" @click="router.push('/builds?id=' + b.id)">日志</n-button>
-                <n-button size="tiny" text @click="rerunBuild(selectedWorkflow, b)">重跑</n-button>
+              <div v-else class="kf-muted" style="padding:6px 0">尚未产生运行记录</div>
+            </template>
+            <template v-else>
+              <div v-if="recentBuilds(selectedWorkflow.id).length" class="hist-list">
+                <div class="hist-row hist-head">
+                  <span>状态</span><span>构建</span><span>分支</span><span>耗时</span><span>触发人</span><span>开始时间</span><span></span><span></span>
+                </div>
+                <div v-for="b in recentBuilds(selectedWorkflow.id)" :key="b.id" class="hist-row">
+                  <n-tag size="tiny" :bordered="false" :type="buildStatusMap[b.status]?.type || 'info'">{{ buildStatusMap[b.status]?.label || b.status }}</n-tag>
+                  <span class="kf-mono hist-id" tabindex="0" role="button" @click="router.push('/builds?id=' + b.id)" @keydown.enter="router.push('/builds?id=' + b.id)">#{{ b.id.slice(0, 8) }}</span>
+                  <span class="hist-branch">{{ b.branch || '-' }}</span>
+                  <span class="kf-muted">{{ durationText(b) }}</span>
+                  <span class="kf-muted hist-trigger">{{ b.trigger_by }}</span>
+                  <span class="kf-muted kf-mono" :title="timeAgo(b.started_at)">{{ toLocal(b.started_at) }}</span>
+                  <n-button size="tiny" text type="primary" @click="router.push('/builds?id=' + b.id)">日志</n-button>
+                  <n-button size="tiny" text @click="rerunBuild(selectedWorkflow, b)">重跑</n-button>
+                </div>
               </div>
-            </div>
-            <div v-else class="kf-muted" style="padding:6px 0">尚未产生打包记录，点击「手动触发」跑第一次</div>
+              <div v-else class="kf-muted" style="padding:6px 0">尚未产生打包记录，点击「手动触发」跑第一次</div>
+            </template>
           </n-card>
         </template>
 
@@ -944,4 +987,17 @@ async function doRun() {
 .hist-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hist-trigger { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } .two-col { grid-template-columns: 1fr; } }
+.pp-chain { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px; }
+.pp-node { padding: 8px 12px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-weight: 600; font-size: 12px; white-space: nowrap; }
+.pp-arrow { color: #94a3b8; }
+.pp-branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; min-width: 0; }
+.pp-branch { border: 1px dashed #cbd5e1; border-radius: 10px; padding: 8px; background: #f8fafc; min-width: 0; }
+.pp-job-head { display: flex; justify-content: space-between; gap: 6px; align-items: center; margin-bottom: 6px; font-size: 12px; flex-wrap: wrap; }
+.pp-steps { display: flex; flex-direction: column; gap: 6px; }
+.pp-step { border: 1px solid #e2e8f0; border-left: 3px solid #2563eb; border-radius: 7px; padding: 5px 8px; background: #fff; min-width: 0; }
+.wf-run-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px dashed #eef2f7; font-size: 12px; cursor: pointer; flex-wrap: wrap; }
+.wf-run-row:first-child { border-top: none; }
+.wf-run-row:hover { background: #f8fafc; }
+.wf-run-jobs { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
+.job-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 8px; background: #f1f5f9; font-size: 11px; }
 </style>
