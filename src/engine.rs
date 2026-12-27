@@ -484,6 +484,42 @@ pub async fn create_build(
     Ok(id)
 }
 
+/// 创建一个 run 下的 job 构建：复用 create_build，再写入 run_id / job_key / job 级定义（步骤、工具链、环境、制品、执行位置）
+pub async fn create_job_build(
+    state: &Arc<AppState>, tenant_id: &str, pipeline_id: &str, project_id: &str,
+    branch: &str, commit_sha: &str, trigger_by: &str, params: &Value,
+    run_id: &str, job: &crate::workflow::WorkflowJob, target_kind: &str, target_server: &str,
+) -> sqlx::Result<String> {
+    let id = create_build(state, tenant_id, pipeline_id, project_id, branch, commit_sha, trigger_by, params, None, None, 0).await?;
+    let jd = json!({
+        "steps": job.steps, "toolchain": job.toolchain, "env": job.env, "artifacts": job.artifacts,
+        "target_kind": target_kind, "target_server": target_server
+    });
+    sqlx::query("UPDATE build SET run_id = $1, job_key = $2, job_name = $3, job_def_json = $4, target_kind_snap = $5 WHERE id = $6")
+        .bind(run_id).bind(&job.key).bind(&job.name).bind(jd.to_string()).bind(target_kind).bind(&id)
+        .execute(&state.db).await?;
+    Ok(id)
+}
+
+/// 根据 run 下所有 job 的状态聚合 workflow_run 状态
+pub async fn refresh_run_status(state: &Arc<AppState>, run_id: &str) {
+    if run_id.is_empty() { return; }
+    let rows = sqlx::query("SELECT status FROM build WHERE run_id = $1").bind(run_id).fetch_all(&state.db).await.unwrap_or_default();
+    if rows.is_empty() { return; }
+    let (mut running, mut failed, mut canceled) = (false, false, false);
+    for r in &rows {
+        match db::col_str(r, "status").as_str() {
+            "queued" | "running" | "waiting_approval" => running = true,
+            "failed" => failed = true,
+            "canceled" => canceled = true,
+            _ => {}
+        }
+    }
+    let status = if running { "running" } else if failed { "failed" } else if canceled { "canceled" } else { "succeeded" };
+    sqlx::query("UPDATE workflow_run SET status = $1, finished_at = CASE WHEN $1 = 'running' THEN finished_at ELSE $2 END WHERE id = $3")
+        .bind(status).bind(db::now_ts()).bind(run_id).execute(&state.db).await.ok();
+}
+
 pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), String> {
     let _permit = state.sem.acquire().await.map_err(|e| e.to_string())?;
     let row = sqlx::query("SELECT b.*, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, p.target_server, p.repo_workflow_path, pr.repo_url, pr.git_cred_id, pr.local_dir, pr.default_branch FROM build b JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE b.id = $1")
@@ -491,13 +527,31 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let get_s = |c: &str| db::col_str(&row, c);
     let local_workdir = get_s("workdir");
     let tenant_id = get_s("tenant_id");
+    let job_def_json = get_s("job_def_json");
+    let job_def: Value = if job_def_json.trim().is_empty() { json!({}) } else { serde_json::from_str(&job_def_json).unwrap_or(json!({})) };
     let mut pipeline_steps: Vec<Step> = serde_json::from_str(&get_s("steps_json")).unwrap_or_default();
-    let target_kind = get_s("target_kind");
-    let target_server = if get_s("target_server").is_empty() { None } else { Some(get_s("target_server")) };
+    let mut target_kind = get_s("target_kind");
+    let mut target_server = if get_s("target_server").is_empty() { None } else { Some(get_s("target_server")) };
+    if !job_def_json.trim().is_empty() {
+        if let Some(steps) = job_def.get("steps").cloned() {
+            if let Ok(v) = serde_json::from_value::<Vec<Step>>(steps) { pipeline_steps = v; }
+        }
+        if let Some(t) = job_def.get("target_kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { target_kind = t.to_string(); }
+        if job_def.get("target_kind").is_some() {
+            let ts = job_def.get("target_server").and_then(|v| v.as_str()).unwrap_or("");
+            target_server = if ts.is_empty() { None } else { Some(ts.to_string()) };
+        }
+    }
     let params: BTreeMap<String, String> = serde_json::from_str(&get_s("params_json")).unwrap_or_default();
     let mut env_raw: HashMap<String, String> = serde_json::from_str(&get_s("env_json")).unwrap_or_default();
     // 若用户通过手动参数指定了同名环境变量，允许覆盖
     for (k, v) in &params { env_raw.insert(k.clone(), v.clone()); }
+    if !job_def_json.trim().is_empty() {
+        if let Some(e) = job_def.get("env").and_then(|v| v.as_object()) {
+            env_raw = serde_json::from_value(Value::Object(e.clone())).unwrap_or_default();
+            for (k, v) in &params { env_raw.insert(k.clone(), v.clone()); }
+        }
+    }
 
     let cancel = Arc::new(AtomicBool::new(false));
     state.cancel.lock().await.insert(build_id.clone(), cancel.clone());
@@ -528,8 +582,12 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let mut status_by_idx: HashMap<usize, String> = HashMap::new();
     let mut states_map: BTreeMap<usize, StepState> = BTreeMap::new();
     let start_index = prior_states.iter().filter(|s| s.status == "succeeded" || s.status == "warning").count();
-    let mut artifact_patterns: Vec<String> = serde_json::from_str(&get_s("artifacts_json")).unwrap_or_default();
-    let mut toolchain_cfg: Value = serde_json::from_str(&get_s("toolchain_json")).unwrap_or(json!({}));
+    let mut artifact_patterns: Vec<String> = if !job_def_json.trim().is_empty() && job_def.get("artifacts").is_some() {
+        serde_json::from_value(job_def.get("artifacts").cloned().unwrap_or(json!([]))).unwrap_or_default()
+    } else { serde_json::from_str(&get_s("artifacts_json")).unwrap_or_default() };
+    let mut toolchain_cfg: Value = if !job_def_json.trim().is_empty() && job_def.get("toolchain").is_some() {
+        job_def.get("toolchain").cloned().unwrap_or(json!({}))
+    } else { serde_json::from_str(&get_s("toolchain_json")).unwrap_or(json!({})) };
     let mut ssh_ctx: Option<(String, String)> = None;
     let run_result: Result<(), String> = async {
         // 1. 代码准备（仅本地工作区且起始步为 0 且尚未准备）
@@ -587,7 +645,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
 
         // 1.5 若绑定了仓库内 YAML 工作流文件，从本次拉取的代码里读取最新定义
         let repo_wf = get_s("repo_workflow_path");
-        if !repo_wf.trim().is_empty() {
+        if job_def_json.trim().is_empty() && !repo_wf.trim().is_empty() {
             let clean = repo_wf.trim().trim_start_matches('/');
             if clean.contains("..") { return Err("仓库工作流路径不允许包含 ..".into()); }
             let p = Path::new(&local_workdir).join(clean);
@@ -722,6 +780,8 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     ctx.log("stdout", &format!("构建结束: {final_status} {err_detail}")).await;
     db::audit(&state.db, &tenant_id, "system", "build.finish", "build", &build_id, if final_status == "succeeded" { "ok" } else { "failed" }, &format!("{final_status} {err_detail}")).await;
     state.cancel.lock().await.remove(&build_id);
+    let run_id = get_s("run_id");
+    if !run_id.is_empty() { refresh_run_status(&state, &run_id).await; }
 
     // 构建结束后清理本次本地工作区，避免磁盘堆积（制品已归档到 artifacts；失败重跑会自动退化为全量重跑）
     if let Some((sid, rwd)) = &ssh_ctx {

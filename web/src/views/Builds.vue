@@ -73,7 +73,7 @@ const displayRows = computed(() => builds.value
   .map(b => ({
     ...b,
     shortId: b.id.slice(0, 8),
-    pipeline_name: b.pipeline_name || '已删除的流水线',
+    pipeline_name: (b.pipeline_name || '已删除的流水线') + (b.job_name ? ' · ' + b.job_name : ''),
     project_name: b.project_name || '已删除项目',
     duration: buildDuration(b)
   })))

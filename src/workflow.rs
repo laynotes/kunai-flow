@@ -147,6 +147,173 @@ pub fn yaml_to_spec(yaml: &str) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+
+/// 仓库 workflow 的一个 job 实例（matrix 展开后）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkflowJob {
+    pub key: String,      // 实例 key：无 matrix 时= job key；有 matrix 时如 build[linux]
+    pub job_key: String,  // 原始 job key
+    pub name: String,
+    pub steps: Vec<Value>,
+    pub toolchain: Value,
+    pub env: Value,
+    pub artifacts: Value,
+    pub target: String,
+    pub server: String,
+}
+
+fn matrix_sub_str(s: &str, vars: &[(String, String)]) -> String {
+    let mut out = s.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("${{{{ matrix.{k} }}}}"), v);
+        out = out.replace(&format!("${{{{matrix.{k}}}}}"), v);
+    }
+    out
+}
+
+fn matrix_sub_val(v: &Value, vars: &[(String, String)]) -> Value {
+    match v {
+        Value::String(s) => Value::String(matrix_sub_str(s, vars)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| matrix_sub_val(x, vars)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), matrix_sub_val(x, vars))).collect()),
+        _ => v.clone(),
+    }
+}
+
+fn yaml_as_str(v: &Value) -> Option<String> {
+    v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn yaml_workflow_name(yaml: &str) -> Option<String> {
+    let yv: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
+    let v: Value = serde_json::to_value(yv).ok()?;
+    v.get("name").and_then(yaml_as_str)
+}
+
+/// 解析仓库 workflow 文件（GitHub Actions 风格）：
+/// - 顶层 `jobs:` 每个 key 一个 job，支持 `strategy.matrix`（展开为多个实例）和 `needs`（顺序由调度层处理）
+/// - 每个 job 可写 `target` / `server`；`toolchain`/`env`/`artifacts` 顶层默认、job 覆盖
+/// - 旧格式（顶层 `steps:`）回退为单个隐式 job
+pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
+    if yaml.len() > 256 * 1024 { return Err("YAML 内容过大（上限 256KB）".into()); }
+    let yv: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|e| format!("YAML 语法错误: {e}"))?;
+    let v: Value = serde_json::to_value(yv).map_err(|e| format!("YAML 转换失败: {e}"))?;
+    let obj = v.as_object().ok_or("YAML 顶层必须是对象（映射）")?;
+
+    if let Some(jobs) = obj.get("jobs").and_then(|j| j.as_object()) {
+        if !jobs.is_empty() {
+            let single = jobs.len() == 1;
+            let mut out: Vec<WorkflowJob> = Vec::new();
+            for (jk, jv) in jobs {
+                let j = jv.as_object().ok_or_else(|| format!("job「{jk}」必须是对象"))?;
+                let base_steps = j.get("steps").cloned().ok_or_else(|| format!("job「{jk}」缺少 steps 数组"))?;
+                let job_name = j.get("name").and_then(yaml_as_str)
+                    .or_else(|| if single { obj.get("name").and_then(yaml_as_str) } else { None })
+                    .unwrap_or_else(|| jk.clone());
+                // 用现有 yaml_to_spec 规范化 steps（兼容 run / uses / kind 等写法）
+                let mut base = Map::new();
+                base.insert("name".into(), json!(job_name));
+                base.insert("steps".into(), base_steps);
+                for k in ["toolchain", "env", "artifacts"] {
+                    if let Some(x) = j.get(k).or_else(|| obj.get(k)) { base.insert(k.into(), x.clone()); }
+                }
+                let base_yaml = serde_yaml::to_string(&Value::Object(base)).map_err(|e| e.to_string())?;
+                let spec = yaml_to_spec(&base_yaml).map_err(|e| format!("job「{jk}」解析失败: {e}"))?;
+                let steps_val = spec.get("steps").cloned().unwrap_or(json!([]));
+                let toolchain = spec.get("toolchain").cloned().unwrap_or(json!({}));
+                let env = spec.get("env").cloned().unwrap_or(json!({}));
+                let artifacts = spec.get("artifacts").cloned().unwrap_or(json!([]));
+
+                // matrix 展开
+                let matrix = j.get("strategy").and_then(|s| s.get("matrix")).and_then(|m| m.as_object());
+                let mut combos: Vec<Vec<(String, String)>> = vec![Vec::new()];
+                let mut matrix_keys: Vec<String> = Vec::new();
+                if let Some(m) = matrix {
+                    for (k, arrv) in m {
+                        if k == "include" || k == "exclude" { continue; }
+                        if let Some(arr) = arrv.as_array().filter(|a| !a.is_empty()) {
+                            matrix_keys.push(k.clone());
+                            let vals: Vec<String> = arr.iter().map(|x| match x { Value::String(s) => s.clone(), o => o.to_string() }).collect();
+                            let mut next = Vec::new();
+                            for c in &combos {
+                                for val in &vals {
+                                    let mut n = c.clone();
+                                    n.push((k.clone(), val.clone()));
+                                    next.push(n);
+                                }
+                            }
+                            combos = next;
+                        }
+                    }
+                    if let Some(inc) = m.get("include").and_then(|x| x.as_array()) {
+                        for ent in inc {
+                            let Some(eo) = ent.as_object() else { continue };
+                            let pairs: Vec<(String, String)> = eo.iter().filter_map(|(k, v)| match v {
+                                Value::String(s) => Some((k.clone(), s.clone())),
+                                Value::Bool(b) => Some((k.clone(), b.to_string())),
+                                Value::Number(n) => Some((k.clone(), n.to_string())),
+                                _ => None,
+                            }).collect();
+                            // 匹配已有 combo 时合并覆盖，否则新增 combo
+                            let mut matched = false;
+                            for c in combos.iter_mut() {
+                                let ok = matrix_keys.iter().all(|mk| {
+                                    let a = c.iter().find(|(k, _)| k == mk).map(|(_, v)| v);
+                                    let b = pairs.iter().find(|(k, _)| k == mk).map(|(_, v)| v);
+                                    b.is_none() || a == b
+                                });
+                                if ok && !c.is_empty() {
+                                    for (k, val) in &pairs {
+                                        if let Some(pos) = c.iter().position(|(ck, _)| ck == k) { c[pos].1 = val.clone(); }
+                                        else { c.push((k.clone(), val.clone())); }
+                                    }
+                                    matched = true;
+                                }
+                            }
+                            if !matched { combos.push(pairs); }
+                        }
+                    }
+                }
+                let has_matrix = matrix.is_some();
+                let get_t = |name: &str, combo: &Vec<(String, String)>| -> String {
+                    combo.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+                        .or_else(|| j.get(name).and_then(yaml_as_str))
+                        .or_else(|| obj.get(name).and_then(yaml_as_str))
+                        .unwrap_or_default()
+                };
+                for combo in &combos {
+                    let vars: Vec<(String, String)> = combo.iter().filter(|(k, _)| matrix_keys.contains(k)).cloned().collect();
+                    let name = matrix_sub_str(&job_name, &vars);
+                    let steps_sub = matrix_sub_val(&steps_val, &vars);
+                    let key = if has_matrix {
+                        format!("{}[{}]", jk, vars.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>().join(","))
+                    } else { jk.clone() };
+                    out.push(WorkflowJob {
+                        key, job_key: jk.clone(), name,
+                        steps: steps_sub.as_array().cloned().unwrap_or_default(),
+                        toolchain: toolchain.clone(), env: env.clone(), artifacts: artifacts.clone(),
+                        target: get_t("target", combo), server: get_t("server", combo),
+                    });
+                }
+            }
+            return Ok(out);
+        }
+    }
+
+    // 兼容旧格式：顶层 steps / jobs（把 jobs 视为一条步骤链）
+    let spec = yaml_to_spec(yaml)?;
+    let name = spec.get("name").and_then(yaml_as_str).unwrap_or_else(|| "工作流".into());
+    Ok(vec![WorkflowJob {
+        key: String::new(), job_key: String::new(), name,
+        steps: spec.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+        toolchain: spec.get("toolchain").cloned().unwrap_or(json!({})),
+        env: spec.get("env").cloned().unwrap_or(json!({})),
+        artifacts: spec.get("artifacts").cloned().unwrap_or(json!([])),
+        target: obj.get("target").and_then(yaml_as_str).unwrap_or_default(),
+        server: obj.get("server").and_then(yaml_as_str).unwrap_or_default(),
+    }])
+}
+
 /// 内部工作流规格转 GitHub Actions 风格 YAML
 pub fn spec_to_yaml(spec: &Value) -> Result<String, String> {
     let name = spec.get("name").and_then(|v| v.as_str()).unwrap_or("kunai-flow workflow");
@@ -290,6 +457,47 @@ jobs:
         assert_eq!(st["remote_dir"], "/var/www");
         let back = spec_to_yaml(&spec).unwrap();
         assert_eq!(yaml_to_spec(&back).unwrap()["steps"][0]["server_id"], "srv1");
+    }
+
+    #[test]
+    fn github_jobs_matrix_and_target_server_parse() {
+        let y = r#"name: KunSpring 三端编译
+toolchain: { jdk: "21", maven: "3.9" }
+artifacts: [kun-spring.tar.gz]
+jobs:
+  build:
+    name: "编译 · ${{ matrix.os }}"
+    strategy:
+      matrix:
+        os: [linux, windows, macos]
+        include:
+          - os: linux
+            target: ssh
+            server: ubantu
+    steps:
+      - name: 编译
+        run: ./scripts/build.sh ${{ matrix.os }}
+      - name: 单测
+        uses: kunai/approval
+  lint:
+    steps:
+      - name: lint
+        run: echo lint
+"#;
+        let jobs = yaml_to_workflow_jobs(y).unwrap();
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[0].job_key, "build");
+        assert_eq!(jobs[0].key, "build[linux]");
+        assert_eq!(jobs[0].name, "编译 · linux");
+        assert_eq!(jobs[0].target, "ssh");
+        assert_eq!(jobs[0].server, "ubantu");
+        assert_eq!(jobs[0].steps[0]["cmd"], "./scripts/build.sh linux");
+        assert_eq!(jobs[0].steps[1]["kind"], "approval");
+        assert_eq!(jobs[0].toolchain["jdk"], "21");
+        assert_eq!(jobs[2].key, "build[macos]");
+        assert_eq!(jobs[2].name, "编译 · macos");
+        assert_eq!(jobs[3].key, "lint");
+        assert_eq!(jobs[3].name, "lint");
     }
 
     #[test]

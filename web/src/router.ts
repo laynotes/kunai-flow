@@ -10,6 +10,7 @@ const router = createRouter({
     { path: '/pipelines', name: '任务区', component: () => import('@/views/Pipelines.vue') },
     { path: '/scheduler', name: '调度中心', component: () => import('@/views/Scheduler.vue') },
     { path: '/builds', name: '构建记录', component: () => import('@/views/Builds.vue') },
+    { path: '/runs/:id', name: '运行链路', component: () => import('@/views/RunDetail.vue') },
     { path: '/tests', name: 'AI 测试报告', component: () => import('@/views/Tests.vue') },
     { path: '/deployments', name: '部署与回滚', component: () => import('@/views/Deployments.vue') },
     { path: '/targets', redirect: '/toolchains' },

@@ -48,6 +48,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS server (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, protocol VARCHAR(16) NOT NULL, host VARCHAR(255) NOT NULL, port BIGINT NOT NULL, username VARCHAR(128) NOT NULL, password_ciphertext TEXT NOT NULL, remote_dir VARCHAR(512) NOT NULL DEFAULT '', created_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS toolchain_install (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, tool VARCHAR(16) NOT NULL, path VARCHAR(512) NOT NULL, created_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS toolchain_type (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, key VARCHAR(32) NOT NULL, label VARCHAR(64) NOT NULL, bin VARCHAR(128) NOT NULL, version_args VARCHAR(128) NOT NULL DEFAULT '--version', created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS workflow_run (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, pipeline_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, branch VARCHAR(128), trigger_by VARCHAR(128) NOT NULL, params_json TEXT NOT NULL, status VARCHAR(24) NOT NULL, job_count BIGINT NOT NULL DEFAULT 0, created_at VARCHAR(32) NOT NULL, started_at VARCHAR(32), finished_at VARCHAR(32), pipeline_name_snap VARCHAR(255) NOT NULL DEFAULT '', project_name_snap VARCHAR(255) NOT NULL DEFAULT '')",
     ];
     for t in tables {
         sqlx::query(t).execute(pool).await?;
@@ -66,6 +67,10 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS pipeline_name_snap VARCHAR(255) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS project_name_snap VARCHAR(255) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS target_kind_snap VARCHAR(16) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS run_id VARCHAR(36) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS job_key VARCHAR(128) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS job_name VARCHAR(128) NOT NULL DEFAULT ''",
+        "ALTER TABLE build ADD COLUMN IF NOT EXISTS job_def_json TEXT NOT NULL DEFAULT ''",
         "CREATE TABLE IF NOT EXISTS approval_gate (build_id VARCHAR(36) NOT NULL, step_index BIGINT NOT NULL, status VARCHAR(24) NOT NULL, approver VARCHAR(128), created_at VARCHAR(32) NOT NULL, decided_at VARCHAR(32), required_approvers TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (build_id, step_index))",
         "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS required_approvers TEXT NOT NULL DEFAULT '[]'",
     ] {

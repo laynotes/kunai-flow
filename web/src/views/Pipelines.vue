@@ -16,6 +16,7 @@ const dialog = useDialog()
 const pipelines = ref<any[]>([])
 const projects = ref<any[]>([])
 const builds = ref<any[]>([])
+const runs = ref<any[]>([])
 const environments = ref<any[]>([])
 const schedules = ref<any[]>([])
 const treeKw = ref(localStorage.getItem('kf_pipelines_treekw') || '')
@@ -112,6 +113,9 @@ function durationText(b: any) {
   return isNaN(ms) ? '—' : `${Math.max(0.1, ms / 1000).toFixed(1)}s`
 }
 function openBuild(id?: string) { if (id) router.push('/builds?id=' + id) }
+function projectRuns(pid: string) { return runs.value.filter((r: any) => r.project_id === pid).slice(0, 8) }
+function runDotClass(st: string) { return st === 'succeeded' ? 'ok' : st === 'failed' ? 'bad' : (st === 'running' || st === 'queued' || st === 'waiting_approval') ? 'wait' : 'idle' }
+function runJobSummary(j: any) { return (j.job_name || j.job_key || 'job') + ' · ' + (buildStatusMap[j.status]?.label || j.status) }
 function stepSummary(s: any): string {
   if (s.kind === 'shell' || s.kind === 'deploy') return s.cmd || ''
   if (s.kind === 'remote_action') return `action: ${s.action_id || '-'}`
@@ -160,8 +164,8 @@ const loadError = ref('')
 const refreshing = ref(false)
 async function load(silent = false) {
   try {
-    const [p, pr, b, sch, env] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/builds?limit=5000'), api.get('/scheduler/jobs'), api.get('/environments')])
-    pipelines.value = p; projects.value = pr; builds.value = b; schedules.value = sch; environments.value = env
+    const [p, pr, b, sch, env, rn] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/builds?limit=5000'), api.get('/scheduler/jobs'), api.get('/environments'), api.get('/runs?limit=50')])
+    pipelines.value = p; projects.value = pr; builds.value = b; schedules.value = sch; environments.value = env; runs.value = rn || []
     loadError.value = ''
     if (route.query.workflow && !p.some((x: any) => x.id === route.query.workflow)) {
       router.replace({ query: pr.length ? { project: pr[0].id } : {} })
@@ -583,6 +587,27 @@ async function doRun() {
             </n-table>
           </n-card>
 
+          <n-card size="small" class="d-card">
+            <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>工作流运行（总体链路）</b><n-button size="tiny" text type="primary" @click="router.push('/builds')">全部构建记录 →</n-button></div></template>
+            <div v-if="projectRuns(selectedProject.id).length" class="run-list">
+              <div v-for="r in projectRuns(selectedProject.id)" :key="r.id" class="run-row" @click="router.push('/runs/' + r.id)">
+                <n-tag size="tiny" :bordered="false" :type="buildStatusMap[r.status]?.type || 'info'">{{ buildStatusMap[r.status]?.label || r.status }}</n-tag>
+                <span class="kf-mono hist-id" :title="r.id">#{{ r.id.slice(0, 8) }}</span>
+                <span class="run-wf">{{ r.pipeline_name }}</span>
+                <span class="run-jobs">
+                  <span v-for="j in r.jobs" :key="j.id" class="run-job" :title="runJobSummary(j)">
+                    <span class="dot" :class="runDotClass(j.status)"></span>{{ j.job_name || j.job_key || 'job' }}
+                  </span>
+                </span>
+                <span class="kf-muted">{{ r.branch || '-' }}</span>
+                <span class="kf-muted">{{ r.trigger_by }}</span>
+                <span class="kf-muted kf-mono">{{ toLocal(r.created_at) }}</span>
+                <n-button size="tiny" text type="primary" @click.stop="router.push('/runs/' + r.id)">链路</n-button>
+              </div>
+            </div>
+            <div v-else class="kf-muted" style="padding:6px 0">还没有运行记录，点「手动触发」跑一次</div>
+          </n-card>
+
           <div class="two-col">
             <n-card size="small" class="d-card">
               <template #header><b>仓库与配置</b></template>
@@ -849,6 +874,13 @@ async function doRun() {
 .hist-row { display: grid; grid-template-columns: 54px 78px 80px 52px 110px 1fr 34px 34px; min-width: 660px; align-items: center; gap: 8px; font-size: 12px; padding: 6px 0; border-top: 1px dashed #eef2f7; }
 .hist-row > span { white-space: nowrap; }
 .hist-row:first-child { border-top: none; }
+.run-list { display: flex; flex-direction: column; }
+.run-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px dashed #eef2f7; cursor: pointer; font-size: 12px; }
+.run-row:first-child { border-top: none; }
+.run-row:hover { background: #f8fafc; }
+.run-wf { font-weight: 600; min-width: 110px; }
+.run-jobs { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
+.run-job { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 8px; background: #f1f5f9; color: #475569; font-size: 11px; }
 .hist-head { color: #64748b; font-size: 11px; padding: 2px 0 5px; }
 .hist-id { cursor: pointer; color: #2563eb; } .hist-id:hover { text-decoration: underline; }
 .hist-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

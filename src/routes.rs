@@ -48,6 +48,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/pipelines/{id}/run", post(run_pipeline))
         // builds
         .route("/api/builds", get(list_builds))
+        .route("/api/runs", get(list_runs))
+        .route("/api/runs/{id}", get(get_run))
         .route("/api/builds/{id}", get(get_build))
         .route("/api/builds/{id}/logs/stream", get(stream_logs))
         .route("/api/builds/{id}/cancel", post(cancel_build))
@@ -451,15 +453,60 @@ struct RunReq { branch: Option<String>, commit_sha: Option<String>, params: Opti
 
 async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, body: Option<Json<RunReq>>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
-    let row = sqlx::query("SELECT p.id, p.project_id, pr.default_branch FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
+    let row = sqlx::query("SELECT p.*, pr.default_branch, pr.name AS project_name FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
         .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("流水线不存在"))?;
     let project_id = db::col_str(&row, "project_id");
     let req = body.map(|j| j.0).unwrap_or(RunReq { branch: None, commit_sha: None, params: None });
-    let branch = req.branch.unwrap_or_else(|| db::col_str(&row, "default_branch"));
-    let bid = engine::create_build(&s, &auth.tenant_id, &id, &project_id, &branch, &req.commit_sha.unwrap_or_default(),
-        &auth.actor(), &req.params.unwrap_or(json!({})), None, None, 0).await?;
-    engine::spawn_build(s.clone(), bid.clone());
-    Ok(Json(json!({ "build_id": bid })))
+    let branch = req.branch.clone().unwrap_or_else(|| db::col_str(&row, "default_branch"));
+    let commit_sha = req.commit_sha.unwrap_or_default();
+    let params = req.params.unwrap_or(json!({}));
+
+    // 解析 job 定义：仓库 YAML 文件 → jobs/matrix；画布流水线 → 单个隐式 job
+    let repo_wf = db::col_str(&row, "repo_workflow_path");
+    let jobs = if !repo_wf.trim().is_empty() {
+        let want = repo_wf.trim().trim_start_matches('/').to_string();
+        let files = scan_project_workflow_files(&s, &auth.tenant_id, &project_id, &branch).await?;
+        let content = files.into_iter().find(|(p, _)| p == &want).map(|(_, c)| c)
+            .ok_or_else(|| AppError::bad(format!("仓库工作流文件不存在：{want}（分支 {branch}）")))?;
+        crate::workflow::yaml_to_workflow_jobs(&content).map_err(AppError::bad)?
+    } else {
+        let steps: Value = serde_json::from_str(&db::col_str(&row, "steps_json")).unwrap_or(json!([]));
+        vec![crate::workflow::WorkflowJob {
+            key: String::new(), job_key: String::new(), name: db::col_str(&row, "name"),
+            steps: steps.as_array().cloned().unwrap_or_default(),
+            toolchain: serde_json::from_str(&db::col_str(&row, "toolchain_json")).unwrap_or(json!({})),
+            env: serde_json::from_str(&db::col_str(&row, "env_json")).unwrap_or(json!({})),
+            artifacts: serde_json::from_str(&db::col_str(&row, "artifacts_json")).unwrap_or(json!([])),
+            target: db::col_str(&row, "target_kind"), server: db::col_str(&row, "target_server"),
+        }]
+    };
+    if jobs.is_empty() { return Err(AppError::bad("工作流没有定义任何 job")); }
+
+    let run_id = db::new_id();
+    let now = db::now_ts();
+    let inherited_tk = db::col_str(&row, "target_kind");
+    let inherited_ts = db::col_str(&row, "target_server");
+    sqlx::query("INSERT INTO workflow_run (id, tenant_id, pipeline_id, project_id, branch, trigger_by, params_json, status, job_count, created_at, started_at, pipeline_name_snap, project_name_snap) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10,$11,$12)")
+        .bind(&run_id).bind(&auth.tenant_id).bind(&id).bind(&project_id).bind(&branch).bind(&auth.actor())
+        .bind(params.to_string()).bind(jobs.len() as i64).bind(&now).bind(&now)
+        .bind(db::col_str(&row, "name")).bind(db::col_str(&row, "project_name")).execute(&s.db).await?;
+
+    let mut build_ids: Vec<String> = Vec::new();
+    for job in &jobs {
+        let mut tk = if job.target.trim().is_empty() { inherited_tk.clone() } else { job.target.trim().to_lowercase() };
+        if tk.is_empty() { tk = "local".into(); }
+        let ts = if !job.server.trim().is_empty() {
+            let srow = sqlx::query("SELECT id FROM server WHERE tenant_id = $1 AND (id = $2 OR name = $2) LIMIT 1")
+                .bind(&auth.tenant_id).bind(job.server.trim()).fetch_optional(&s.db).await?;
+            db::col_str(&srow.ok_or_else(|| AppError::bad(format!("服务器「{}」不存在", job.server)))?, "id")
+        } else if tk == "ssh" { inherited_ts.clone() } else { String::new() };
+        if !["local", "docker", "ssh"].contains(&tk.as_str()) { return Err(AppError::bad(format!("不支持的 target: {tk}"))); }
+        if tk == "ssh" && ts.is_empty() { return Err(AppError::bad(format!("job「{}」target 为 ssh 但未指定 server", job.name))); }
+        let bid = engine::create_job_build(&s, &auth.tenant_id, &id, &project_id, &branch, &commit_sha, &auth.actor(), &params, &run_id, job, &tk, &ts).await?;
+        engine::spawn_build(s.clone(), bid.clone());
+        build_ids.push(bid);
+    }
+    Ok(Json(json!({ "run_id": run_id, "build_id": build_ids.first().cloned().unwrap_or_default(), "build_ids": build_ids })))
 }
 
 
@@ -562,6 +609,51 @@ async fn webhook_git(State(s): State<Arc<AppState>>, Path(project_id): Path<Stri
 
 // ─────────────── 构建 / 日志 SSE / 重跑 / 制品 ───────────────
 
+async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
+    let id = db::col_str(r, "id");
+    let jrows = sqlx::query("SELECT id, job_key, job_name, status, started_at, finished_at, steps_state FROM build WHERE run_id = $1 ORDER BY started_at, job_key")
+        .bind(&id).fetch_all(&s.db).await.unwrap_or_default();
+    let mut jobs = Vec::new();
+    let (mut running, mut failed, mut canceled) = (false, false, false);
+    for jr in &jrows {
+        let st = db::col_str(jr, "status");
+        match st.as_str() { "queued" | "running" | "waiting_approval" => running = true, "failed" => failed = true, "canceled" => canceled = true, _ => {} }
+        let steps_state: Value = serde_json::from_str(&db::col_str(jr, "steps_state")).unwrap_or(json!([]));
+        jobs.push(json!({
+            "id": db::col_str(jr, "id"), "job_key": db::col_str(jr, "job_key"), "job_name": db::col_str(jr, "job_name"),
+            "status": st, "started_at": db::col_str(jr, "started_at"), "finished_at": db::col_str(jr, "finished_at"),
+            "steps_state": steps_state
+        }));
+    }
+    let status = if running { "running" } else if failed { "failed" } else if canceled { "canceled" } else if jobs.is_empty() { "queued" } else { "succeeded" };
+    json!({
+        "id": id, "pipeline_id": db::col_str(r, "pipeline_id"), "pipeline_name": db::col_str(r, "pipeline_name_snap"),
+        "project_id": db::col_str(r, "project_id"), "project_name": db::col_str(r, "project_name_snap"),
+        "branch": db::col_str(r, "branch"), "status": status, "trigger_by": db::col_str(r, "trigger_by"),
+        "created_at": db::col_str(r, "created_at"), "started_at": db::col_str(r, "started_at"), "finished_at": db::col_str(r, "finished_at"),
+        "job_count": jobs.len(), "jobs": jobs
+    })
+}
+
+async fn list_runs(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    let project_id = q.get("project_id").cloned().unwrap_or_default();
+    let limit: i64 = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
+    let rows = if project_id.is_empty() {
+        sqlx::query("SELECT * FROM workflow_run WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2").bind(&auth.tenant_id).bind(limit).fetch_all(&s.db).await?
+    } else {
+        sqlx::query("SELECT * FROM workflow_run WHERE tenant_id = $1 AND project_id = $2 ORDER BY created_at DESC LIMIT $3").bind(&auth.tenant_id).bind(&project_id).bind(limit).fetch_all(&s.db).await?
+    };
+    let mut out = Vec::new();
+    for r in &rows { out.push(run_with_jobs(&s, r).await); }
+    Ok(Json(Value::Array(out)))
+}
+
+async fn get_run(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let r = sqlx::query("SELECT * FROM workflow_run WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id)
+        .fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("运行记录不存在"))?;
+    Ok(Json(run_with_jobs(&s, &r).await))
+}
+
 const BLD_COLS: &[&str] = &["id", "pipeline_id", "project_id", "commit_sha", "branch", "status", "trigger_by", "workdir", "started_at", "finished_at"];
 
 async fn list_builds(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
@@ -580,6 +672,9 @@ async fn list_builds(State(s): State<Arc<AppState>>, auth: Auth, Query(q): Query
         arr[i]["pipeline_name"] = json!(db::col_str(r, "pipeline_name"));
         arr[i]["project_name"] = json!(db::col_str(r, "project_name"));
         arr[i]["target_kind"] = json!(db::col_str(r, "target_kind"));
+        arr[i]["job_name"] = json!(db::col_str(r, "job_name"));
+        arr[i]["job_key"] = json!(db::col_str(r, "job_key"));
+        arr[i]["run_id"] = json!(db::col_str(r, "run_id"));
     }
     Ok(Json(Value::Array(arr)))
 }
@@ -591,6 +686,9 @@ async fn get_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
     b["pipeline_name"] = json!(db::col_str(&row, "pipeline_name"));
     b["project_name"] = json!(db::col_str(&row, "project_name"));
     b["target_kind"] = json!(db::col_str(&row, "target_kind"));
+    b["job_name"] = json!(db::col_str(&row, "job_name"));
+    b["job_key"] = json!(db::col_str(&row, "job_key"));
+    b["run_id"] = json!(db::col_str(&row, "run_id"));
     b["target_server"] = json!(db::col_str(&row, "target_server"));
     b["triggerBy"] = b.get("trigger_by").cloned().unwrap_or(Value::Null);
     b["startedAt"] = b.get("started_at").cloned().unwrap_or(Value::Null);
@@ -1356,29 +1454,42 @@ async fn sync_project_workflows(State(s): State<Arc<AppState>>, auth: Auth, Path
     let branch = req.branch.clone().filter(|b| !b.is_empty()).unwrap_or_else(|| db::col_str(&row, "default_branch"));
     let files = scan_project_workflow_files(&s, &auth.tenant_id, &id, &branch).await?;
     let mut created = Vec::new();
+    let mut skipped = Vec::new();
     for (path, content) in files {
-        let spec = match crate::workflow::yaml_to_spec(&content) {
+        let jobs = match crate::workflow::yaml_to_workflow_jobs(&content) {
             Ok(v) => v,
-            Err(e) => { tracing::warn!("忽略仓库工作流 {path}: {e}"); continue; }
+            Err(e) => { tracing::warn!("忽略仓库工作流 {path}: {e}"); skipped.push(json!({ "path": path, "reason": e })); continue; }
         };
-        let steps = spec.get("steps").cloned().unwrap_or(json!([]));
-        if serde_json::from_value::<Vec<Step>>(steps.clone()).map(|v| v.is_empty()).unwrap_or(true) { continue; }
+        if jobs.is_empty() { continue; }
         let exists = sqlx::query("SELECT id FROM pipeline WHERE project_id = $1 AND repo_workflow_path = $2 AND tenant_id = $3")
             .bind(&id).bind(&path).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
         if exists.is_some() { continue; }
-        let name = spec.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&path).to_string();
+        let name = crate::workflow::yaml_workflow_name(&content)
+            .or_else(|| jobs.first().map(|j| j.name.clone())).filter(|s| !s.is_empty()).unwrap_or_else(|| path.clone());
+        // 流水线行上的字段用于展示/兜底，实际每次触发按仓库 YAML 的 jobs 执行
+        let first = &jobs[0];
+        let mut tk = first.target.trim().to_lowercase();
+        let mut ts = String::new();
+        if !first.server.trim().is_empty() {
+            if let Some(sr) = sqlx::query("SELECT id FROM server WHERE tenant_id = $1 AND (id = $2 OR name = $2) LIMIT 1")
+                .bind(&auth.tenant_id).bind(first.server.trim()).fetch_optional(&s.db).await? { ts = db::col_str(&sr, "id"); }
+            if tk.is_empty() { tk = "ssh".into(); }
+        }
+        if !["local", "docker", "ssh"].contains(&tk.as_str()) || tk.is_empty() { tk = "local".into(); ts.clear(); }
+        if tk == "ssh" && ts.is_empty() { tk = "local".into(); }
         let pid = db::new_id();
-        sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path) VALUES ($1,$2,$3,$4,'manual','local','',$5,$6,$7,$8,1,$9,$10)")
+        sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path) VALUES ($1,$2,$3,$4,'manual',$5,$6,$7,$8,$9,$10,1,$11,$12)")
             .bind(&pid).bind(&auth.tenant_id).bind(&id).bind(&name)
-            .bind(steps.to_string())
-            .bind(spec.get("toolchain").cloned().unwrap_or(json!({})).to_string())
-            .bind(spec.get("env").cloned().unwrap_or(json!({})).to_string())
-            .bind(spec.get("artifacts").cloned().unwrap_or(json!([])).to_string())
+            .bind(&tk).bind(&ts)
+            .bind(Value::Array(first.steps.clone()).to_string())
+            .bind(first.toolchain.to_string())
+            .bind(first.env.to_string())
+            .bind(first.artifacts.to_string())
             .bind(db::now_ts()).bind(&path).execute(&s.db).await?;
         db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.sync", "pipeline", &pid, "ok", &path).await;
-        created.push(json!({ "id": pid, "name": name, "path": path }));
+        created.push(json!({ "id": pid, "name": name, "path": path, "job_count": jobs.len() }));
     }
-    Ok(Json(json!({ "count": created.len(), "created": created })))
+    Ok(Json(json!({ "count": created.len(), "created": created, "skipped": skipped })))
 }
 
 // ─────────────── 服务器管理（SFTP / FTP 上传目标） ───────────────
