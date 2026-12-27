@@ -367,6 +367,26 @@ async function saveProjectModal() {
 }
 
 function openNewInProject(pr: any) { router.push(`/flow-editor?new=1&project_id=${pr.id}`) }
+const runningAll = ref(false)
+async function runAllProjectWorkflows(pr: any) {
+  const list = pipelines.value.filter((p: any) => p.project_id === pr.id && p.enabled !== false)
+  if (!list.length) return message.warning('该项目下没有已启用的工作流')
+  if (!await confirmDialog(dialog, { title: '执行全部工作流', content: `将按默认分支「${pr.default_branch || 'main'}」依次触发项目「${pr.name}」下 ${list.length} 条已启用工作流，确认继续？`, positiveText: `执行 ${list.length} 条`, negativeText: '取消' })) return
+  runningAll.value = true
+  const fail: string[] = []
+  let ok = 0
+  for (const p of list) {
+    try {
+      await api.post(`/pipelines/${p.id}/run`, { branch: pr.default_branch || 'main', params: {} })
+      ok++
+    } catch (e) { fail.push(`${p.name}：${errMsg(e)}`) }
+  }
+  runningAll.value = false
+  if (ok) message.success(`已触发 ${ok} 条工作流构建`)
+  if (fail.length) message.warning(`有 ${fail.length} 条触发失败：${fail.join('；')}`)
+  load(true)
+}
+
 async function syncProjectWorkflows(pr: any) {
   syncing.value = true
   try {
@@ -532,7 +552,8 @@ async function doRun() {
               </div>
             </div>
             <div class="kf-flex" style="gap:8px">
-              <n-button size="small" type="primary" @click="openNewInProject(selectedProject)">＋ 新建工作流</n-button>
+              <n-button size="small" type="primary" :loading="runningAll" @click="runAllProjectWorkflows(selectedProject)">▶ 执行全部工作流</n-button>
+              <n-button size="small" @click="openNewInProject(selectedProject)">＋ 新建工作流</n-button>
               <n-button size="small" :loading="syncing" @click="syncProjectWorkflows(selectedProject)">同步仓库工作流</n-button>
               <n-button size="small" @click="openProjectModal(selectedProject)">编辑项目</n-button>
             </div>
