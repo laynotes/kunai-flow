@@ -36,6 +36,24 @@ const installsByTool = computed(() => {
   return m
 })
 
+const servers = ref<any[]>([])
+const serverInstalls = ref<Record<string, any[]>>({})
+const serverProbeLoading = ref<Record<string, boolean>>({})
+const serverProbeError = ref<Record<string, string>>({})
+const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ssh'))
+const allToolMeta = computed(() => [...TOOL_META, ...customTypes.value.map((ct: any) => ({ key: ct.key, label: ct.label, note: ct.key }))])
+function installsOf(srvId: string, tool: string) { return (serverInstalls.value[srvId] || []).filter((i: any) => i.tool === tool) }
+async function probeServer(srv: any) {
+  serverProbeLoading.value = { ...serverProbeLoading.value, [srv.id]: true }
+  serverProbeError.value = { ...serverProbeError.value, [srv.id]: '' }
+  try {
+    const r = await api.get(`/servers/${srv.id}/toolchains`)
+    serverInstalls.value = { ...serverInstalls.value, [srv.id]: r.installs || [] }
+  } catch (e) { serverProbeError.value = { ...serverProbeError.value, [srv.id]: errMsg(e) } }
+  finally { serverProbeLoading.value = { ...serverProbeLoading.value, [srv.id]: false } }
+}
+async function probeAllServers() { await Promise.all(sshServers.value.map(probeServer)) }
+
 const selected = reactive<Record<string, Record<string, string>>>({})
 for (const s of Object.values(stackPresets)) {
   selected[s.key] = {}
@@ -47,11 +65,12 @@ let autoSelected = false
 async function load() {
   loading.value = true
   try {
-    const [t, ct, c, p] = await Promise.all([api.get('/targets'), api.get('/toolchain-types'), api.get('/credentials'), api.get('/projects')])
+    const [t, ct, c, p, sv] = await Promise.all([api.get('/targets'), api.get('/toolchain-types'), api.get('/credentials'), api.get('/projects'), api.get('/servers')])
     installs.value = t.local_toolchains || []
     customTypes.value = ct || []
-    creds.value = c; projects.value = p
+    creds.value = c; projects.value = p; servers.value = sv || []
     if (!autoSelected) { autoSelected = true; autoPickDefaults() }
+    probeAllServers()
   } catch (e) { message.error(errMsg(e)) } finally { loading.value = false }
 }
 function autoPickDefaults() {
@@ -189,6 +208,33 @@ onMounted(load)
     </n-card>
 
     <n-card size="small" style="margin-bottom:14px">
+      <template #header><div class="kf-flex"><b>服务器工具链（SSH 探测）</b><n-tag size="tiny" :bordered="false" type="info">在已添加的 SSH 服务器上探测</n-tag></div></template>
+      <template #header-extra><n-button size="tiny" text type="primary" @click="probeAllServers">全部重新探测</n-button></template>
+      <div v-if="!sshServers.length" class="kf-muted">还没有 SSH / SFTP 服务器，可到「服务器管理」添加。</div>
+      <div v-for="srv in sshServers" :key="srv.id" class="srv-block">
+        <div class="kf-flex" style="justify-content:space-between">
+          <div><b>{{ srv.name }}</b> <span class="kf-muted kf-mono">{{ srv.host }}:{{ srv.port }}</span></div>
+          <n-button size="tiny" text type="primary" :loading="serverProbeLoading[srv.id]" @click="probeServer(srv)">重新探测</n-button>
+        </div>
+        <div v-if="serverProbeLoading[srv.id] && !serverInstalls[srv.id]" class="kf-muted" style="margin-top:6px">探测中…</div>
+        <div v-else-if="serverProbeError[srv.id]" class="kf-muted" style="color:#dc2626;margin-top:6px">{{ serverProbeError[srv.id] }}</div>
+        <div v-else class="tc-grid" style="margin-top:6px">
+          <div v-for="t in allToolMeta" :key="t.key" class="tc-row">
+            <div class="tc-label"><b>{{ t.label }}</b><span class="kf-muted">{{ t.key }}</span></div>
+            <div class="tc-list">
+              <div v-for="inst in installsOf(srv.id, t.key)" :key="inst.path + inst.version" class="tc-item">
+                <n-tag size="small" :bordered="false" type="info">{{ inst.version }}</n-tag>
+                <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+              </div>
+              <div v-if="!installsOf(srv.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到</div>
+            </div>
+            <div></div>
+          </div>
+        </div>
+      </div>
+    </n-card>
+
+    <n-card size="small" style="margin-bottom:14px">
       <template #header><div class="kf-flex"><b>自定义插件类型</b><n-tag size="tiny" :bordered="false" type="info">任意命令行工具</n-tag></div></template>
       <template #header-extra><n-button size="tiny" type="primary" @click="openAddType">+ 新增插件类型</n-button></template>
       <div v-if="!customTypes.length" class="kf-muted">还没有自定义插件类型。新增后可在工作流「工具链版本」中按版本要求校验（如 python、pnpm、gradle）。</div>
@@ -317,4 +363,6 @@ onMounted(load)
 .tc-item { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .tc-path { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .tc-add-form { display: flex; gap: 6px; align-items: center; }
+.srv-block { padding: 8px 0; border-top: 1px dashed #eef2f7; }
+.srv-block:first-of-type { border-top: none; }
 </style>

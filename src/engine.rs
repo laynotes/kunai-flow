@@ -373,6 +373,10 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
             if !ok { errs.push(format!("插件 {key} 版本要求 {want}，未找到匹配安装")); }
         }
     } else {
+        let remote_installs: Vec<crate::toolchain::Install> = if target == "ssh" {
+            let sid = ctx.target_server.clone().unwrap_or_default();
+            if sid.is_empty() { Vec::new() } else { crate::toolchain::detect_remote_installs(&ctx.state, &ctx.tenant_id, &sid).await.unwrap_or_default() }
+        } else { Vec::new() };
         for (label, cmd, want, kind) in [
             ("JDK", "java -version", jdk, "jdk"),
             ("Node", "node -v", node, "node"),
@@ -381,7 +385,16 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
             ("Go", "go version", go, "go"),
         ] {
             let Some(w) = want else { continue; };
-            let (_code, out) = if target == "ssh" { ctx.run_ssh_output(cmd).await? } else { ctx.run_remote_output(cmd, false).await? };
+            let mut cmd = cmd.to_string();
+            if target == "ssh" {
+                let tool = if kind == "jdk" { "java" } else { kind };
+                if let Some(inst) = remote_installs.iter().find(|i| i.tool == tool && crate::toolchain::version_matches(tool, w, &i.version)) {
+                    if let Some(dir) = Path::new(&inst.path).parent() {
+                        cmd = format!("PATH={}:\"$PATH\" {}", crate::ssh::quote(&dir.display().to_string()), cmd);
+                    }
+                }
+            }
+            let (_code, out) = if target == "ssh" { ctx.run_ssh_output(&cmd).await? } else { ctx.run_remote_output(&cmd, false).await? };
             let first = out.lines().next().unwrap_or("").trim_end();
             let got = if kind == "maven" { parse_maven_minor(first) } else { parse_major_of_version_line(first, kind) };
             let ok = if kind == "rust" {
@@ -394,6 +407,13 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
             };
             ctx.log("stdout", &format!("remote preflight {label} want={w} raw={}", first)).await;
             if !ok { errs.push(format!("远端 {label} 版本要求 {w}，实际未满足（探测到：{}）", if first.is_empty() { "未安装" } else { first })); }
+        }
+        if target == "ssh" {
+            for (key, want) in &custom_wants {
+                let ok = remote_installs.iter().any(|i| i.tool == *key && crate::toolchain::version_matches(key, want, &i.version));
+                ctx.log("stdout", &format!("remote preflight 插件 {key} want={want} ok={ok}")).await;
+                if !ok { errs.push(format!("远端插件 {key} 版本要求 {want}，未找到匹配安装")); }
+            }
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs.join("；")) }

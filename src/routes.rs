@@ -39,6 +39,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/servers", get(list_servers).post(create_server))
         .route("/api/servers/{id}", put(update_server).delete(delete_server))
         .route("/api/servers/{id}/test", post(test_server))
+        .route("/api/servers/{id}/toolchains", get(server_toolchains))
         .route("/api/workflows/dry-run", post(workflow_dry_run))
         .route("/api/builds/{id}/approval", post(decide_step_approval))
         .route("/api/approvals/pending", get(pending_approvals))
@@ -1457,6 +1458,16 @@ async fn delete_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Pat
     if r.rows_affected() == 0 { return Err(AppError::not_found("服务器不存在")); }
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "server.delete", "server", &id, "ok", "").await;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn server_toolchains(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require("member")?;
+    let row = sqlx::query("SELECT protocol FROM server WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id)
+        .fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("服务器不存在"))?;
+    let protocol = db::col_str(&row, "protocol");
+    if protocol != "sftp" && protocol != "ssh" { return Err(AppError::bad("仅 SSH / SFTP 服务器支持插件探测")); }
+    let list = crate::toolchain::detect_remote_installs(&s, &auth.tenant_id, &id).await.map_err(AppError::bad)?;
+    Ok(Json(json!({ "installs": list })))
 }
 
 async fn test_server(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {

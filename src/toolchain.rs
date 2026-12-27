@@ -93,29 +93,32 @@ pub async fn probe_bin(bin: &Path, tool: &str) -> Option<(String, String)> {
     let out = Command::new(bin).args(args).output().await.ok()?;
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let version = match tool {
+    let version = version_from_raw(tool, first)?;
+    Some((version, first.to_string()))
+}
+
+pub fn version_from_raw(tool: &str, first: &str) -> Option<String> {
+    match tool {
         "java" => {
             let q = first.split('"').nth(1)?;
-            if let Some(r) = q.strip_prefix("1.") { r.split('.').next()?.to_string() } else { q.split('.').next()?.to_string() }
+            if let Some(r) = q.strip_prefix("1.") { r.split('.').next().map(|s| s.to_string()) } else { q.split('.').next().map(|s| s.to_string()) }
         }
-        "node" => first.trim_start_matches('v').split('.').next()?.to_string(),
+        "node" => first.trim_start_matches('v').split('.').next().map(|s| s.to_string()),
         "maven" => {
             let mut it = first.split_whitespace();
             let mut ver = String::new();
             while let Some(w) = it.next() {
                 if w == "Maven" { if let Some(v) = it.next() { ver = v.split('.').take(2).collect::<Vec<_>>().join("."); } break; }
             }
-            if ver.is_empty() { return None; }
-            ver
+            if ver.is_empty() { None } else { Some(ver) }
         }
-        "rust" => first.strip_prefix("rustc ").unwrap_or(first).split_whitespace().next()?.to_string(),
-        "go" => first.split_whitespace().find_map(|t| t.strip_prefix("go").filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).map(|v| v.to_string()))?,
-        _ => return None,
-    };
-    Some((version, first.to_string()))
+        "rust" => first.strip_prefix("rustc ").unwrap_or(first).split_whitespace().next().map(|s| s.to_string()),
+        "go" => first.split_whitespace().find_map(|t| t.strip_prefix("go").filter(|v| v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).map(|v| v.to_string())),
+        _ => None,
+    }
 }
 
-fn extract_version_token(line: &str) -> Option<String> {
+pub fn extract_version_token(line: &str) -> Option<String> {
     for tok in line.split_whitespace() {
         let Some(i) = tok.find(|c: char| c.is_ascii_digit()) else { continue };
         let mut out = String::new();
@@ -195,6 +198,58 @@ pub async fn detect_installs(state: &Arc<AppState>, tenant_id: &str) -> Vec<Inst
         }
     }
     out
+}
+
+
+/// 通过 SSH 在已添加的服务器上探测工具链版本（内置工具 + 自定义插件类型）
+pub async fn detect_remote_installs(state: &Arc<AppState>, tenant_id: &str, server_id: &str) -> Result<Vec<Install>, String> {
+    let custom_types = load_custom_types(state, tenant_id).await;
+    let mut script = String::from(
+"probe() {
+ tool=\"$1\"; shift
+ for p in \"$@\"; do
+  [ -x \"$p\" ] || continue
+  case \"$tool\" in
+   java) v=$(\"$p\" -version 2>&1 | head -n 1);;
+   node) v=$(\"$p\" -v 2>&1 | head -n 1);;
+   maven) v=$(\"$p\" -version 2>&1 | head -n 1);;
+   rust) v=$(\"$p\" --version 2>&1 | head -n 1);;
+   go) v=$(\"$p\" version 2>&1 | head -n 1);;
+  esac
+  printf 'CAND|%s|%s|%s\\n' \"$tool\" \"$p\" \"$v\"
+ done
+}
+probe java /usr/lib/jvm/*/bin/java $HOME/.sdkman/candidates/java/*/bin/java /opt/*jdk*/bin/java
+j=$(command -v java 2>/dev/null || true); [ -n \"$j\" ] && probe java \"$j\"
+probe node $HOME/.nvm/versions/node/*/bin/node /usr/local/n/versions/node/*/bin/node /opt/node*/bin/node /usr/local/bin/node
+j=$(command -v node 2>/dev/null || true); [ -n \"$j\" ] && probe node \"$j\"
+probe maven $HOME/.sdkman/candidates/maven/*/bin/mvn /opt/apache-maven-*/bin/mvn /usr/share/maven/bin/mvn /usr/local/bin/mvn
+j=$(command -v mvn 2>/dev/null || true); [ -n \"$j\" ] && probe maven \"$j\"
+probe rust $HOME/.rustup/toolchains/*/bin/rustc $HOME/.cargo/bin/rustc /usr/bin/rustc
+j=$(command -v rustc 2>/dev/null || true); [ -n \"$j\" ] && probe rust \"$j\"
+probe go /usr/local/go/bin/go /usr/local/go*/bin/go $HOME/sdk/go*/bin/go /usr/bin/go
+j=$(command -v go 2>/dev/null || true); [ -n \"$j\" ] && probe go \"$j\"
+");
+    for ct in &custom_types {
+        let bin = crate::ssh::quote(&ct.bin);
+        let args = ct.version_args.split_whitespace().map(|a| crate::ssh::quote(a)).collect::<Vec<_>>().join(" ");
+        script.push_str(&format!("c=$(command -v {bin} 2>/dev/null || true); if [ -n \"$c\" ]; then v=$(\"$c\" {args} 2>&1 | head -n 1); printf 'CAND|%s|%s|%s\\n' {} \"$c\" \"$v\"; fi\n", crate::ssh::quote(&ct.key)));
+    }
+    let (code, out) = crate::ssh::exec_output(state, tenant_id, server_id, &script, 60).await?;
+    if code != 0 && out.trim().is_empty() { return Err(format!("服务器探测失败: {}", out.chars().take(300).collect::<String>())); }
+    let mut list = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in out.lines() {
+        let Some(rest) = line.trim().strip_prefix("CAND|") else { continue };
+        let mut parts = rest.splitn(3, '|');
+        let (Some(tool), Some(path), Some(raw)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let raw = raw.trim();
+        if raw.is_empty() { continue; }
+        let Some(version) = version_from_raw(tool, raw).or_else(|| extract_version_token(raw)) else { continue };
+        if !seen.insert(format!("{}:{}", tool, version)) { continue; }
+        list.push(Install { tool: tool.to_string(), version, raw: raw.to_string(), path: path.to_string(), source: "auto".into(), default: false, id: None });
+    }
+    Ok(list)
 }
 
 #[cfg(test)]
