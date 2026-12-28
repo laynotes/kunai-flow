@@ -51,6 +51,7 @@ struct BCtx {
     workdir: String,
     env: BTreeMap<String, String>,
     params: BTreeMap<String, String>,
+    branch: String,
     cancel: Arc<AtomicBool>,
     target_kind: String,
     target_server: Option<String>,
@@ -75,7 +76,8 @@ impl BCtx {
     fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
 
     fn substitute(&self, s: &str) -> String {
-        let mut out = s.to_string();
+        // 先展开 GitHub 风格表达式：${{ inputs.X }} / ${{ params.X }} / ${{ env.X }}（其中 inputs.BRANCH 取构建分支）
+        let mut out = expand_expressions(s, &self.params, &self.env, &self.branch);
         for (k, v) in &self.params {
             out = out.replace(&format!("${{{k}}}"), &shell_quote(v));
             out = out.replace(&format!("{{{{{k}}}}}"), v);
@@ -124,7 +126,7 @@ impl BCtx {
         let sid = self.target_server.clone().ok_or("SSH 执行需要在工作流里指定服务器")?;
         let conn = crate::ssh::load_server(&self.state, &self.tenant_id, &sid).await?;
         let ap = crate::ssh::make_askpass(&self.state, &conn)?;
-        let remote_script = format!("cd {} && {}", crate::ssh::quote(&self.workdir), cmd);
+        let remote_script = format!("{}cd {} && {}", remote_env_prelude(&self.env), crate::ssh::quote(&self.workdir), cmd);
         let script = crate::ssh::ssh_cmd(&ap.dir, &conn, &remote_script);
         let mut env = self.env.clone();
         env.extend(ap.env.clone());
@@ -136,7 +138,9 @@ impl BCtx {
 
     async fn run_ssh_output(&self, cmd: &str) -> Result<(i64, String), String> {
         let sid = self.target_server.clone().ok_or("SSH 执行需要在工作流里指定服务器")?;
-        let (code, out) = crate::ssh::exec_output(&self.state, &self.tenant_id, &sid, cmd, 180).await?;
+        // 带上 preflight 已选定的远端 PATH / JAVA_HOME（例如 mvn -version 需要 JAVA_HOME 才能运行）
+        let full = format!("{}{}", remote_env_prelude(&self.env), cmd);
+        let (code, out) = crate::ssh::exec_output(&self.state, &self.tenant_id, &sid, &full, 180).await?;
         Ok((code as i64, out))
     }
 
@@ -164,6 +168,54 @@ fn redact_url_credentials(u: &str) -> String {
 
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
+fn is_env_key(k: &str) -> bool {
+    let mut cs = k.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 解析 `${{ ... }}` 内的单个表达式（inputs.X / params.X / env.X / vars.X），未声明返回 None（保持原文）
+fn resolve_expr(inner: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> Option<String> {
+    let e = inner.trim();
+    let (ns, key) = e.split_once('.')?;
+    let key = key.trim();
+    let key = key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(key);
+    let key = key.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(key);
+    match ns.trim() {
+        "inputs" | "params" => {
+            if let Some(v) = params.get(key).or_else(|| env.get(key)) { return Some(v.clone()); }
+            if key.eq_ignore_ascii_case("branch") && !branch.is_empty() { return Some(branch.to_string()); }
+            None
+        }
+        "env" => env.get(key).cloned(),
+        // 凭据已在 run_build 中解密并放进 env，secrets.KEY 与 env.KEY 同源
+        "secrets" => env.get(key).cloned(),
+        "vars" => params.get(key).or_else(|| env.get(key)).cloned(),
+        _ => None,
+    }
+}
+
+/// 展开命令里的 ${{ inputs.X }} / ${{ params.X }} / ${{ env.X }} / ${{ secrets.X }} 表达式
+/// 未命中的表达式按 GitHub Actions 语义展开为空串（避免 `${{ ... }}` 留给 shell 触发 bad substitution）
+fn expand_expressions(s: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> String {
+    if !s.contains("${{") { return s.to_string(); }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("${{") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 3..];
+        if let Some(j) = after.find("}}") {
+            let inner = &after[..j];
+            if let Some(v) = resolve_expr(inner, params, env, branch) { out.push_str(&v); }
+            rest = &after[j + 2..];
+        } else {
+            out.push_str(&rest[i..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 // 登录 shell（bash -lc）会重读 profile 覆盖 PATH/JAVA_HOME，用前置导出保证工具链选择生效
 fn with_env_prelude(script: &str, env: &BTreeMap<String, String>) -> String {
     let mut pre = String::new();
@@ -176,13 +228,27 @@ fn with_env_prelude(script: &str, env: &BTreeMap<String, String>) -> String {
     if pre.is_empty() { script.to_string() } else { format!("{pre}{script}") }
 }
 
+// SSH 目标上的工具链选择：把 preflight 选中的远端 PATH / JAVA_HOME 写进远端命令前缀；
+// 同时导出流水线环境变量与手动触发参数（self.env 已包含 params），使远端步骤也能读到 env / inputs
+fn remote_env_prelude(env: &BTreeMap<String, String>) -> String {
+    let mut pre = String::new();
+    if let Some(bin) = env.get("KF_TOOLCHAIN_BIN").filter(|s| !s.is_empty()) {
+        pre.push_str(&format!("export PATH={}:\"$PATH\"; ", crate::ssh::quote(bin)));
+    }
+    for (k, v) in env {
+        if !is_env_key(k) || k == "PATH" || k == "KF_TOOLCHAIN_BIN" { continue; }
+        pre.push_str(&format!("export {}={}; ", k, crate::ssh::quote(v)));
+    }
+    pre
+}
+
 async fn run_streaming_local(
     state: &Arc<AppState>, tenant_id: &str, build_id: &str, seq: &Arc<AtomicI64>, secrets: &[String],
     step_name: &str,
     workdir: &str, script: &str, env: &BTreeMap<String, String>, timeout_secs: u64, cancel: &Arc<AtomicBool>,
 ) -> Result<i32, String> {
     let script = with_env_prelude(script, env);
-    let mut child = Command::new("bash").arg("-lc").arg(&script)
+    let mut child = Command::new(crate::shell::bash()).arg("-lc").arg(&script)
         .current_dir(workdir).envs(env.clone())
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true)
         .spawn().map_err(|e| format!("启动进程失败: {e}"))?;
@@ -293,7 +359,7 @@ async fn probe_toolchain_versions_local(workdir: &str, env: &BTreeMap<String, St
     let script = "echo JAVA_VER=$(java -version 2>&1 | head -n 1); echo NODE_VER=$(node -v 2>/dev/null); echo MVN_VER=$(mvn -version 2>/dev/null | head -n 1); echo RUST_VER=$(rustc --version 2>/dev/null | head -n 1); echo GO_VER=$(go version 2>/dev/null | head -n 1); echo JAVA_HOME_VAL=${JAVA_HOME:-}";
     let mut map = HashMap::new();
     let script = with_env_prelude(script, env);
-    if let Ok(out) = Command::new("bash").arg("-lc").arg(&script).current_dir(workdir).envs(env.clone()).output().await {
+    if let Ok(out) = Command::new(crate::shell::bash()).arg("-lc").arg(&script).current_dir(workdir).envs(env.clone()).output().await {
         for l in String::from_utf8_lossy(&out.stdout).lines() {
             if let Some((k, v)) = l.split_once('=') { map.insert(k.to_string(), v.trim().to_string()); }
         }
@@ -394,6 +460,12 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
                 if let Some(inst) = remote_installs.iter().find(|i| i.tool == tool && crate::toolchain::version_matches(tool, w, &i.version)) {
                     if let Some(dir) = Path::new(&inst.path).parent() {
                         cmd = format!("PATH={}:\"$PATH\" {}", crate::ssh::quote(&dir.display().to_string()), cmd);
+                        // 命中后把该远端工具链注入后续 SSH 步骤（run_ssh 会写进远端命令前缀）
+                        if kind == "jdk" {
+                            if let Some(home) = dir.parent() { ctx.env.insert("JAVA_HOME".into(), home.display().to_string()); }
+                        }
+                        let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+                        ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { dir.display().to_string() } else { format!("{}:{}", dir.display(), cur) });
                     }
                 }
             }
@@ -625,7 +697,9 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let start_seq: i64 = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM build_log WHERE build_id = $1").bind(&build_id).fetch_one(&state.db).await.map(|r| db::col_i64(&r, "max_seq")).unwrap_or(0);
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: build_id.clone(), seq: Arc::new(AtomicI64::new(start_seq)), secrets: Arc::new(secrets),
-        workdir: get_s("workdir"), local_workdir: get_s("workdir"), env, params: params.clone(), cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
+        workdir: get_s("workdir"), local_workdir: get_s("workdir"), env, params: params.clone(),
+        branch: { let b = get_s("branch"); if b.is_empty() { get_s("default_branch") } else { b } },
+        cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
         step_name: String::new(),
     };
 
@@ -1006,7 +1080,7 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
         "ui_test" => run_playwright_test(ctx, step).await,
         "upload" => {
             let sid = step.server_id.clone().ok_or("upload 步骤缺少 server_id（请先在「服务器管理」添加服务器）")?;
-            let pat = step.local.clone().unwrap_or_default();
+            let pat = step.local.clone().unwrap_or_default().trim().to_string();
             let mut workdir = PathBuf::from(&ctx.workdir);
             if ctx.target_kind == "ssh" && !ctx.local_workdir.is_empty() {
                 let ssh_sid = ctx.target_server.clone().ok_or("SSH 执行缺少服务器")?;
@@ -1304,7 +1378,7 @@ async fn run_playwright_case(state: &Arc<AppState>, row: &sqlx::postgres::PgRow,
     std::fs::create_dir_all(&out_dir).ok();
     let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
     let cmd = with_env_prelude(&cmd, env);
-    let out = Command::new("bash").arg("-lc").arg(&cmd).current_dir(workdir).envs(env.clone())
+    let out = Command::new(crate::shell::bash()).arg("-lc").arg(&cmd).current_dir(workdir).envs(env.clone())
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output().await;
     match out {
         Ok(o) => {
@@ -1384,12 +1458,12 @@ async fn ensure_deploy_workdir(state: &Arc<AppState>, tenant_id: &str, workdir: 
         if let Ok(tok) = decrypt_credential(state, tenant_id, git_cred_id).await {
             if let Ok(ap) = crate::git_auth::make_askpass(&tok) { env = ap.env.clone(); guard = Some(ap); }
         }
-        let out = tokio::time::timeout(Duration::from_secs(180), Command::new("bash").arg("-lc").arg(&c).envs(&env).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前拉取代码超时".to_string())?.map_err(|e| e.to_string())?;
+        let out = tokio::time::timeout(Duration::from_secs(180), Command::new(crate::shell::bash()).arg("-lc").arg(&c).envs(&env).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前拉取代码超时".to_string())?.map_err(|e| e.to_string())?;
         drop(guard);
         if !out.status.success() { return Err(format!("部署前重新拉取代码失败: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())); }
     } else if !local_dir.is_empty() {
         let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(workdir));
-        let out = tokio::time::timeout(Duration::from_secs(120), Command::new("bash").arg("-lc").arg(&c).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前同步本地源码超时".to_string())?.map_err(|e| e.to_string())?;
+        let out = tokio::time::timeout(Duration::from_secs(120), Command::new(crate::shell::bash()).arg("-lc").arg(&c).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前同步本地源码超时".to_string())?.map_err(|e| e.to_string())?;
         if !out.status.success() { return Err(format!("部署前同步本地源码失败: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())); }
     } else {
         return Err("构建工作区已清理，且项目未配置源码地址，无法重新准备".into());
@@ -1421,6 +1495,7 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
         workdir: workdir.clone(), local_workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
+        branch: if branch.is_empty() { default_branch.clone() } else { branch.clone() },
         cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server, step_name: String::new(),
     };
 
@@ -1541,5 +1616,41 @@ pub async fn fire_alerts(state: &Arc<AppState>, tenant_id: &str, event: &str, pa
         let re = db::col_str(&r, "event");
         let matched = re == "*" || re == event || (re.ends_with('*') && event.starts_with(re.trim_end_matches('*')));
         if matched { let _ = deliver_alert(state, tenant_id, &r, event, payload).await; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_expressions_inputs_env_secrets_and_branch() {
+        let mut params = BTreeMap::new();
+        params.insert("ENV".into(), "prod".to_string());
+        params.insert("TAG".into(), "v1".to_string());
+        let mut env = BTreeMap::new();
+        env.insert("FOO".into(), "bar".to_string());
+        env.insert("TOKEN".into(), "s3cr3t".to_string());
+        let out = expand_expressions(
+            "echo ${{ inputs.ENV }} ${{inputs.TAG}} ${{ env.FOO }} ${{ secrets.TOKEN }} ${{ inputs.BRANCH }} ${{ unknown.X }}",
+            &params, &env, "main",
+        );
+        assert_eq!(out, "echo prod v1 bar s3cr3t main ");
+        assert!(!out.contains("${{"));
+    }
+
+    #[test]
+    fn remote_env_prelude_exports_pipeline_env() {
+        let mut env = BTreeMap::new();
+        env.insert("KF_TOOLCHAIN_BIN".into(), "/opt/jdk/bin".to_string());
+        env.insert("JAVA_HOME".into(), "/opt/jdk".to_string());
+        env.insert("ENV".into(), "prod".to_string());
+        env.insert("BAD KEY".into(), "x".to_string());
+        let pre = remote_env_prelude(&env);
+        assert!(pre.contains("export PATH='/opt/jdk/bin':\"$PATH\";"));
+        assert!(pre.contains("export JAVA_HOME='/opt/jdk';"));
+        assert!(pre.contains("export ENV='prod';"));
+        assert!(!pre.contains("BAD KEY"));
+        assert!(!pre.contains("KF_TOOLCHAIN_BIN="));
     }
 }

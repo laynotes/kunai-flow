@@ -24,6 +24,18 @@ interface JobModel {
   checkout?: boolean
 }
 
+interface InputModel {
+  key: string
+  label: string
+  type: 'text' | 'textarea' | 'number' | 'boolean' | 'choice'
+  widget: 'select' | 'radio'
+  optionsText: string
+  default: string
+  required: boolean
+  placeholder: string
+  help: string
+}
+
 interface NodeMeta {
   label: string
   group: '构建' | '测试' | '部署' | '门禁'
@@ -95,7 +107,24 @@ const form = reactive({
   artifacts: [] as string[],
   enabled: true,
   repo_workflow_path: '',
+  inputs: [] as InputModel[],
 })
+
+const inputTypeOptions = [
+  { label: '单行文本 (text)', value: 'text' },
+  { label: '多行文本 (textarea)', value: 'textarea' },
+  { label: '数字 (number)', value: 'number' },
+  { label: '布尔 (boolean)', value: 'boolean' },
+  { label: '单选 (choice)', value: 'choice' },
+]
+const inputsExprHint = '${{ inputs.KEY }}'
+const inputsCondHint = 'inputs.KEY'
+function inputChoiceOptions(inp: InputModel) {
+  return inp.optionsText.split('\n').map(s => s.trim()).filter(Boolean).map(o => ({ label: o, value: o }))
+}
+function addTriggerInput() {
+  form.inputs.push({ key: '', label: '', type: 'text', widget: 'select', optionsText: '', default: '', required: false, placeholder: '', help: '' })
+}
 const newArtifact = ref('')
 
 // 多 Job 泳道模型
@@ -545,7 +574,13 @@ function stepSummary(s: FlowStepModel): string {
 }
 
 // 变量快捷插入芯片（入参 / 环境变量与凭据 / 上游 Job）
-const inputVarChips = ['${{ inputs.BRANCH }}', '${{ inputs.ENV }}', '${{ inputs.TAG }}']
+const inputVarChips = computed(() => {
+  const declared = form.inputs.map(i => i.key.trim()).filter(Boolean)
+  const keys = ['BRANCH', ...declared, 'ENV', 'TAG']
+  return keys
+    .filter((k, i) => keys.findIndex(x => x.toLowerCase() === k.toLowerCase()) === i)
+    .map(k => `\${{ inputs.${k} }}`)
+})
 const envAndSecretChips = computed(() => {
   const fromForm = form.envRows
     .filter(r => r.key.trim())
@@ -605,6 +640,39 @@ const envObjFromForm = () => {
   return o
 }
 
+function inputsFromBackend(arr: any): InputModel[] {
+  if (!Array.isArray(arr)) return []
+  return arr.map((i: any) => ({
+    key: String(i.key || ''),
+    label: String(i.label || ''),
+    type: (['text', 'textarea', 'number', 'boolean', 'choice'].includes(i.type) ? i.type : 'text') as InputModel['type'],
+    widget: i.widget === 'radio' ? 'radio' : 'select',
+    optionsText: Array.isArray(i.options) ? i.options.join('\n') : String(i.options || ''),
+    default: i.default !== undefined && i.default !== null ? String(i.default) : '',
+    required: !!i.required,
+    placeholder: String(i.placeholder || ''),
+    help: String(i.help || ''),
+  }))
+}
+function inputsToBackend(list: InputModel[]) {
+  return list.filter(i => i.key.trim()).map(i => {
+    const o: any = {
+      key: i.key.trim(),
+      label: i.label.trim() || i.key.trim(),
+      type: i.type,
+      default: i.type === 'boolean' ? (String(i.default).toLowerCase() === 'true' ? 'true' : 'false') : i.default,
+      required: !!i.required,
+    }
+    if (i.placeholder.trim()) o.placeholder = i.placeholder.trim()
+    if (i.help.trim()) o.help = i.help.trim()
+    if (i.type === 'choice') {
+      o.widget = i.widget
+      o.options = i.optionsText.split('\n').map(s => s.trim()).filter(Boolean)
+    }
+    return o
+  })
+}
+
 function addArtifact() {
   const v = newArtifact.value.trim()
   if (!v) return
@@ -662,7 +730,7 @@ async function refreshYaml(forceGenerate = false) {
         steps: serializeJobSteps(j.steps),
         ...(j.checkout !== undefined ? { checkout: j.checkout } : {}),
       }))
-      const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs: payloadJobs })
+      const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs: payloadJobs, inputs: inputsToBackend(form.inputs) })
       yamlText.value = r.yaml
       yamlErrorList.value = []
       yamlEditor?.setValue(r.yaml)
@@ -676,6 +744,7 @@ async function refreshYaml(forceGenerate = false) {
       env: envObjFromForm(),
       artifacts: form.artifacts,
       target: single?.target || form.target,
+      inputs: inputsToBackend(form.inputs),
     })
     yamlText.value = r.yaml
     yamlErrorList.value = []
@@ -707,6 +776,7 @@ async function applyYaml(showTip = true): Promise<boolean> {
         artifacts: j.artifacts,
         checkout: j.checkout === true ? true : (j.checkout === false ? false : undefined),
       }))
+      form.inputs = inputsFromBackend(r.inputs)
       selectedJobId.value = jobs.value[0]?.id || ''
       selectedStepId.value = jobs.value[0]?.steps[0]?.id || ''
       mode.value = 'canvas'
@@ -746,6 +816,7 @@ async function applyYaml(showTip = true): Promise<boolean> {
         String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) }
       )
     }
+    if (Array.isArray(r.inputs)) form.inputs = inputsFromBackend(r.inputs)
     selectedJobId.value = jobs.value[0].id
     selectedStepId.value = jobs.value[0].steps[0]?.id || ''
     mode.value = 'canvas'
@@ -850,6 +921,11 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
   if (stageLayout.value.hasCycle) { message.error('检测到 Job 依赖闭环，请先在右侧检查器调整 needs'); return null }
   const multiPlan = jobs.value.length > 1
   if (!multiPlan && !(jobs.value[0]?.steps.length)) { message.warning('画布上至少需要一个步骤'); return null }
+  if (form.inputs.some(i => !i.key.trim())) {
+    message.warning('有触发参数未填写 KEY（参数名）')
+    inspectorTab.value = 'global'
+    return null
+  }
 
   saving.value = true
   try {
@@ -866,6 +942,7 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
       artifacts: form.artifacts,
       enabled: form.enabled !== false,
       repo_workflow_path: form.repo_workflow_path.trim(),
+      inputs: inputsToBackend(form.inputs),
     }
     if (multiPlan) {
       const serializedJobs = jobs.value.map((j, i) => ({
@@ -951,6 +1028,7 @@ function loadFromPipeline(p: any) {
   form.envRows = Object.entries(p.env || {}).map(([k, v]) =>
     String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) }
   )
+  form.inputs = inputsFromBackend(p.inputs)
 
   if (Array.isArray(p.jobs) && p.jobs.length > 0) {
     jobs.value = p.jobs.map((j: any, i: number) => ({
@@ -1622,6 +1700,39 @@ onBeforeUnmount(() => {
                 </div>
                 <n-button size="tiny" dashed block @click="form.envRows.push({ key: '', source: 'plain', value: '' })">+ 添加环境变量</n-button>
 
+                <div class="sec-title">触发参数 <span class="kf-muted">手动触发弹窗按此渲染表单</span></div>
+                <div v-if="!form.inputs.length" class="kf-muted" style="font-size:11px;margin-bottom:6px">
+                  暂无触发参数：手动触发弹窗仅提供「附加参数」。声明后可在步骤命令中用 {{ inputsExprHint }} 引用（if 条件同样支持 {{ inputsCondHint }}）
+                </div>
+                <div v-for="(inp, i) in form.inputs" :key="i" class="ti-card">
+                  <div class="ti-row">
+                    <n-input v-model:value="inp.key" size="tiny" class="kf-mono" placeholder="KEY（如 ENV）" />
+                    <n-input v-model:value="inp.label" size="tiny" placeholder="显示名称（如 部署环境）" />
+                    <n-button size="tiny" text type="error" @click="form.inputs.splice(i, 1)">×</n-button>
+                  </div>
+                  <div class="ti-row">
+                    <n-select v-model:value="inp.type" size="tiny" :options="inputTypeOptions" />
+                    <n-select v-if="inp.type === 'choice'" v-model:value="inp.widget" size="tiny" :options="[{ label: '下拉选择', value: 'select' }, { label: '单选按钮', value: 'radio' }]" />
+                    <n-checkbox v-model:checked="inp.required" size="small">必填</n-checkbox>
+                  </div>
+                  <n-input
+                    v-if="inp.type === 'choice'"
+                    v-model:value="inp.optionsText"
+                    type="textarea"
+                    size="tiny"
+                    :autosize="{ minRows: 2, maxRows: 5 }"
+                    placeholder="选项，每行一个（如 test / prod）"
+                    class="kf-mono"
+                  />
+                  <div class="ti-row">
+                    <n-select v-if="inp.type === 'choice'" v-model:value="inp.default" size="tiny" clearable placeholder="默认值（可不填）" :options="inputChoiceOptions(inp)" />
+                    <n-select v-else-if="inp.type === 'boolean'" v-model:value="inp.default" size="tiny" :options="[{ label: '默认 false', value: 'false' }, { label: '默认 true', value: 'true' }]" />
+                    <n-input v-else v-model:value="inp.default" size="tiny" placeholder="默认值（可不填）" />
+                  </div>
+                  <n-input v-model:value="inp.help" size="tiny" placeholder="字段说明 / 提示（可选）" />
+                </div>
+                <n-button size="tiny" dashed block @click="addTriggerInput">+ 添加触发参数</n-button>
+
                 <div class="sec-title">制品归档路径</div>
                 <div class="kf-flex" style="margin-bottom:6px">
                   <n-input v-model:value="newArtifact" size="tiny" class="kf-mono" placeholder="如 dist/*.tar.gz" @keyup.enter="addArtifact" />
@@ -1745,7 +1856,7 @@ onBeforeUnmount(() => {
       :pipeline-name="form.name"
       :project-id="form.project_id"
       :default-branch="form.default_branch"
-      @started="(runId: string) => router.push('/runs/' + runId)"
+      @triggered="(r: any) => r.run_id ? router.push('/runs/' + r.run_id) : router.push('/builds?id=' + r.build_id)"
     />
   </div>
 </template>
@@ -1895,6 +2006,10 @@ onBeforeUnmount(() => {
 .tc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
 .tc-item label { display: block; font-size: 11px; color: var(--kf-muted, #64748b); margin-bottom: 3px; }
 .env-row { display: grid; grid-template-columns: 1fr 72px 1fr 22px; gap: 5px; align-items: center; margin-bottom: 6px; }
+.ti-card { border: 1px solid var(--kf-border, #e2e8f0); border-radius: 6px; padding: 6px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 5px; background: var(--kf-surface-soft, #f8fafc); }
+.ti-row { display: flex; gap: 5px; align-items: center; }
+.ti-row > .n-input, .ti-row > .n-select { flex: 1 1 0; min-width: 0; }
+.ti-row > .n-checkbox, .ti-row > .n-button { flex: none; }
 
 /* YAML 模式 */
 .yaml-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #0f172a; }

@@ -18,6 +18,10 @@ impl Config {
     pub fn from_env() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         let data_dir = PathBuf::from(std::env::var("KUNAIFLOW_DATA_DIR").unwrap_or_else(|_| format!("{home}/.kunai-flow")));
+        // 相对路径会让后续 workdir 相对不同 cwd 解析（如 git clone 用 current_dir=data_dir 导致嵌套目录），统一转绝对路径
+        let data_dir = if data_dir.is_absolute() { data_dir } else {
+            std::env::current_dir().map(|cwd| cwd.join(&data_dir)).unwrap_or(data_dir)
+        };
         std::fs::create_dir_all(&data_dir).ok();
         let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5432/kunaiflow".to_string());
         let mcp_bin = std::env::var("KUNTERMINAL_MCP_BIN").unwrap_or_else(|_| {

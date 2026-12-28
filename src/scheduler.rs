@@ -40,14 +40,16 @@ async fn json_to_yaml(auth: Auth, Json(body): Json<Value>) -> ApiResult<Json<Val
 
 async fn yaml_to_jobs(Json(body): Json<YamlIn>) -> ApiResult<Json<Value>> {
     let jobs = workflow::yaml_to_workflow_jobs(&body.yaml).map_err(AppError::bad)?;
-    Ok(Json(json!({ "jobs": jobs })))
+    let inputs = workflow::yaml_dispatch_inputs(&body.yaml);
+    Ok(Json(json!({ "jobs": jobs, "inputs": inputs })))
 }
 
 async fn jobs_to_yaml(auth: Auth, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
     let _ = auth;
     let jobs: Vec<Value> = body.get("jobs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
-    workflow::jobs_to_yaml(name, &jobs).map(|yaml| Json(json!({ "yaml": yaml }))).map_err(AppError::bad)
+    let inputs = workflow::validate_inputs(body.get("inputs").unwrap_or(&json!([]))).map_err(AppError::bad)?;
+    workflow::jobs_to_yaml(name, &jobs, &inputs).map(|yaml| Json(json!({ "yaml": yaml }))).map_err(AppError::bad)
 }
 
 fn normalize_cron(expr: &str) -> Result<(Schedule, String), String> {
@@ -146,7 +148,7 @@ async fn delete_job(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<S
 }
 
 async fn execute_script_async(state: Arc<AppState>, run_id: String, tenant_id: String, command: String) {
-    let res = tokio::time::timeout(Duration::from_secs(120), tokio::process::Command::new("bash").arg("-lc").arg(&command).output()).await;
+    let res = tokio::time::timeout(Duration::from_secs(120), tokio::process::Command::new(crate::shell::bash()).arg("-lc").arg(&command).output()).await;
     let (status, log) = match res {
         Ok(Ok(out)) => {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();

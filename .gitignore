@@ -7,3 +7,5 @@ web/dist/
 run.env
 secret.key
 data/
+.kunai-flow/
+.idea/

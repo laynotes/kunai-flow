@@ -45,7 +45,8 @@ pub async fn upload_files(
         for f in files {
             let name = PathBuf::from(f).file_name().unwrap_or_default().to_string_lossy().to_string();
             out.push(format!("SFTP 上传 {f} -> {remote_dir}/{name}"));
-            batch.push_str(&format!("put {} {}\n", q(f), q(&name)));
+            // Git Bash 的 sftp 不认反斜杠 Windows 路径，统一转正斜杠
+            batch.push_str(&format!("put {} {}\n", q(&crate::ssh::msys_path(f)), q(&name)));
         }
         batch.push_str("bye\n");
         let batch_file = tmp.join("batch.txt");
@@ -54,11 +55,11 @@ pub async fn upload_files(
         let target = format!("{username}@{host}");
         let o = tokio::time::timeout(std::time::Duration::from_secs(180), Command::new("sftp")
             .args(["-P", &port.to_string(), "-o", "StrictHostKeyChecking=accept-new",
-                "-o", &format!("UserKnownHostsFile={}", known.display()),
+                "-o", &format!("UserKnownHostsFile={}", crate::ssh::msys_path(&known.display().to_string())),
                 "-o", "ConnectTimeout=15", "-o", "BatchMode=no",
                 "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1",
-                "-b", &batch_file.display().to_string(), &target])
-            .env("SSH_ASKPASS", &askpass)
+                "-b", &crate::ssh::msys_path(&batch_file.display().to_string()), &target])
+            .env("SSH_ASKPASS", crate::ssh::msys_path(&askpass.display().to_string()))
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("KF_SSH_PASS", &password)
             .stdin(std::process::Stdio::null()).output()).await.map_err(|_| "SFTP 连接/上传超时".to_string())?.map_err(|e| e.to_string())?;

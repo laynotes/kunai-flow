@@ -38,7 +38,7 @@ pub fn make_askpass(state: &Arc<AppState>, conn: &ServerConn) -> Result<AskPass,
     std::fs::write(&askpass, "#!/bin/sh\nprintf '%s\\n' \"$KF_SSH_PASS\"\n").map_err(|e| e.to_string())?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).ok(); }
     let mut env = BTreeMap::new();
-    env.insert("SSH_ASKPASS".into(), askpass.display().to_string());
+    env.insert("SSH_ASKPASS".into(), msys_path(&askpass.display().to_string()));
     env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
     env.insert("KF_SSH_PASS".into(), conn.password.clone());
     Ok(AskPass { dir, env })
@@ -46,14 +46,21 @@ pub fn make_askpass(state: &Arc<AppState>, conn: &ServerConn) -> Result<AskPass,
 
 pub fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
+/// Windows 路径交给 Git Bash / MSYS 程序时统一用正斜杠：反斜杠路径在
+/// SSH_ASKPASS 等环境变量里会被再转义成双反斜杠，导致 ssh 找不到 askpass 脚本
+/// （ssh_askpass: exec(...\\askpass.sh): No such file or directory）。
+pub fn msys_path(p: &str) -> String {
+    if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() }
+}
+
 pub fn ssh_cmd(askpass_dir: &Path, conn: &ServerConn, remote_script: &str) -> String {
     let known = askpass_dir.join("known_hosts");
     format!("ssh -p {} -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={} -o ConnectTimeout=15 -o BatchMode=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1 {} {}",
-        conn.port, quote(&known.display().to_string()), quote(&format!("{}@{}", conn.username, conn.host)), quote(remote_script))
+        conn.port, quote(&msys_path(&known.display().to_string())), quote(&format!("{}@{}", conn.username, conn.host)), quote(remote_script))
 }
 
 async fn bash_output(script: String, env: BTreeMap<String, String>, timeout_secs: u64) -> Result<(i32, String), String> {
-    let fut = Command::new("bash").arg("-lc").arg(&script).envs(env).stdin(std::process::Stdio::null()).output();
+    let fut = Command::new(crate::shell::bash()).arg("-lc").arg(&script).envs(env).stdin(std::process::Stdio::null()).output();
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await.map_err(|_| "SSH 操作超时".to_string())?.map_err(|e| e.to_string())?;
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     Ok((out.status.code().unwrap_or(1), text))
@@ -70,12 +77,15 @@ pub async fn exec_output(state: &Arc<AppState>, tenant_id: &str, server_id: &str
 pub async fn sync_dir(state: &Arc<AppState>, tenant_id: &str, server_id: &str, local_dir: &str, remote_dir: &str, to_remote: bool) -> Result<(), String> {
     let conn = load_server(state, tenant_id, server_id).await?;
     let ap = make_askpass(state, &conn)?;
+    // 本地路径交给 Git Bash 的 tar：反斜杠 Windows 路径（如 E:\...\workspaces\01abc）
+    // 会被 msys tar 当成不存在的目录（Cannot open: No such file or directory），必须转正斜杠。
+    let local_dir = msys_path(local_dir);
     let script = if to_remote {
         let remote_script = format!("mkdir -p {} && tar -xzf - -C {}", quote(remote_dir), quote(remote_dir));
-        format!("set -o pipefail; tar -czf - -C {} . | {}", quote(local_dir), ssh_cmd(&ap.dir, &conn, &remote_script))
+        format!("set -o pipefail; tar -czf - -C {} . | {}", quote(&local_dir), ssh_cmd(&ap.dir, &conn, &remote_script))
     } else {
         let remote_script = format!("cd {} && tar -czf - .", quote(remote_dir));
-        format!("set -o pipefail; {} | tar -xzf - -C {}", ssh_cmd(&ap.dir, &conn, &remote_script), quote(local_dir))
+        format!("set -o pipefail; {} | tar -xzf - -C {}", ssh_cmd(&ap.dir, &conn, &remote_script), quote(&local_dir))
     };
     let (code, out) = bash_output(script, ap.env.clone(), 300).await?;
     if code != 0 { return Err(format!("SSH 同步目录失败 exit={code}: {}", out.chars().take(500).collect::<String>())); }

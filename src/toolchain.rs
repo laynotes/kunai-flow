@@ -162,7 +162,7 @@ pub async fn detect_installs(state: &Arc<AppState>, tenant_id: &str) -> Vec<Inst
                 out.push(Install { tool: tool.into(), version, raw, path: b.display().to_string(), source: "auto".into(), default: is_default, id: None });
             }
         }
-        let rows = sqlx::query("SELECT id, path FROM toolchain_install WHERE tenant_id = $1 AND tool = $2 ORDER BY created_at")
+        let rows = sqlx::query("SELECT id, path FROM toolchain_install WHERE tenant_id = $1 AND tool = $2 AND server_id = '' ORDER BY created_at")
             .bind(tenant_id).bind(tool).fetch_all(&state.db).await.unwrap_or_default();
         for r in rows {
             let id = db::col_str(&r, "id");
@@ -184,7 +184,7 @@ pub async fn detect_installs(state: &Arc<AppState>, tenant_id: &str) -> Vec<Inst
                 out.push(Install { tool: ct.key.clone(), version, raw, path: b.display().to_string(), source: "auto".into(), default: is_default, id: None });
             }
         }
-        let rows = sqlx::query("SELECT id, path FROM toolchain_install WHERE tenant_id = $1 AND tool = $2 ORDER BY created_at")
+        let rows = sqlx::query("SELECT id, path FROM toolchain_install WHERE tenant_id = $1 AND tool = $2 AND server_id = '' ORDER BY created_at")
             .bind(tenant_id).bind(&ct.key).fetch_all(&state.db).await.unwrap_or_default();
         for r in rows {
             let id = db::col_str(&r, "id");
@@ -219,7 +219,8 @@ pub async fn detect_remote_installs(state: &Arc<AppState>, tenant_id: &str, serv
   printf 'CAND|%s|%s|%s\\n' \"$tool\" \"$p\" \"$v\"
  done
 }
-probe java /usr/lib/jvm/*/bin/java $HOME/.sdkman/candidates/java/*/bin/java /opt/*jdk*/bin/java
+if [ -z \"$JAVA_HOME\" ]; then for jc in \"$(command -v java 2>/dev/null || true)\" $HOME/opt/jdk*/bin/java $HOME/.sdkman/candidates/java/*/bin/java /usr/lib/jvm/*/bin/java /opt/*jdk*/bin/java /opt/*/jdk*/bin/java; do if [ -f \"$jc\" ] && [ -x \"$jc\" ]; then JAVA_HOME=$(cd \"$(dirname \"$jc\")/..\" 2>/dev/null && pwd); export JAVA_HOME; break; fi; done; fi
+probe java /usr/lib/jvm/*/bin/java $HOME/.sdkman/candidates/java/*/bin/java /opt/*jdk*/bin/java /opt/*/jdk*/bin/java
 j=$(command -v java 2>/dev/null || true); [ -n \"$j\" ] && probe java \"$j\"
 probe node $HOME/.nvm/versions/node/*/bin/node /usr/local/n/versions/node/*/bin/node /opt/node*/bin/node /usr/local/bin/node
 j=$(command -v node 2>/dev/null || true); [ -n \"$j\" ] && probe node \"$j\"
@@ -235,6 +236,29 @@ j=$(command -v go 2>/dev/null || true); [ -n \"$j\" ] && probe go \"$j\"
         let args = ct.version_args.split_whitespace().map(|a| crate::ssh::quote(a)).collect::<Vec<_>>().join(" ");
         script.push_str(&format!("c=$(command -v {bin} 2>/dev/null || true); if [ -n \"$c\" ]; then v=$(\"$c\" {args} 2>&1 | head -n 1); printf 'CAND|%s|%s|%s\\n' {} \"$c\" \"$v\"; fi\n", crate::ssh::quote(&ct.key)));
     }
+    // 服务器上的自定义路径（toolchain_install.server_id = 该服务器）：可填可执行文件本身或安装目录
+    let custom_rows = sqlx::query("SELECT id, tool, path FROM toolchain_install WHERE tenant_id = $1 AND server_id = $2 ORDER BY created_at")
+        .bind(tenant_id).bind(server_id).fetch_all(&state.db).await.unwrap_or_default();
+    for r in custom_rows {
+        let id = db::col_str(&r, "id");
+        let tool = db::col_str(&r, "tool");
+        let path = db::col_str(&r, "path").trim().to_string();
+        if path.is_empty() { continue; }
+        let (bin, ver_args) = if TOOLS.contains(&tool.as_str()) {
+            let a = match tool.as_str() { "java" | "maven" => "-version", "node" => "-v", "rust" => "--version", "go" => "version", _ => "--version" };
+            (bin_name(&tool).to_string(), a.to_string())
+        } else if let Some(ct) = custom_types.iter().find(|c| c.key == tool) {
+            (ct.bin.clone(), if ct.version_args.trim().is_empty() { "--version".to_string() } else { ct.version_args.clone() })
+        } else { continue };
+        let args = ver_args.split_whitespace().map(|a| crate::ssh::quote(a)).collect::<Vec<_>>().join(" ");
+        let root = path.trim_end_matches('/').to_string();
+        let cands = [path.clone(), format!("{root}/{bin}"), format!("{root}/bin/{bin}")];
+        let words = cands.iter().map(|c| crate::ssh::quote(c)).collect::<Vec<_>>().join(" ");
+        script.push_str(&format!(
+            "for p in {words}; do if [ -f \"$p\" ] && [ -x \"$p\" ]; then v=$(\"$p\" {args} 2>&1 | head -n 1); printf 'CCAND|%s|%s|%s|%s\\n' {} {} \"$p\" \"$v\"; break; fi; done\n",
+            crate::ssh::quote(&id), crate::ssh::quote(&tool)
+        ));
+    }
     let (code, out) = crate::ssh::exec_output(state, tenant_id, server_id, &script, 60).await?;
     if code != 0 && out.trim().is_empty() { return Err(format!("服务器探测失败: {}", out.chars().take(300).collect::<String>())); }
     let mut list = Vec::new();
@@ -248,6 +272,15 @@ j=$(command -v go 2>/dev/null || true); [ -n \"$j\" ] && probe go \"$j\"
         let Some(version) = version_from_raw(tool, raw).or_else(|| extract_version_token(raw)) else { continue };
         if !seen.insert(format!("{}:{}", tool, version)) { continue; }
         list.push(Install { tool: tool.to_string(), version, raw: raw.to_string(), path: path.to_string(), source: "auto".into(), default: false, id: None });
+    }
+    for line in out.lines() {
+        let Some(rest) = line.trim().strip_prefix("CCAND|") else { continue };
+        let mut parts = rest.splitn(4, '|');
+        let (Some(id), Some(tool), Some(path), Some(raw)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
+        let raw = raw.trim();
+        if raw.is_empty() { continue; }
+        let Some(version) = version_from_raw(tool, raw).or_else(|| extract_version_token(raw)) else { continue };
+        list.push(Install { tool: tool.to_string(), version, raw: raw.to_string(), path: path.to_string(), source: "custom".into(), default: false, id: Some(id.to_string()) });
     }
     Ok(list)
 }

@@ -9,6 +9,7 @@ mod git_auth;
 mod mcp;
 mod routes;
 mod scheduler;
+mod shell;
 mod workflow;
 mod ssh;
 mod state;

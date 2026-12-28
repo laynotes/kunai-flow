@@ -224,8 +224,8 @@ fn val_of(e: &Expr, params: &BTreeMap<String, String>, branch: &str, upstream_fa
                 "false" => "false".into(),
                 "branch" | "BRANCH" => branch.to_string(),
                 _ => {
-                    if let Some(k) = name.strip_prefix("params.").or_else(|| name.strip_prefix("vars.")).or_else(|| name.strip_prefix("$")) {
-                        params.get(k).cloned().unwrap_or_default()
+                    if let Some(k) = name.strip_prefix("params.").or_else(|| name.strip_prefix("inputs.")).or_else(|| name.strip_prefix("vars.")).or_else(|| name.strip_prefix("$")) {
+                        params.get(k).cloned().or_else(|| if k.eq_ignore_ascii_case("branch") { Some(branch.to_string()) } else { None }).unwrap_or_default()
                     } else {
                         params.get(name).cloned().unwrap_or_default()
                     }
@@ -295,5 +295,15 @@ mod tests {
         assert!(eval_condition("success() || failed()", &p, "main", true).unwrap());
         assert!(eval_condition("! (params.ENV == 'prod')", &p, "main", false).unwrap());
         assert!(validate_condition("params.ENV == ").is_err());
+    }
+
+    #[test]
+    fn condition_eval_inputs_alias_and_branch() {
+        let mut p = BTreeMap::new();
+        p.insert("ENV".into(), "prod".to_string());
+        assert!(eval_condition("inputs.ENV == 'prod'", &p, "main", false).unwrap());
+        assert!(eval_condition("${{ inputs.ENV != 'test' }}", &p, "main", false).unwrap());
+        assert!(eval_condition("inputs.BRANCH == 'main'", &p, "main", false).unwrap());
+        assert!(!eval_condition("inputs.ENV == 'test'", &p, "main", false).unwrap());
     }
 }

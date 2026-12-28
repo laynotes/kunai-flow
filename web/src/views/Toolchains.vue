@@ -70,7 +70,16 @@ async function probeServer(srv: any) {
   } catch (e) { serverProbeError.value = { ...serverProbeError.value, [srv.id]: errMsg(e) } }
   finally { serverProbeLoading.value = { ...serverProbeLoading.value, [srv.id]: false } }
 }
-async function probeAllServers() { await Promise.all(sshServers.value.map(probeServer)) }
+// 只在点击对应服务器时才探测（不再进入页面时批量探测全部服务器）
+function selectServer(srv: any) {
+  selectedTarget.value = srv.id
+  addingTool.value = ''
+  if (!serverInstalls.value[srv.id] && !serverProbeLoading.value[srv.id]) probeServer(srv)
+}
+function selectLocal() {
+  selectedTarget.value = 'local'
+  addingTool.value = ''
+}
 
 const selected = reactive<Record<string, Record<string, string>>>({})
 for (const s of Object.values(stackPresets)) {
@@ -87,10 +96,16 @@ async function load() {
     installs.value = t.local_toolchains || []
     customTypes.value = ct || []
     creds.value = c; projects.value = p; servers.value = sv || []
+    // 服务器探测结果按需获取：清空缓存，等用户点对应服务器时再探测
+    serverInstalls.value = {}
+    serverProbeError.value = {}
+    if (selectedTarget.value !== 'local' && !sshServers.value.some((s: any) => s.id === selectedTarget.value)) selectedTarget.value = 'local'
     if (!autoSelected) { autoSelected = true; autoPickDefaults() }
-    probeAllServers()
+    // 当前正停留在某台服务器上时，重新加载后按需重新探测它（不影响未选中的服务器）
+    if (selectedServer.value) await probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) } finally { loading.value = false }
 }
+async function refreshProbe() { await load() }
 function autoPickDefaults() {
   for (const s of Object.values(stackPresets)) {
     for (const pl of s.plugins) {
@@ -110,7 +125,7 @@ function matchState(p: PluginSpec, stackKey: string) {
   if (!want) return { type: 'info' as const, label: '未启用此插件', detail: '流水线 preflight 将跳过该插件' }
   const list = installsForCurrent(p.probeKey)
   const who = targetLabel.value
-  if (!list.length) return { type: 'warning' as const, label: `${who}未检测到`, detail: `${who}没有该插件的可用安装` + (selectedTarget.value === 'local' ? '，可添加自定义路径' : '') }
+  if (!list.length) return { type: 'warning' as const, label: `${who}未检测到`, detail: `${who}没有该插件的可用安装，可添加自定义路径` }
   const hit = list.find((i: any) => versionMatches(p.key, want, i.version))
   if (hit) return { type: 'success' as const, label: `${who}匹配 · ${hit.version}`, detail: hit.path }
   return { type: 'warning' as const, label: `${who}未匹配 · 已装 ${list.map((i: any) => i.version).join(' / ')}`, detail: `${who}版本与所选不一致；可在上方工具链中添加对应版本的目录` }
@@ -122,15 +137,22 @@ async function submitAdd() {
   if (!addPath.value.trim()) return message.warning('请填写路径')
   adding.value = true
   try {
-    const r = await api.post('/toolchain-installs', { tool: addingTool.value, path: addPath.value.trim() })
+    const payload: any = { tool: addingTool.value, path: addPath.value.trim() }
+    if (selectedTarget.value !== 'local') payload.server_id = selectedTarget.value
+    const r = await api.post('/toolchain-installs', payload)
     message.success(`已添加自定义路径（${r.version}）`)
     cancelAdd()
-    load()
+    if (selectedTarget.value === 'local') load()
+    else if (selectedServer.value) probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) } finally { adding.value = false }
 }
 async function delInstall(inst: any) {
-  try { await api.del(`/toolchain-installs/${inst.id}`); message.success('已删除自定义路径'); load() }
-  catch (e) { message.error(errMsg(e)) }
+  try {
+    await api.del(`/toolchain-installs/${inst.id}`)
+    message.success('已删除自定义路径')
+    if (selectedTarget.value === 'local') load()
+    else if (selectedServer.value) probeServer(selectedServer.value)
+  } catch (e) { message.error(errMsg(e)) }
 }
 
 const showAddType = ref(false)
@@ -190,7 +212,7 @@ onMounted(load)
     <div class="kf-head">
       <div><h1 class="kf-title">环境插件</h1><div class="kf-sub">本机工具链多版本 · 自定义插件类型与目录 · 按语言环境生成流水线</div></div>
       <div class="kf-flex">
-        <n-button size="small" :loading="loading" @click="load">刷新探测</n-button>
+        <n-button size="small" :loading="loading" @click="refreshProbe">刷新探测</n-button>
         <n-button size="small" type="primary" @click="createWithStack(stackPresets[activeTab])">按当前环境新建流水线</n-button>
       </div>
     </div>
@@ -199,13 +221,13 @@ onMounted(load)
       <aside class="env-side">
         <div class="env-side-hd"><b>工具链目录</b><span class="kf-muted" style="font-size:11px">本机 + 服务器</span></div>
         <div class="env-side-list">
-          <div class="env-item" :class="{ active: selectedTarget === 'local' }" @click="selectedTarget = 'local'">
+          <div class="env-item" :class="{ active: selectedTarget === 'local' }" @click="selectLocal">
             <span class="dot ok"></span>
             <span class="env-name">本机</span>
             <span class="mini">{{ installs.length }} 个版本</span>
           </div>
           <div class="env-group">服务器</div>
-          <div v-for="srv in sshServers" :key="srv.id" class="env-item" :class="{ active: selectedTarget === srv.id }" @click="selectedTarget = srv.id">
+          <div v-for="srv in sshServers" :key="srv.id" class="env-item" :class="{ active: selectedTarget === srv.id }" @click="selectServer(srv)">
             <span class="dot" :class="serverProbeError[srv.id] ? 'bad' : serverInstalls[srv.id] ? 'ok' : 'wait'"></span>
             <span class="env-name">{{ srv.name }}</span>
             <span class="mini">{{ srv.protocol.toUpperCase() }}</span>
@@ -216,7 +238,7 @@ onMounted(load)
       <section class="env-detail">
         <n-card v-if="selectedTarget === 'local'" size="small" style="margin-bottom:14px">
           <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
-          <template #header-extra><n-button size="tiny" text type="primary" @click="load">重新探测</n-button></template>
+          <template #header-extra><n-button size="tiny" text type="primary" @click="refreshProbe">重新探测</n-button></template>
           <div class="tc-grid">
             <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
               <div class="tc-label">
@@ -253,15 +275,25 @@ onMounted(load)
             <div v-for="t in allToolMeta" :key="t.key" class="tc-row">
               <div class="tc-label"><b>{{ t.label }}</b><span class="kf-muted">{{ t.key }}</span></div>
               <div class="tc-list">
-                <div v-for="inst in installsOf(selectedServer.id, t.key)" :key="inst.path + inst.version" class="tc-item">
-                  <n-tag size="small" :bordered="false" type="info">{{ inst.version }}</n-tag>
+                <div v-for="inst in installsOf(selectedServer.id, t.key)" :key="inst.id || inst.path + inst.version" class="tc-item">
+                  <n-tag size="small" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'info'">{{ inst.version }}</n-tag>
                   <span class="kf-mono tc-path" :title="inst.path">{{ inst.path }}</span>
+                  <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : '自动检测' }}</n-tag>
+                  <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
                 </div>
-                <div v-if="!installsOf(selectedServer.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到</div>
+                <div v-if="!installsOf(selectedServer.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到，可添加服务器上的自定义路径</div>
+                <div v-if="addingTool === t.key" class="tc-add-form">
+                  <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="服务器上的可执行文件或安装目录，如 /opt/dev/jdk-21.0.13.1+2" @keydown.enter="submitAdd" />
+                  <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+                  <n-button size="small" @click="cancelAdd">取消</n-button>
+                </div>
               </div>
-              <div></div>
+              <div>
+                <n-button size="tiny" :disabled="addingTool === t.key" @click="startAdd(t.key)">+ 自定义路径</n-button>
+              </div>
             </div>
           </div>
+          <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
         </n-card>
         <n-empty v-else description="从左侧选择本机或服务器" style="margin:40px 0" />
         <n-card size="small" style="margin-bottom:14px">
@@ -280,7 +312,7 @@ onMounted(load)
             <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
             <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
           </div>
-          <div v-if="!installsForCurrent(ct.key).length" class="kf-muted" style="font-size:12px">{{ targetLabel }}未检测到可用版本{{ selectedTarget === 'local' ? '，可添加自定义路径' : '' }}</div>
+          <div v-if="!installsForCurrent(ct.key).length" class="kf-muted" style="font-size:12px">{{ targetLabel }}未检测到可用版本，可添加自定义路径</div>
           <div v-if="addingTool === ct.key" class="tc-add-form">
             <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /opt/python/bin" @keydown.enter="submitAdd" />
             <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
@@ -288,7 +320,7 @@ onMounted(load)
           </div>
         </div>
         <div class="kf-flex" style="gap:6px">
-          <n-button v-if="selectedTarget === 'local'" size="tiny" :disabled="addingTool === ct.key" @click="startAdd(ct.key)">+ 自定义路径</n-button>
+          <n-button size="tiny" :disabled="addingTool === ct.key" @click="startAdd(ct.key)">+ 自定义路径</n-button>
           <n-button size="tiny" text type="error" @click="delType(ct)">删除</n-button>
         </div>
       </div>
