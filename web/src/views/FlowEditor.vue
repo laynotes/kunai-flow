@@ -1,28 +1,58 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
-import { VueFlow, useVueFlow, MarkerType } from '@vue-flow/core'
-import { Background } from '@vue-flow/background'
-import { Controls } from '@vue-flow/controls'
-import { MiniMap } from '@vue-flow/minimap'
 import { useDialog, useMessage } from 'naive-ui'
-import '@vue-flow/core/dist/style.css'
-import '@vue-flow/core/dist/theme-default.css'
-import '@vue-flow/controls/dist/style.css'
-import '@vue-flow/minimap/dist/style.css'
 
-import FlowNode from '@/components/FlowNode.vue'
-import { autoLayout, fromBackendSteps, hasCycle, newStep, toBackendSteps, NODE_KINDS, type FlowStepModel } from '@/flowTypes'
-import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
+import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
+import { fromBackendSteps, newStep, toBackendSteps, type FlowStepModel } from '@/flowTypes'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
 import { createYamlEditor, type YamlEditorHandle } from '@/monaco'
+import { uiPrefs, toggleTheme, toggleDensity } from '@/store'
+
+interface JobModel {
+  id: string
+  key: string
+  name: string
+  target: string
+  target_server: string
+  needs: string[]
+  steps: FlowStepModel[]
+  toolchain?: Record<string, any>
+  env?: Record<string, any>
+  artifacts?: string[]
+  checkout?: boolean
+}
+
+interface NodeMeta {
+  label: string
+  group: '构建' | '测试' | '部署' | '门禁'
+  color: string
+  bg: string
+  border: string
+  defaultCmd: string
+}
+
+const NODE_META: Record<string, NodeMeta> = {
+  shell: { label: 'Shell 命令', group: '构建', color: '#2563eb', bg: '#eff6ff', border: '#bfdbfe', defaultCmd: 'bash build.sh' },
+  upload: { label: '上传产物', group: '构建', color: '#c2410c', bg: '#fff7ed', border: '#fed7aa', defaultCmd: 'dist/*' },
+  run_tests: { label: 'API 用例测试', group: '测试', color: '#059669', bg: '#ecfdf5', border: '#a7f3d0', defaultCmd: 'http://127.0.0.1:8080' },
+  ai_api_test: { label: 'AI 接口测试', group: '测试', color: '#7c3aed', bg: '#f5f3ff', border: '#ddd6fe', defaultCmd: 'openapi.yaml' },
+  ui_test: { label: 'UI 自动化', group: '测试', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd', defaultCmd: 'tests/e2e.spec.ts' },
+  deploy: { label: '部署脚本', group: '部署', color: '#d97706', bg: '#fffbeb', border: '#fde68a', defaultCmd: 'bash deploy.sh' },
+  health_check: { label: '健康检查', group: '部署', color: '#0d9488', bg: '#f0fdfa', border: '#99f6e4', defaultCmd: 'http://127.0.0.1:8080/healthz' },
+  remote_action: { label: '预授权动作', group: '部署', color: '#b45309', bg: '#fef3c7', border: '#fcd34d', defaultCmd: 'restart_service' },
+  approval: { label: '人工审批', group: '门禁', color: '#ea580c', bg: '#fff7ed', border: '#fdba74', defaultCmd: '等待负责人放行' },
+}
+
+const PALETTE_GROUPS: Array<'构建' | '测试' | '部署' | '门禁'> = ['构建', '测试', '部署', '门禁']
 
 const router = useRouter()
 const route = useRoute()
 const message = useMessage()
 const dialog = useDialog()
 
+// 基础数据列表
 const pipelines = ref<any[]>([])
 const projects = ref<any[]>([])
 const creds = ref<any[]>([])
@@ -30,545 +60,565 @@ const members = ref<any[]>([])
 const servers = ref<any[]>([])
 const customTypes = ref<any[]>([])
 const detectedByTool = ref<Record<string, string[]>>({})
-const steps = ref<FlowStepModel[]>([])
-const jobDefs = ref<any[]>([])
-const jobModels = ref<FlowStepModel[][]>([])
-const activeJobIdx = ref(0)
-const planMode = ref(false)
-const expandedJob = ref<number | null>(null)
-
-function syncFormToJob(i: number) {
-  const j = jobDefs.value[i]; if (!j) return
-  j.toolchain = tcFromForm(); j.env = envObjFromForm(); j.artifacts = [...form.artifacts]
-}
-function loadFormFromJob(i: number) {
-  const j = jobDefs.value[i]; if (!j) return
-  if (j.toolchain) {
-    form.jdk = j.toolchain.jdk || null; form.maven = j.toolchain.maven || null; form.node = j.toolchain.node || null; form.rust = j.toolchain.rust || null; form.go = j.toolchain.go || null
-    const ctc: Record<string, string> = {}
-    for (const [k, v] of Object.entries(j.toolchain)) if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
-    form.customTc = ctc
-  }
-  if (j.env) form.envRows = Object.entries(j.env).map(([k, v]: any) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
-  if (j.artifacts) form.artifacts = [...j.artifacts]
-}
-function syncPlanFlow() {
-  const jobs = jobDefs.value
-  const n = jobs.length
-  const nodes: any[] = []
-  const edges: any[] = []
-  const marker = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: '#64748b' }
-  const link = (id: string, source: string, target: string) => {
-    if (!nodes.some(nd => nd.id === source) || !nodes.some(nd => nd.id === target)) return
-    edges.push({ id, source, target, type: 'smoothstep', markerEnd: marker, style: { stroke: '#94a3b8', strokeWidth: 1.6 } })
-  }
-  const idxOfKey = new Map<string, number>()
-  jobs.forEach((j, i) => idxOfKey.set(String(j.key || ''), i))
-  const memo = new Map<number, number>()
-  const layerOf = (i: number, guard: number[]): number => {
-    if (memo.has(i)) return memo.get(i)!
-    if (guard.includes(i)) return 0
-    const needs: string[] = jobs[i]?.needs || []
-    const ups = needs.map(k => idxOfKey.get(String(k))).filter((v): v is number => v !== undefined)
-    const l = ups.length ? 1 + Math.max(...ups.map(u => layerOf(u, [...guard, i]))) : 0
-    memo.set(i, l)
-    return l
-  }
-  const layers: number[][] = []
-  for (let i = 0; i < n; i++) { const l = layerOf(i, []); (layers[l] ||= []).push(i) }
-  const validLayers = layers.filter(Boolean)
-  const layerX: number[] = []
-  let cx = 330
-  for (const idxs of validLayers) {
-    layerX.push(cx)
-    const exp = idxs.includes(expandedJob.value as number)
-    const cnt = exp ? Math.max(1, (jobModels.value[expandedJob.value as number] || []).length) : 0
-    cx += (exp ? cnt * 260 : 250) + 70
-  }
-  const endX = cx + 20
-  const maxLen = Math.max(1, ...validLayers.map(l => l.length))
-  const startY = 60 + (maxLen - 1) * 80
-
-  nodes.push({ id: '__start', type: 'workflow', position: { x: 0, y: startY }, data: { name: '开始', kind: 'plan_start', summary: '流程开始', if_expr: '' } })
-  nodes.push({ id: '__end', type: 'workflow', position: { x: endX, y: startY }, data: { name: '结束', kind: 'plan_end', summary: '流程结束', if_expr: '' } })
-
-  validLayers.forEach((idxs, li) => {
-    idxs.forEach((i, k) => {
-      const j = jobs[i]
-      const y = 40 + k * 170 + (maxLen - idxs.length) * 85
-      const list = jobModels.value[i] || []
-      if (expandedJob.value === i && list.length) {
-        list.forEach((s, si) => {
-          nodes.push({ id: `j${i}__k${si}`, type: 'workflow', position: { x: layerX[li] + si * 260, y }, data: {
-            name: s.name, kind: s.kind, summary: stepSummary(s), if_expr: s.if_expr,
-            timeout_secs: s.timeout_secs, retries: s.retries, continue_on_error: s.continue_on_error
-          } })
-        })
-      } else {
-        nodes.push({ id: 'job__' + i, type: 'workflow', position: { x: layerX[li], y }, data: {
-          name: j.name || j.key || ('job ' + (i + 1)), kind: 'plan_job',
-          summary: list.map((s: any) => s.name || s.kind || '').filter(Boolean).join(' → '), if_expr: ''
-        } })
-      }
-    })
-  })
-
-  const entries = (i: number): string[] => {
-    const list = jobModels.value[i] || []
-    if (expandedJob.value === i && list.length) {
-      const targets = new Set(list.flatMap(s => s.next || []))
-      const roots = list.map((s, k) => ({ s, k })).filter(({ s }) => !targets.has(s.id)).map(({ k }) => `j${i}__k${k}`)
-      return roots.length ? roots : [`j${i}__k0`]
-    }
-    return ['job__' + i]
-  }
-  const exits = (i: number): string[] => {
-    const list = jobModels.value[i] || []
-    if (expandedJob.value === i && list.length) {
-      const ids = list.map((s, k) => ({ s, k })).filter(({ s }) => !(s.next || []).some(t => list.some(x => x.id === t))).map(({ k }) => `j${i}__k${k}`)
-      return ids.length ? ids : [`j${i}__k${list.length - 1}`]
-    }
-    return ['job__' + i]
-  }
-  // 展开分支内部的步骤连线
-  if (expandedJob.value !== null) {
-    const list = jobModels.value[expandedJob.value] || []
-    const idx = new Map<string, number>()
-    list.forEach((s, k) => idx.set(s.id, k))
-    list.forEach((s, k) => {
-      (s.next || []).map(t => idx.get(t)).filter((v): v is number => v !== undefined).forEach(t => link(`in-${expandedJob.value}-${k}-${t}`, `j${expandedJob.value}__k${k}`, `j${expandedJob.value}__k${t}`))
-    })
-  }
-  // 依赖边：开始 -> 无上游分支；上游退出点 -> 下游入口点；末端分支 -> 结束
-  jobs.forEach((_, i) => {
-    const hasUp = (jobs[i].needs || []).some((k: string) => idxOfKey.has(String(k)))
-    if (!hasUp) entries(i).forEach(e => link(`start-${i}-${e}`, '__start', e))
-  })
-  jobs.forEach((j, i) => {
-    (j.needs || []).forEach((k: string) => {
-      const u = idxOfKey.get(String(k))
-      if (u === undefined) return
-      exits(u).forEach(a => entries(i).forEach(b => link(`dep-${u}-${a}-${i}-${b}`, a, b)))
-    })
-  })
-  jobs.forEach((_, i) => {
-    const isNeeded = jobs.some(other => (other.needs || []).some((k: string) => idxOfKey.get(String(k)) === i))
-    if (!isNeeded) exits(i).forEach(e => link(`end-${i}-${e}`, e, '__end'))
-  })
-  vfNodes.value = nodes; vfEdges.value = edges
-}
-function fitPlanSoon() { setTimeout(() => fitView({ padding: 0.2, duration: 300 }), 80) }
-function toggleExpandJob(i: number) {
-  if (expandedJob.value === i) {
-    syncFormToJob(i)
-    expandedJob.value = null
-    selectedNodeId.value = ''
-  } else {
-    if (expandedJob.value !== null) syncFormToJob(expandedJob.value)
-    expandedJob.value = i
-    activeJobIdx.value = i
-    steps.value = jobModels.value[i] || []
-    loadFormFromJob(i)
-    selectedNodeId.value = ''
-  }
-  syncPlanFlow()
-  fitPlanSoon()
-}
-const vfNodes = ref<any[]>([])
-const vfEdges = ref<any[]>([])
-const selectedNodeId = ref('')
-
-const mode = ref<'canvas' | 'yaml'>('canvas')
-const editId = ref<string | null>(null)
-const saving = ref(false)
-const yamlText = ref('')
-const yamlError = ref('')
-const yamlContainer = ref<HTMLElement | null>(null)
-let yamlEditor: YamlEditorHandle | null = null
-const dirty = ref(false)
-const yamlErrorList = ref<string[]>([])
-const hintDismissed = ref(localStorage.getItem('kf_canvas_hint_dismissed') === '1')
-let suppressDirty = false
-
-watch(steps, () => { if (!suppressDirty) dirty.value = true }, { deep: true })
-
-function dismissHint() { hintDismissed.value = true; localStorage.setItem('kf_canvas_hint_dismissed', '1') }
-
-function onBeforeUnload(e: BeforeUnloadEvent) { if (dirty.value) { e.preventDefault(); e.returnValue = '' } }
-window.addEventListener('beforeunload', onBeforeUnload)
-onBeforeRouteLeave(() => {
-  if (!dirty.value) return true
-  return new Promise<boolean>(resolve => {
-    dialog.warning({
-      title: '未保存的修改',
-      content: '当前工作流有未保存的修改，确定离开吗？',
-      positiveText: '确定离开',
-      negativeText: '取消',
-      onPositiveClick: () => resolve(true),
-      onNegativeClick: () => resolve(false),
-      onClose: () => resolve(false)
-    })
-  })
-})
-
-const form = reactive<any>({
-  name: '', project_id: '', default_branch: 'main',
-  trigger: 'manual', target: 'local', target_server: '',
-  jdk: null, maven: null, node: null, rust: null, go: null,
-  envRows: [] as { key: string; source: 'plain' | 'cred'; value: string }[],
-  artifacts: [] as string[], enabled: true, repo_workflow_path: '',
-  customTc: {} as Record<string, string>
-})
-const artifactInput = ref('')
-function addArtifact() {
-  const v = artifactInput.value.trim()
-  if (!v) return
-  if (!form.artifacts.includes(v)) form.artifacts.push(v)
-  artifactInput.value = ''
-}
 const localProbe = ref<Record<string, string>>({})
-function detectedVer(key: string) {
-  const probeKey = key === 'MVN_VER' ? 'maven' : key.replace(/_VER$/, '').toLowerCase()
-  const raw = localProbe.value[key] || localProbe.value[probeKey] || ''
-  if (!raw) return ''
-  if (key === 'JAVA_VER') return (raw.match(/version "(\d+)/) || [])[1] || ''
-  if (key === 'MVN_VER') return (raw.match(/Apache Maven (\d+\.\d+)/) || [])[1] || ''
-  if (key === 'NODE_VER') return raw.trim().replace(/^v/, '').split('.')[0]
-  if (key === 'RUST_VER') return raw.trim().replace(/^rustc /, '').split(' ')[0]
-  if (key === 'GO_VER') return (raw.match(/go(\d+\.\d+)/) || [])[1] || ''
-  return ''
+
+// 编辑器核心状态
+const editId = ref<string | null>(null)
+const mode = ref<'canvas' | 'yaml'>('canvas')
+const saving = ref(false)
+const dirty = ref(false)
+let suppressDirty = true
+
+const paletteCollapsed = ref(false)
+const hintVisible = ref(true)
+const repoReadOnly = ref(true)
+const inspectorTab = ref<'global' | 'job' | 'step'>('step')
+const selectedJobId = ref<string>('')
+const selectedStepId = ref<string>('')
+const lastFocusedField = ref<'cmd' | 'if'>('cmd')
+
+// 工作流全局表单
+const form = reactive({
+  name: '新建工作流',
+  project_id: '' as string,
+  default_branch: 'main',
+  trigger: 'manual',
+  target: 'local',
+  target_server: '',
+  jdk: null as string | null,
+  maven: null as string | null,
+  node: null as string | null,
+  rust: null as string | null,
+  go: null as string | null,
+  customTc: {} as Record<string, string>,
+  envRows: [] as Array<{ key: string; source: 'plain' | 'cred'; value: string }>,
+  artifacts: [] as string[],
+  enabled: true,
+  repo_workflow_path: '',
+})
+const newArtifact = ref('')
+
+// 多 Job 泳道模型
+const jobs = ref<JobModel[]>([])
+
+// 撤销/重做栈
+const undoStack = ref<string[]>([])
+const redoStack = ref<string[]>([])
+const MAX_UNDO = 30
+
+function uid(prefix: string) {
+  return `${prefix}_${Math.random().toString(36).slice(2, 9)}`
 }
-function tcPlaceholder(key: string) { const v = detectedVer(key); return v ? `不限（本机 ${v}）` : '不限' }
 
-watch(form, () => { if (!suppressDirty) dirty.value = true }, { deep: true })
-
-const { onConnect, onNodeDragStop, onNodeClick, onPaneClick, fitView, screenToFlowCoordinate } = useVueFlow()
-
-function stepSummary(s: any): string {
-  if (s.kind === 'shell' || s.kind === 'deploy') return s.cmd || ''
-  if (s.kind === 'remote_action') return `action: ${s.action_id || '-'}`
-  if (s.kind === 'ai_api_test') return s.openapi || 'openapi'
-  if (s.kind === 'health_check') return s.base_url || (s.services || []).join(',') || ''
-  if (s.kind === 'run_tests') return s.base_url || '项目用例库'
-  if (s.kind === 'approval') return s.approvers?.length ? `审批人：${s.approvers.join('、')}` : '暂停等待管理员审批'
-  if (s.kind === 'upload') return `${s.local || '*'} → ${s.remote_dir || '服务器默认目录'}`
-  return s.script || ''
+function pushUndoSnapshot() {
+  undoStack.value.push(JSON.stringify(jobs.value))
+  if (undoStack.value.length > MAX_UNDO) undoStack.value.shift()
+  redoStack.value = []
 }
 
-function syncFlow() {
-  if (planMode.value) { syncPlanFlow(); return }
-  vfNodes.value = steps.value.map(s => ({
-    id: s.id, type: 'workflow', position: { ...s.position },
-    data: {
-      name: s.name, kind: s.kind, summary: stepSummary(s), if_expr: s.if_expr,
-      timeout_secs: s.timeout_secs, retries: s.retries, continue_on_error: s.continue_on_error
+function undoCanvas() {
+  if (!undoStack.value.length) return
+  redoStack.value.push(JSON.stringify(jobs.value))
+  const snap = undoStack.value.pop()!
+  jobs.value = JSON.parse(snap)
+  ensureSelection()
+  scheduleDrawDag()
+  message.info('已撤销上一步画布改动')
+}
+
+function redoCanvas() {
+  if (!redoStack.value.length) return
+  undoStack.value.push(JSON.stringify(jobs.value))
+  const snap = redoStack.value.pop()!
+  jobs.value = JSON.parse(snap)
+  ensureSelection()
+  scheduleDrawDag()
+  message.info('已重做画布改动')
+}
+
+const isReadOnly = computed(() => !!(form.repo_workflow_path.trim() && repoReadOnly.value))
+
+const selectedJob = computed<JobModel | null>(() => jobs.value.find(j => j.id === selectedJobId.value) || jobs.value[0] || null)
+const selectedStep = computed<FlowStepModel | null>(() => {
+  if (!selectedJob.value) return null
+  return selectedJob.value.steps.find(s => s.id === selectedStepId.value) || null
+})
+
+function ensureSelection() {
+  if (!jobs.value.length) {
+    selectedJobId.value = ''
+    selectedStepId.value = ''
+    return
+  }
+  if (!jobs.value.some(j => j.id === selectedJobId.value)) {
+    selectedJobId.value = jobs.value[0].id
+  }
+  const j = selectedJob.value
+  if (j && selectedStepId.value && !j.steps.some(s => s.id === selectedStepId.value)) {
+    selectedStepId.value = j.steps[0]?.id || ''
+  }
+}
+
+// 拓扑分层计算（按 needs 分列 Stage）
+const stageLayout = computed(() => {
+  const list = jobs.value
+  const byKey = new Map(list.map(j => [j.key, j]))
+  const depth = new Map<string, number>()
+  const visiting = new Set<string>()
+  let hasCycle = false
+
+  function getDepth(key: string): number {
+    if (depth.has(key)) return depth.get(key)!
+    if (visiting.has(key)) { hasCycle = true; return 0 }
+    visiting.add(key)
+    const j = byKey.get(key)
+    let d = 0
+    if (j) {
+      for (const nk of j.needs || []) {
+        if (nk !== key && byKey.has(nk)) {
+          d = Math.max(d, getDepth(nk) + 1)
+        }
+      }
     }
-  }))
-  vfEdges.value = steps.value.flatMap(s =>
-    (s.next || []).filter(n => steps.value.some(t => t.id === n)).map(n => ({
-      id: `${s.id}__${n}`, source: s.id, target: n, type: 'smoothstep',
-      markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16, color: '#64748b' }, style: { stroke: '#94a3b8', strokeWidth: 1.6 }
-    }))
-  )
-}
-
-watch(steps, () => {
-  if (planMode.value && expandedJob.value !== null) jobModels.value[expandedJob.value] = steps.value
-  syncFlow()
-}, { deep: true })
-watch(selectedNodeId, () => syncFlow())
-
-onConnect(params => {
-  if (!params.source || !params.target) return
-  const sm = String(params.source).match(/^j(\d+)__/)
-  if (sm) { const j = Number(sm[1]); expandedJob.value = j; activeJobIdx.value = j; steps.value = jobModels.value[j] || [] }
-  const sid = realStepId(params.source); const tid = realStepId(params.target)
-  if (!sid || !tid) return
-  const src = steps.value.find(s => s.id === sid)
-  if (!src || sid === tid) return
-  if ((src.next || []).includes(tid)) return
-  src.next = [...(src.next || []), tid]
-  if (hasCycle(steps.value)) {
-    src.next = src.next.filter(x => x !== tid)
-    message.warning('不允许形成闭环连线（DAG 工作流必须无环）')
-    return
+    visiting.delete(key)
+    depth.set(key, d)
+    return d
   }
-  syncFlow()
-  message.success(`已连接 → ${steps.value.find(s => s.id === tid)?.name}`)
-})
 
-onNodeDragStop(({ node }) => {
-  const rid = realStepId(String(node.id))
-  const s = steps.value.find(x => x.id === rid)
-  if (s) s.position = { x: node.position.x, y: node.position.y }
-})
-onNodeClick(({ node }) => {
-  const id = String(node.id)
-  if (id === '__start' || id === '__end') return
-  if (id.startsWith('job__')) { toggleExpandJob(Number(id.slice(5))); return }
-  const m = id.match(/^j(\d+)__k(\d+)$/)
-  if (m) {
-    const i = Number(m[1]); const k = Number(m[2])
-    expandedJob.value = i; activeJobIdx.value = i
-    steps.value = jobModels.value[i] || []
-    selectedNodeId.value = steps.value[k]?.id || ''
-    syncPlanFlow()
-    return
+  for (const j of list) getDepth(j.key)
+  const maxD = Math.max(0, ...Array.from(depth.values()))
+  const stages: JobModel[][] = Array.from({ length: maxD + 1 }, () => [])
+  for (const j of list) {
+    stages[depth.get(j.key) || 0].push(j)
   }
-  selectedNodeId.value = id
+  return { stages: stages.filter(col => col.length > 0), hasCycle }
 })
-onPaneClick(() => { selectedNodeId.value = '' })
 
-function onKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveWorkflow(true); return }
-  if (mode.value !== 'canvas' || !selectedNodeId.value) return
-  const tag = (e.target as HTMLElement)?.tagName || ''
-  if (['INPUT', 'TEXTAREA'].includes(tag) || (e.target as HTMLElement)?.isContentEditable) return
-  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removeSelectedNode() }
+// 实时 SVG 贝塞尔曲线层
+const stageWrapRef = ref<HTMLElement | null>(null)
+const svgSize = reactive({ width: 800, height: 420 })
+interface DagEdgePath {
+  id: string
+  d: string
+  active: boolean
 }
-window.addEventListener('keydown', onKeydown)
+const dagEdges = ref<DagEdgePath[]>([])
+let resizeObs: ResizeObserver | null = null
+let rafId: number | null = null
 
-const selectedStep = computed(() => steps.value.find(s => s.id === selectedNodeId.value) || null)
+function drawDagConnections() {
+  const wrap = stageWrapRef.value
+  if (!wrap) return
+  const wrapRect = wrap.getBoundingClientRect()
+  svgSize.width = Math.max(wrap.scrollWidth, Math.ceil(wrapRect.width), 600)
+  svgSize.height = Math.max(wrap.scrollHeight, Math.ceil(wrapRect.height), 320)
 
-function addNodeAt(kind: string, pos?: { x: number; y: number }, parentId?: string) {
-  const ns = newStep(kind)
-  const parent = parentId ? steps.value.find(s => s.id === parentId) : null
-  if (pos) ns.position = { x: Math.round(pos.x - 90), y: Math.round(pos.y - 45) }
-  else if (parent) ns.position = { x: parent.position.x + 300, y: parent.position.y + 30 }
-  else ns.position = { x: 160 + (steps.value.length % 5) * 40, y: 160 + (steps.value.length % 5) * 40 }
-  if (parent) parent.next = [...(parent.next || []), ns.id]
-  steps.value = [...steps.value, ns]
-  selectedNodeId.value = ns.id
-  mode.value = 'canvas'
-  syncFlow()
-}
-function addNode(kind: string) {
-  if (planMode.value && expandedJob.value === null) { message.warning('请先点击要编辑的任务分支节点展开，再添加节点'); return }
-  addNodeAt(kind, undefined, selectedStep.value?.id)
-}
+  const byKey = new Map(jobs.value.map(j => [j.key, j]))
+  const activeKey = (inspectorTab.value === 'job' || inspectorTab.value === 'step') ? selectedJob.value?.key || null : null
 
-function removeNode(id: string) {
-  if (!id) return
-  steps.value = steps.value.filter(s => s.id !== id).map(s => ({ ...s, next: (s.next || []).filter(n => n !== id) }))
-  if (selectedNodeId.value === id) selectedNodeId.value = ''
-  syncFlow()
-}
-function removeSelectedNode() { removeNode(selectedNodeId.value) }
-function removeEdge(source: string, target: string) {
-  const src = steps.value.find(s => s.id === source)
-  if (!src) return
-  src.next = (src.next || []).filter(n => n !== target)
-  syncFlow()
-}
+  const dependedKeys = new Set<string>()
+  for (const j of jobs.value) {
+    for (const nk of j.needs || []) {
+      if (byKey.has(nk) && nk !== j.key) dependedKeys.add(nk)
+    }
+  }
 
-function requireExpandedBranch(): boolean {
-  if (planMode.value && expandedJob.value === null) { message.warning('请先点击展开一个任务分支再添加节点'); return false }
-  return true
-}
-function insertBeforeStep(kind: string, targetId: string) {
-  const list = steps.value
-  const target = list.find(s => s.id === targetId)
-  if (!target) return
-  const ns = newStep(kind)
-  const idx = list.indexOf(target)
-  list.forEach(s => { if ((s.next || []).includes(target.id)) s.next = (s.next || []).map(x => x === target.id ? ns.id : x) })
-  ns.next = [target.id]
-  ns.position = { x: target.position.x - 240, y: target.position.y }
-  steps.value = [...list.slice(0, idx), ns, ...list.slice(idx)]
-  selectedNodeId.value = ns.id
-  syncFlow()
-}
-function prependBranch(kind: string) {
-  if (!requireExpandedBranch()) return
-  const list = steps.value
-  const ns = newStep(kind)
-  const targets = new Set(list.flatMap(s => s.next || []))
-  const roots = list.filter(s => !targets.has(s.id))
-  ns.next = roots.map(r => r.id)
-  ns.position = { x: 160, y: roots[0]?.position.y || 160 }
-  steps.value = [ns, ...list]
-  selectedNodeId.value = ns.id
-  syncFlow()
-}
-function appendBranchEnd(kind: string) {
-  if (!requireExpandedBranch()) return
-  const list = steps.value
-  const terminals = list.filter(s => !(s.next || []).some(t => list.some(x => x.id === t)))
-  const ns = newStep(kind)
-  ns.position = { x: (terminals[0]?.position.x || 300) + 240, y: terminals[0]?.position.y || 160 }
-  if (terminals.length) terminals.forEach(t => { t.next = [...(t.next || []), ns.id] })
-  steps.value = [...list, ns]
-  selectedNodeId.value = ns.id
-  syncFlow()
-}
-
-// 画布右键菜单：节点 / 连线 / 空白处分别提供添加、删除、布局操作
-const canvasCtx = reactive<{ show: boolean; x: number; y: number; items: CtxItem[]; nodeId: string; jobIdx: number; edge: any; flowPos: any }>({ show: false, x: 0, y: 0, items: [], nodeId: '', jobIdx: -1, edge: null, flowPos: null })
-function onDocClick() { canvasCtx.show = false }
-document.addEventListener('click', onDocClick)
-const addKindChildren = (prefix: string): CtxItem[] => Object.entries(NODE_KINDS).map(([k, v]) => ({ key: prefix + k, label: '+ ' + v.label }))
-function realStepId(nodeId: string): string | null {
-  const m = String(nodeId).match(/^j(\d+)__k(\d+)$/)
-  if (m) { const list = jobModels.value[Number(m[1])] || []; return list[Number(m[2])]?.id || null }
-  return nodeId
-}
-function removeJobBranch(i: number) {
-  if (i < 0 || i >= jobDefs.value.length) return
-  jobDefs.value.splice(i, 1); jobModels.value.splice(i, 1)
-  if (expandedJob.value === i) expandedJob.value = null
-  else if (expandedJob.value !== null && expandedJob.value > i) expandedJob.value--
-  if (activeJobIdx.value >= jobDefs.value.length) activeJobIdx.value = Math.max(0, jobDefs.value.length - 1)
-  selectedNodeId.value = ''
-  syncPlanFlow()
-  message.success('已删除任务分支（保存后生效）')
-}
-function showCanvasCtx(e: MouseEvent) {
-  if (mode.value !== 'canvas') return
-  e.preventDefault(); e.stopPropagation()
-  const el = e.target as HTMLElement
-  const nodeEl = el.closest('.vue-flow__node') as HTMLElement | null
-  const edgeEl = el.closest('.vue-flow__edge') as HTMLElement | null
-  canvasCtx.x = Math.max(8, Math.min(e.clientX, window.innerWidth - 200))
-  canvasCtx.y = Math.max(8, Math.min(e.clientY, window.innerHeight - 320))
-  canvasCtx.jobIdx = -1
-  if (nodeEl) {
-    const nid = nodeEl.getAttribute('data-id') || ''
-    canvasCtx.edge = null
-    const jm = nid.match(/^j(\d+)__k(\d+)$/)
-    if (jm) {
-      const j = Number(jm[1]); const k = Number(jm[2])
-      expandedJob.value = j; activeJobIdx.value = j
-      steps.value = jobModels.value[j] || []
-      loadFormFromJob(j)
-      const realId = steps.value[k]?.id || ''
-      canvasCtx.nodeId = realId; selectedNodeId.value = realId
-      canvasCtx.items = [
-        { key: 'edit-node', label: '编辑节点属性' },
-        { key: 'insert-before', label: '向前插入（在此节点之前）', children: addKindChildren('before:') },
-        { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
-        { divider: true },
-        { key: 'del-node', label: '删除此节点', danger: true }
-      ]
-    } else if (nid.startsWith('job__')) {
-      const j = Number(nid.slice(5))
-      canvasCtx.nodeId = ''; canvasCtx.jobIdx = j
-      canvasCtx.items = [
-        { key: 'toggle-job', label: expandedJob.value === j ? '收起该任务分支' : '展开/编辑该任务分支' },
-        { key: 'add-to-job', label: '+ 添加节点到该分支', children: addKindChildren('addjob:') },
-        { divider: true },
-        { key: 'del-job', label: '删除该任务分支', danger: true }
-      ]
-    } else if (nid === '__start') {
-      canvasCtx.nodeId = ''; canvasCtx.jobIdx = -1
-      canvasCtx.items = [{ key: 'prepend', label: '+ 向前添加节点（开始后）', children: addKindChildren('startadd:') }]
-    } else if (nid === '__end') {
-      canvasCtx.nodeId = ''; canvasCtx.jobIdx = -1
-      canvasCtx.items = [{ key: 'append-end', label: '+ 在结束前添加（审批等）', children: addKindChildren('endadd:') }]
+  const rawEdges: Array<{ from: string; to: string; active: boolean }> = []
+  for (const j of jobs.value) {
+    const validNeeds = (j.needs || []).filter(nk => byKey.has(nk) && nk !== j.key)
+    if (!validNeeds.length) {
+      rawEdges.push({ from: '__start__', to: j.key, active: activeKey === j.key })
     } else {
-      canvasCtx.nodeId = nid; selectedNodeId.value = nid
-      canvasCtx.items = [
-        { key: 'edit-node', label: '编辑节点属性' },
-        { key: 'insert-before', label: '向前插入（在此节点之前）', children: addKindChildren('before:') },
-        { key: 'add-after', label: '+ 添加下游节点', children: addKindChildren('add-after:') },
-        { divider: true },
-        { key: 'del-node', label: '删除此节点', danger: true }
-      ]
+      for (const nk of validNeeds) {
+        rawEdges.push({ from: nk, to: j.key, active: activeKey === j.key || activeKey === nk })
+      }
     }
-  } else if (edgeEl) {
-    const eid = edgeEl.getAttribute('data-id') || ''
-    canvasCtx.edge = vfEdges.value.find((x: any) => x.id === eid) || null
-    canvasCtx.nodeId = ''
-    canvasCtx.items = [{ key: 'del-edge', label: '删除连线', danger: true }]
+    if (!dependedKeys.has(j.key)) {
+      rawEdges.push({ from: j.key, to: '__end__', active: activeKey === j.key })
+    }
+  }
+
+  function portPos(key: string, side: 'in' | 'out') {
+    const el = wrap!.querySelector(`[data-port-${side}="${CSS.escape(key)}"]`) as HTMLElement | null
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return {
+      x: r.left - wrapRect.left + r.width / 2,
+      y: r.top - wrapRect.top + r.height / 2,
+    }
+  }
+
+  rawEdges.sort((a, b) => Number(a.active) - Number(b.active))
+  const computedPaths: DagEdgePath[] = []
+  for (const e of rawEdges) {
+    const p1 = portPos(e.from, 'out')
+    const p2 = portPos(e.to, 'in')
+    if (!p1 || !p2) continue
+    const dx = Math.max(44, Math.abs(p2.x - p1.x) * 0.52)
+    const d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${(p1.x + dx).toFixed(1)} ${p1.y.toFixed(1)}, ${(p2.x - dx).toFixed(1)} ${p2.y.toFixed(1)}, ${(p2.x - 3).toFixed(1)} ${p2.y.toFixed(1)}`
+    computedPaths.push({ id: `${e.from}->${e.to}`, d, active: e.active })
+  }
+  dagEdges.value = computedPaths
+}
+
+function scheduleDrawDag() {
+  if (rafId !== null) cancelAnimationFrame(rafId)
+  rafId = requestAnimationFrame(() => {
+    rafId = null
+    nextTick(() => drawDagConnections())
+  })
+}
+
+watch([jobs, selectedJobId, selectedStepId, inspectorTab, paletteCollapsed, mode], () => {
+  if (!suppressDirty) dirty.value = true
+  scheduleDrawDag()
+}, { deep: true })
+
+watch(form, () => {
+  if (!suppressDirty) dirty.value = true
+}, { deep: true })
+
+// 浮动 9 类节点插入浮层
+const picker = reactive({
+  open: false,
+  jobId: '',
+  insertIndex: 0,
+  left: 120,
+  top: 120,
+  query: '',
+})
+
+const pickerJobName = computed(() => jobs.value.find(j => j.id === picker.jobId)?.name || '当前分支')
+
+const filteredPickerGroups = computed(() => {
+  const kw = picker.query.trim().toLowerCase()
+  return PALETTE_GROUPS.map(grp => ({
+    group: grp,
+    items: Object.entries(NODE_META)
+      .filter(([k, v]) => v.group === grp && (!kw || v.label.toLowerCase().includes(kw) || k.includes(kw)))
+      .map(([kind, meta]) => ({ kind, ...meta })),
+  })).filter(g => g.items.length > 0)
+})
+
+function openInsertPicker(jobId: string, insertIndex: number, ev: MouseEvent) {
+  if (isReadOnly.value) return
+  ev.stopPropagation()
+  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
+  const popW = 300
+  const popH = 380
+  let left = rect.left + rect.width / 2 - popW / 2
+  let top = rect.bottom + 8
+  if (left + popW > window.innerWidth - 12) left = window.innerWidth - popW - 12
+  if (left < 12) left = 12
+  if (top + popH > window.innerHeight - 12) top = Math.max(12, rect.top - popH - 8)
+  picker.jobId = jobId
+  picker.insertIndex = insertIndex
+  picker.left = Math.round(left)
+  picker.top = Math.round(top)
+  picker.query = ''
+  picker.open = true
+}
+
+function closeInsertPicker() {
+  picker.open = false
+}
+
+function createTypedStep(kind: string): FlowStepModel {
+  const ns = newStep(kind)
+  const meta = NODE_META[kind] || NODE_META.shell
+  ns.name = meta.label
+  if (kind === 'shell' || kind === 'deploy') ns.cmd = meta.defaultCmd
+  else if (kind === 'health_check' || kind === 'run_tests') ns.base_url = meta.defaultCmd
+  else if (kind === 'ai_api_test') { ns.openapi = 'openapi.yaml'; ns.base_url = 'http://127.0.0.1:8080' }
+  else if (kind === 'remote_action') ns.action_id = meta.defaultCmd
+  else if (kind === 'ui_test') ns.script = meta.defaultCmd
+  else if (kind === 'upload') ns.local = meta.defaultCmd
+  return ns
+}
+
+function pickInsertKind(kind: string) {
+  const job = jobs.value.find(j => j.id === picker.jobId)
+  if (!job) { closeInsertPicker(); return }
+  pushUndoSnapshot()
+  const ns = createTypedStep(kind)
+  job.steps.splice(picker.insertIndex, 0, ns)
+  selectedJobId.value = job.id
+  selectedStepId.value = ns.id
+  inspectorTab.value = 'step'
+  closeInsertPicker()
+  message.success(`已插入「${ns.name}」到 ${job.name} #${picker.insertIndex + 1}`)
+}
+
+// 左侧节点库拖拽 / 点击添加
+const draggingKind = ref<string | null>(null)
+const dragOverJobId = ref<string | null>(null)
+
+function onPaletteDragStart(kind: string, ev: DragEvent) {
+  if (isReadOnly.value) return
+  draggingKind.value = kind
+  ev.dataTransfer?.setData('text/plain', kind)
+}
+
+function onPaletteClick(kind: string) {
+  if (isReadOnly.value) return
+  const targetJob = selectedJob.value || jobs.value[0]
+  if (!targetJob) return
+  pushUndoSnapshot()
+  const ns = createTypedStep(kind)
+  targetJob.steps.push(ns)
+  selectedJobId.value = targetJob.id
+  selectedStepId.value = ns.id
+  inspectorTab.value = 'step'
+  message.success(`已追加「${ns.name}」到 ${targetJob.name}`)
+}
+
+function onJobDrop(jobId: string, ev: DragEvent) {
+  ev.preventDefault()
+  dragOverJobId.value = null
+  if (isReadOnly.value) return
+  const kind = draggingKind.value || ev.dataTransfer?.getData('text/plain')
+  draggingKind.value = null
+  if (!kind || !NODE_META[kind]) return
+  const job = jobs.value.find(j => j.id === jobId)
+  if (!job) return
+  pushUndoSnapshot()
+  const ns = createTypedStep(kind)
+  job.steps.push(ns)
+  selectedJobId.value = job.id
+  selectedStepId.value = ns.id
+  inspectorTab.value = 'step'
+  message.success(`已拖入「${ns.name}」到 ${job.name}`)
+}
+
+// Job 分支管理
+function uniqueJobKey(base = 'job'): string {
+  const existing = new Set(jobs.value.map(j => j.key))
+  let idx = jobs.value.length + 1
+  while (existing.has(`${base}_${idx}`)) idx++
+  return `${base}_${idx}`
+}
+
+function addJobBranch(needs: string[] = []) {
+  if (isReadOnly.value) return
+  pushUndoSnapshot()
+  const key = uniqueJobKey('job')
+  const ns = createTypedStep('shell')
+  const nj: JobModel = {
+    id: uid('j'),
+    key,
+    name: `任务分支 ${jobs.value.length + 1}`,
+    target: form.target || 'local',
+    target_server: form.target_server || '',
+    needs: [...needs],
+    steps: [ns],
+  }
+  jobs.value.push(nj)
+  selectedJobId.value = nj.id
+  selectedStepId.value = ns.id
+  inspectorTab.value = 'job'
+  message.success(`已新建任务分支「${nj.name}」`)
+}
+
+function addParallelInStage(stageIdx: number) {
+  const col = stageLayout.value.stages[stageIdx] || []
+  const sampleNeeds = col[0]?.needs ? [...col[0].needs] : []
+  addJobBranch(sampleNeeds)
+}
+
+async function deleteJobBranch(job: JobModel) {
+  if (isReadOnly.value || jobs.value.length <= 1) return
+  const ok = await confirmDialog(dialog, {
+    title: '删除任务分支',
+    content: `确认删除任务分支「${job.name}」及其下 ${job.steps.length} 个步骤？`,
+    positiveText: '确认删除',
+    negativeText: '取消',
+  })
+  if (!ok) return
+  pushUndoSnapshot()
+  jobs.value = jobs.value.filter(j => j.id !== job.id)
+  for (const j of jobs.value) {
+    j.needs = (j.needs || []).filter(nk => nk !== job.key)
+  }
+  ensureSelection()
+  message.success(`已删除分支「${job.name}」`)
+}
+
+function toggleJobNeed(job: JobModel, upstreamKey: string, checked: boolean) {
+  if (isReadOnly.value) return
+  pushUndoSnapshot()
+  const cur = new Set(job.needs || [])
+  if (checked) cur.add(upstreamKey)
+  else cur.delete(upstreamKey)
+  job.needs = Array.from(cur)
+}
+
+function onJobKeyBlur(job: JobModel, oldKey: string) {
+  const cleaned = job.key.trim().replace(/[^\w-]/g, '_') || oldKey
+  if (cleaned === oldKey) { job.key = oldKey; return }
+  if (jobs.value.some(j => j.id !== job.id && j.key === cleaned)) {
+    message.warning(`分支标识 ${cleaned} 已存在`)
+    job.key = oldKey
+    return
+  }
+  job.key = cleaned
+  for (const j of jobs.value) {
+    if (j.needs?.includes(oldKey)) {
+      j.needs = j.needs.map(nk => (nk === oldKey ? cleaned : nk))
+    }
+  }
+}
+
+// 步骤操作：选择、上移、下移、复制、禁用、删除
+function selectJob(job: JobModel) {
+  selectedJobId.value = job.id
+  inspectorTab.value = 'job'
+}
+
+function selectStep(job: JobModel, step: FlowStepModel) {
+  selectedJobId.value = job.id
+  selectedStepId.value = step.id
+  inspectorTab.value = 'step'
+}
+
+function moveStep(job: JobModel, idx: number, delta: -1 | 1) {
+  if (isReadOnly.value) return
+  const nextIdx = idx + delta
+  if (nextIdx < 0 || nextIdx >= job.steps.length) return
+  pushUndoSnapshot()
+  const [item] = job.steps.splice(idx, 1)
+  job.steps.splice(nextIdx, 0, item)
+}
+
+function duplicateStep(job: JobModel, idx: number) {
+  if (isReadOnly.value) return
+  const cur = job.steps[idx]
+  if (!cur) return
+  pushUndoSnapshot()
+  const copy = JSON.parse(JSON.stringify(cur)) as FlowStepModel
+  copy.id = newStep(cur.kind).id
+  copy.name = `${cur.name} 副本`
+  job.steps.splice(idx + 1, 0, copy)
+  selectedJobId.value = job.id
+  selectedStepId.value = copy.id
+  inspectorTab.value = 'step'
+  message.success(`已复制步骤「${copy.name}」`)
+}
+
+function isStepDisabled(step: FlowStepModel | null): boolean {
+  return !!step && (step.if_expr || '').trim() === 'false'
+}
+
+function toggleStepDisabled(step: FlowStepModel) {
+  if (isReadOnly.value) return
+  pushUndoSnapshot()
+  if (isStepDisabled(step)) {
+    step.if_expr = ''
+    message.success(`已恢复启用「${step.name}」`)
   } else {
-    canvasCtx.nodeId = ''; canvasCtx.edge = null
-    const host = (e.currentTarget as HTMLElement).getBoundingClientRect()
-    canvasCtx.flowPos = screenToFlowCoordinate({ x: e.clientX - host.left, y: e.clientY - host.top })
-    canvasCtx.items = [
-      { key: 'add-here', label: '+ 添加节点', children: addKindChildren('add-here:') },
-      { divider: true },
-      { key: 'auto-layout', label: '自动布局' },
-      { key: 'auto-wire', label: '顺序串联' },
-      { key: 'fit-view', label: '适应视图' }
-    ]
+    step.if_expr = 'false'
+    message.info(`已禁用「${step.name}」（运行时将跳过）`)
   }
-  canvasCtx.show = true
 }
-function onCanvasCtxSelect(key: string) {
-  canvasCtx.show = false
-  if (key.startsWith('startadd:')) { prependBranch(key.slice(9)); return }
-  if (key.startsWith('endadd:')) { appendBranchEnd(key.slice(7)); return }
-  if (key.startsWith('before:')) { insertBeforeStep(key.slice(7), canvasCtx.nodeId); return }
-  if (key === 'edit-node') { selectedNodeId.value = canvasCtx.nodeId; return }
-  if (key === 'del-node') { if (canvasCtx.nodeId) removeNode(canvasCtx.nodeId); return }
-  if (key === 'toggle-job') { toggleExpandJob(canvasCtx.jobIdx); return }
-  if (key === 'del-job') { delJobBranch(canvasCtx.jobIdx); return }
-  if (key === 'del-edge') {
-    if (!canvasCtx.edge) return
-    const s = realStepId(canvasCtx.edge.source); const t = realStepId(canvasCtx.edge.target)
-    if (!s || !t || s.startsWith('__') || t.startsWith('__')) { message.warning('开始/结束的连线不能删除'); return }
-    const mm = String(canvasCtx.edge.source).match(/^j(\d+)__/)
-    if (mm) { const j = Number(mm[1]); expandedJob.value = j; activeJobIdx.value = j; steps.value = jobModels.value[j] || [] }
-    removeEdge(s, t); return
+
+function deleteStep(job: JobModel, idx: number) {
+  if (isReadOnly.value) return
+  const removed = job.steps[idx]
+  if (!removed) return
+  pushUndoSnapshot()
+  job.steps.splice(idx, 1)
+  if (selectedStepId.value === removed.id) {
+    selectedStepId.value = job.steps[Math.max(0, idx - 1)]?.id || ''
   }
-  if (key.startsWith('add-after:')) {
-    if (planMode.value && expandedJob.value === null) { message.warning('请先点击展开任务分支再添加节点'); return }
-    addNodeAt(key.slice(10), undefined, canvasCtx.nodeId)
-  } else if (key.startsWith('add-here:')) {
-    if (planMode.value && expandedJob.value === null) { message.warning('请先点击展开任务分支再添加节点'); return }
-    addNodeAt(key.slice(9), canvasCtx.flowPos || undefined)
-  } else if (key.startsWith('addjob:')) {
-    const j = canvasCtx.jobIdx
-    if (expandedJob.value !== j) toggleExpandJob(j)
-    const list = jobModels.value[j] || []
-    addNodeAt(key.slice(7), undefined, list.length ? list[list.length - 1].id : undefined)
+  message.info(`已删除步骤「${removed.name}」`)
+}
+
+function stepSummary(s: FlowStepModel): string {
+  if (s.kind === 'shell' || s.kind === 'deploy') return (s.cmd || '').split('\n')[0] || '（未配置脚本）'
+  if (s.kind === 'health_check') return s.base_url || s.services || '（未配置探活目标）'
+  if (s.kind === 'run_tests') return s.base_url || '（未配置测试目标）'
+  if (s.kind === 'ai_api_test') return s.openapi || s.base_url || '（未配置 OpenAPI）'
+  if (s.kind === 'remote_action') return s.action_id || '（未配置 action_id）'
+  if (s.kind === 'ui_test') return s.script || '（未配置脚本）'
+  if (s.kind === 'approval') return s.approvers?.length ? `审批人：${s.approvers.join(', ')}` : '任意管理员审批'
+  if (s.kind === 'upload') return s.local ? `${s.local} → ${s.remote_dir || '默认目录'}` : '（未配置上传路径）'
+  return '（未配置）'
+}
+
+// 变量快捷插入芯片（入参 / 环境变量与凭据 / 上游 Job）
+const inputVarChips = ['${{ inputs.BRANCH }}', '${{ inputs.ENV }}', '${{ inputs.TAG }}']
+const envAndSecretChips = computed(() => {
+  const fromForm = form.envRows
+    .filter(r => r.key.trim())
+    .map(r => (r.source === 'cred' ? `\${{ secrets.${r.key.trim()} }}` : `\${{ env.${r.key.trim()} }}`))
+  return Array.from(new Set(fromForm))
+})
+const upstreamVarChips = computed(() => {
+  const needs = selectedJob.value?.needs || []
+  return needs.flatMap(nk => [`\${{ needs.${nk}.outputs.artifact }}`, `\${{ needs.${nk}.result }}`])
+})
+
+function insertVarToken(token: string) {
+  if (isReadOnly.value || !selectedStep.value) return
+  const s = selectedStep.value
+  if (lastFocusedField.value === 'if') {
+    const cur = s.if_expr || ''
+    s.if_expr = cur ? `${cur} ${token}` : token
+    message.success(`已插入到条件表达式：${token}`)
+    return
   }
-  else if (key === 'auto-layout') doAutoLayout()
-  else if (key === 'auto-wire') autoWireChain()
-  else if (key === 'fit-view') fitView({ padding: 0.2, duration: 300 })
-}
-async function delJobBranch(i: number) {
-  if (i < 0) return
-  const name = jobDefs.value[i]?.name || ''
-  if (!await confirmDialog(dialog, { title: '删除任务分支', content: `确认删除任务分支「${name}」？（保存后生效）`, positiveText: '确认删除', negativeText: '取消' })) return
-  removeJobBranch(i)
-}
-
-function doAutoLayout() {
-  steps.value = autoLayout(steps.value)
-  syncFlow()
-  nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+  const field: keyof FlowStepModel =
+    s.kind === 'shell' || s.kind === 'deploy' ? 'cmd'
+      : s.kind === 'health_check' || s.kind === 'run_tests' || s.kind === 'ai_api_test' ? 'base_url'
+        : s.kind === 'ui_test' ? 'script'
+          : s.kind === 'upload' ? 'local'
+            : 'cmd'
+  const cur = String((s as any)[field] || '')
+  const sep = field === 'cmd' && cur && !cur.endsWith(' ') && !cur.endsWith('\n') ? ' ' : ''
+  ;(s as any)[field] = `${cur}${sep}${token}`
+  message.success(`已插入变量：${token}`)
 }
 
-function autoWireChain() {
-  for (let i = 0; i < steps.value.length - 1; i++) {
-    const a = steps.value[i]
-    const b = steps.value[i + 1]
-    if (!a.next.includes(b.id)) a.next = [...a.next, b.id]
+// 串联泳道内部步骤并转后端结构
+function serializeJobSteps(list: FlowStepModel[]) {
+  const cloned = list.map(s => ({ ...s, next: [] as string[] }))
+  for (let i = 0; i < cloned.length - 1; i++) {
+    cloned[i].next = [cloned[i + 1].id]
   }
-  steps.value = autoLayout(steps.value)
-  message.success('已按节点顺序自动串联无连线的节点')
+  return toBackendSteps(cloned)
 }
 
-function addUpstreamLink(targetId: string) {
-  const target = steps.value.find(s => s.id === targetId)
-  if (!target || !selectedStep.value || target.id === selectedNodeId.value) return
-  if (!selectedStep.value.next.includes(target.id)) selectedStep.value.next.push(target.id)
-  if (hasCycle(steps.value)) { selectedStep.value.next = selectedStep.value.next.filter(x => x !== target.id); message.warning('形成环，已取消') }
+// 工具链与环境变量转换
+const tcFromForm = () => Object.fromEntries(
+  Object.entries({ jdk: form.jdk, maven: form.maven, node: form.node, rust: form.rust, go: form.go, ...(form.customTc || {}) }).filter(([, v]) => v)
+)
+function tcOpts(tool: string, base: string[]) {
+  return [...new Set([...base, ...(detectedByTool.value[tool] || [])])].map(v => ({ label: v, value: v }))
 }
-
-function removeOutEdge(targetId: string) {
-  if (selectedStep.value) selectedStep.value.next = selectedStep.value.next.filter(n => n !== targetId)
+function tcPlaceholder(probeKey: string) {
+  return localProbe.value[probeKey] ? `本机 ${localProbe.value[probeKey]}` : '留空不校验'
 }
-
-const tcFromForm = () => Object.fromEntries(Object.entries({ jdk: form.jdk, maven: form.maven, node: form.node, rust: form.rust, go: form.go, ...(form.customTc || {}) }).filter(([, v]) => v))
-function tcOpts(tool: string, base: string[]) { return [...new Set([...base, ...(detectedByTool.value[tool] || [])])].map(v => ({ label: v, value: v })) }
 const envObjFromForm = () => {
   const o: Record<string, string> = {}
-  for (const r of form.envRows) if (r.key.trim()) o[r.key.trim()] = r.source === 'cred' && r.value ? `cred:${r.value}` : r.value
+  for (const r of form.envRows) {
+    if (r.key.trim()) o[r.key.trim()] = r.source === 'cred' && r.value ? `cred:${r.value}` : r.value
+  }
   return o
 }
 
-// YAML 模式切换
+function addArtifact() {
+  const v = newArtifact.value.trim()
+  if (!v) return
+  if (!form.artifacts.includes(v)) form.artifacts.push(v)
+  newArtifact.value = ''
+}
+
+// YAML 模式双向同步（Monaco）
+const yamlContainer = ref<HTMLElement | null>(null)
+const yamlText = ref('')
+const yamlError = ref('')
+const yamlErrorList = ref<string[]>([])
+let yamlEditor: YamlEditorHandle | null = null
+
 async function switchMode(next: 'canvas' | 'yaml') {
   if (next === mode.value) return
   if (next === 'yaml') {
@@ -579,19 +629,20 @@ async function switchMode(next: 'canvas' | 'yaml') {
       yamlEditor = createYamlEditor(yamlContainer.value, yamlText.value, v => { yamlText.value = v; yamlError.value = '' })
     }
     yamlEditor?.setValue(yamlText.value)
-    setTimeout(() => yamlEditor?.layout(), 50)
-    setTimeout(() => yamlEditor?.layout(), 200)
-    setTimeout(() => yamlEditor?.layout(), 500)
+    setTimeout(() => yamlEditor?.layout(), 60)
+    setTimeout(() => yamlEditor?.layout(), 220)
   } else {
     const ok = await applyYaml(false)
-    if (ok) mode.value = 'canvas'
+    if (ok) {
+      mode.value = 'canvas'
+      scheduleDrawDag()
+    }
   }
 }
 
 async function refreshYaml(forceGenerate = false) {
   try {
-    if (jobDefs.value.length > 1) {
-      // 未改过画布时展示仓库原文；画布已改过（dirty）则从画布最新状态生成，避免编辑器与画布不一致
+    if (jobs.value.length > 1) {
       if (!forceGenerate && !dirty.value && editId.value && form.repo_workflow_path.trim()) {
         const r = await api.get(`/pipelines/${editId.value}/workflow-yaml`)
         yamlText.value = r.content || ''
@@ -599,55 +650,91 @@ async function refreshYaml(forceGenerate = false) {
         yamlEditor?.setValue(yamlText.value)
         return
       }
-      const jobs = jobDefs.value.map((j: any, i: number) => ({
-        ...j, key: j.key || j.job_key || ('job-' + (i + 1)),
-        steps: toBackendSteps(jobModels.value[i] || [])
+      const payloadJobs = jobs.value.map((j, i) => ({
+        key: j.key || `job_${i + 1}`,
+        name: j.name || j.key || `job_${i + 1}`,
+        target: j.target || form.target || 'local',
+        target_server: j.target_server || '',
+        needs: j.needs || [],
+        toolchain: j.toolchain || tcFromForm(),
+        env: j.env || envObjFromForm(),
+        artifacts: j.artifacts || form.artifacts,
+        steps: serializeJobSteps(j.steps),
+        ...(j.checkout !== undefined ? { checkout: j.checkout } : {}),
       }))
-      if (expandedJob.value !== null) { jobs[expandedJob.value] = { ...jobs[expandedJob.value], steps: toBackendSteps(steps.value) } }
-      const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs })
+      const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs: payloadJobs })
       yamlText.value = r.yaml
       yamlErrorList.value = []
       yamlEditor?.setValue(r.yaml)
       return
     }
+    const single = jobs.value[0]
     const r = await api.post('/workflows/json-to-yaml', {
-      name: form.name || 'workflow', steps: toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, target: form.target
+      name: form.name || 'workflow',
+      steps: serializeJobSteps(single?.steps || []),
+      toolchain: tcFromForm(),
+      env: envObjFromForm(),
+      artifacts: form.artifacts,
+      target: single?.target || form.target,
     })
     yamlText.value = r.yaml
+    yamlErrorList.value = []
     yamlEditor?.setValue(r.yaml)
-  } catch (e) { message.error(errMsg(e)) }
+  } catch (e) {
+    message.error(errMsg(e))
+  }
 }
 
 async function applyYaml(showTip = true): Promise<boolean> {
-  yamlError.value = ''; yamlErrorList.value = []
-  if (jobDefs.value.length > 1 || /^jobs\s*:/m.test(yamlText.value)) {
+  yamlError.value = ''
+  yamlErrorList.value = []
+  const isMulti = jobs.value.length > 1 || /^jobs\s*:/m.test(yamlText.value)
+  if (isMulti) {
     try {
       const r = await api.post('/workflows/yaml-to-jobs', { yaml: yamlText.value })
-      const jobs = r.jobs || []
-      if (!jobs.length) { message.error('YAML 中未解析出 jobs'); return false }
-      jobDefs.value = jobs
-      jobModels.value = jobs.map((j: any) => autoLayout(fromBackendSteps(j.steps || [])))
-      planMode.value = jobDefs.value.length > 1
-      expandedJob.value = null; activeJobIdx.value = 0
-      steps.value = jobModels.value[0] || []
-      loadFormFromJob(0)
-      selectedNodeId.value = ''
+      const parsed = r.jobs || []
+      if (!parsed.length) { message.error('YAML 中未解析出 jobs'); return false }
+      jobs.value = parsed.map((j: any, i: number) => ({
+        id: uid('j'),
+        key: j.key || j.job_key || `job_${i + 1}`,
+        name: j.name || j.key || `任务分支 ${i + 1}`,
+        target: j.target || j.target_kind || form.target || 'local',
+        target_server: j.target_server || j.server || '',
+        needs: Array.isArray(j.needs) ? j.needs : (j.needs ? [String(j.needs)] : []),
+        steps: fromBackendSteps(j.steps || []),
+        toolchain: j.toolchain,
+        env: j.env,
+        artifacts: j.artifacts,
+        checkout: j.checkout === true ? true : (j.checkout === false ? false : undefined),
+      }))
+      selectedJobId.value = jobs.value[0]?.id || ''
+      selectedStepId.value = jobs.value[0]?.steps[0]?.id || ''
       mode.value = 'canvas'
-      if (planMode.value) { syncPlanFlow(); fitPlanSoon() } else {
-        syncFlow()
-        nextTick(() => fitView({ padding: 0.2, duration: 300 }))
-      }
       dirty.value = true
-      if (showTip) message.success(`YAML 已应用到画布（${jobDefs.value.length} 个任务分支）`)
+      scheduleDrawDag()
+      if (showTip) message.success(`YAML 已应用到泳道画布（${jobs.value.length} 个任务分支）`)
       return true
-    } catch (e) { yamlError.value = errMsg(e); yamlErrorList.value = [errMsg(e)]; yamlEditor?.setErrors([errMsg(e)]); message.error(errMsg(e)); return false }
+    } catch (e) {
+      yamlError.value = errMsg(e)
+      yamlErrorList.value = [errMsg(e)]
+      yamlEditor?.setErrors([errMsg(e)])
+      message.error(errMsg(e))
+      return false
+    }
   }
   try {
     const r = await api.post('/workflows/yaml-to-json', { yaml: yamlText.value })
-    const oldPos = new Map(steps.value.map(s => [s.id, s.position]))
-    const mapped = fromBackendSteps(r.steps)
-    for (const m of mapped) { const p = oldPos.get(m.id); if (p) m.position = p }
-    steps.value = autoLayout(mapped)
+    const mapped = fromBackendSteps(r.steps || [])
+    const existing = jobs.value[0]
+    jobs.value = [{
+      id: existing?.id || uid('j'),
+      key: existing?.key || 'main',
+      name: existing?.name || '主执行分支',
+      target: r.target || existing?.target || form.target || 'local',
+      target_server: existing?.target_server || form.target_server || '',
+      needs: [],
+      steps: mapped,
+    }]
     const tc = r.toolchain || {}
     form.jdk = tc.jdk || null; form.maven = tc.maven || null; form.node = tc.node || null; form.rust = tc.rust || null; form.go = tc.go || null
     const ctc: Record<string, string> = {}
@@ -655,13 +742,16 @@ async function applyYaml(showTip = true): Promise<boolean> {
     form.customTc = ctc
     if (r.artifacts) form.artifacts = [...r.artifacts]
     if (r.env) {
-      form.envRows = Object.entries(r.env).map(([k, v]) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
+      form.envRows = Object.entries(r.env).map(([k, v]) =>
+        String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) }
+      )
     }
-    selectedNodeId.value = ''
+    selectedJobId.value = jobs.value[0].id
+    selectedStepId.value = jobs.value[0].steps[0]?.id || ''
     mode.value = 'canvas'
-    syncFlow()
-    nextTick(() => fitView({ padding: 0.2, duration: 300 }))
-    if (showTip) message.success(`YAML 已应用到画布（${steps.value.length} 个节点）`)
+    dirty.value = true
+    scheduleDrawDag()
+    if (showTip) message.success(`YAML 已应用到画布（${mapped.length} 个步骤）`)
     return true
   } catch (e) {
     yamlError.value = errMsg(e)
@@ -670,6 +760,10 @@ async function applyYaml(showTip = true): Promise<boolean> {
     message.error(errMsg(e))
     return false
   }
+}
+
+function gotoYamlError(msg: string) {
+  yamlEditor?.gotoError(msg)
 }
 
 // 仓库 YAML 驱动
@@ -685,6 +779,7 @@ async function openRepoModal() {
   await loadRepoBranches()
   await scanRepoFiles()
 }
+
 async function loadRepoBranches() {
   if (!form.project_id) return
   try {
@@ -692,6 +787,7 @@ async function loadRepoBranches() {
     branchOptions.value = (r.branches || []).map((b: string) => ({ label: b, value: b }))
   } catch { branchOptions.value = [] }
 }
+
 async function scanRepoFiles() {
   if (!form.project_id) return
   repoScanning.value = true; chosenRepoFile.value = null
@@ -700,16 +796,18 @@ async function scanRepoFiles() {
     repoFiles.value = r.files || []
   } catch (e) { message.error(errMsg(e)); repoFiles.value = [] } finally { repoScanning.value = false }
 }
+
 async function importRepoFileToCanvas(f: any) {
   showRepoModal.value = false
   yamlText.value = f.content
-  mode.value = 'canvas'
   await applyYaml(true)
 }
-async function bindRepoFileToCanvas(f: any) {
+
+function bindRepoFileToCanvas(f: any) {
   form.repo_workflow_path = f.path
+  repoReadOnly.value = true
   showRepoModal.value = false
-  message.success(`已绑定仓库文件 ${f.path}：保存后每次手动触发都从该分支读取最新 YAML 执行`)
+  message.success(`已绑定仓库文件 ${f.path}：保存后每次触发将读取仓库最新 YAML`)
 }
 
 // Dry Run 预检
@@ -720,161 +818,276 @@ const dryResult = ref<any>(null)
 async function runDryRun() {
   dryRunOpen.value = true; dryRunning.value = true; dryResult.value = null
   try {
-    const payload: any = { toolchain: tcFromForm(), target: form.target }
-    if (mode.value === 'yaml' && yamlText.value.trim()) payload.yaml = yamlText.value
-    else payload.steps = toBackendSteps(steps.value)
+    const payload: any = { toolchain: tcFromForm(), target: selectedJob.value?.target || form.target }
+    if (mode.value === 'yaml' && yamlText.value.trim()) {
+      payload.yaml = yamlText.value
+    } else if (jobs.value.length > 1) {
+      await refreshYaml(true)
+      payload.yaml = yamlText.value
+    } else {
+      payload.steps = serializeJobSteps(jobs.value[0]?.steps || [])
+    }
     const r = await api.post('/workflows/dry-run', payload)
     dryResult.value = r
     yamlEditor?.setErrors(r.errors || [])
     if (r.errors?.length) yamlErrorList.value = r.errors
-  } catch (e) { dryResult.value = { ok: false, errors: [errMsg(e)], warnings: [], levels: [] }; yamlErrorList.value = [errMsg(e)] } finally { dryRunning.value = false }
+  } catch (e) {
+    dryResult.value = { ok: false, errors: [errMsg(e)], warnings: [], levels: [] }
+    yamlErrorList.value = [errMsg(e)]
+  } finally {
+    dryRunning.value = false
+  }
 }
 
-// 保存与试跑
+// 保存工作流
 async function saveWorkflow(showTip = true): Promise<string | null> {
   if (mode.value === 'yaml') {
     const ok = await applyYaml(false)
     if (!ok) return null
   }
-  if (!form.name.trim()) { message.warning('请填写工作流名称（顶部工具栏）'); return null }
-  if (!form.project_id) { message.warning('请先到任务区创建项目，再创建工作流'); selectedNodeId.value = ''; return null }
-  const multiPlan = jobDefs.value.length > 1
-  if (!multiPlan && !steps.value.length) { message.warning('画布上至少需要一个节点'); return null }
+  if (!form.name.trim()) { message.warning('请填写工作流名称'); return null }
+  if (!form.project_id) { message.warning('请先到任务区创建项目，再创建工作流'); inspectorTab.value = 'global'; return null }
+  if (stageLayout.value.hasCycle) { message.error('检测到 Job 依赖闭环，请先在右侧检查器调整 needs'); return null }
+  const multiPlan = jobs.value.length > 1
+  if (!multiPlan && !(jobs.value[0]?.steps.length)) { message.warning('画布上至少需要一个步骤'); return null }
+
   saving.value = true
   try {
-    const pid = form.project_id
+    const primary = jobs.value[0]
     const payload: any = {
-      project_id: pid, name: form.name.trim(), trigger: 'manual', target: form.target, server: form.target_server.trim(),
-      steps: toBackendSteps(steps.value), toolchain: tcFromForm(), env: envObjFromForm(), artifacts: form.artifacts, enabled: true,
-      repo_workflow_path: form.repo_workflow_path.trim()
+      project_id: form.project_id,
+      name: form.name.trim(),
+      trigger: form.trigger || 'manual',
+      target: primary?.target || form.target || 'local',
+      server: (primary?.target_server || form.target_server || '').trim(),
+      steps: serializeJobSteps(primary?.steps || []),
+      toolchain: tcFromForm(),
+      env: envObjFromForm(),
+      artifacts: form.artifacts,
+      enabled: form.enabled !== false,
+      repo_workflow_path: form.repo_workflow_path.trim(),
     }
     if (multiPlan) {
-      if (expandedJob.value !== null) syncFormToJob(expandedJob.value)
-      const jobs = jobDefs.value.map((j: any, i: number) => ({ ...j, steps: toBackendSteps(jobModels.value[i] || []) }))
-      payload.jobs = jobs; payload.steps = jobs[0]?.steps || []
+      const serializedJobs = jobs.value.map((j, i) => ({
+        key: j.key || `job_${i + 1}`,
+        name: j.name || j.key || `任务分支 ${i + 1}`,
+        target: j.target || form.target || 'local',
+        target_server: (j.target_server || '').trim(),
+        needs: j.needs || [],
+        toolchain: j.toolchain || tcFromForm(),
+        env: j.env || envObjFromForm(),
+        artifacts: j.artifacts || form.artifacts,
+        steps: serializeJobSteps(j.steps),
+        ...(j.checkout !== undefined ? { checkout: j.checkout } : {}),
+      }))
+      payload.jobs = serializedJobs
+      payload.steps = serializedJobs[0]?.steps || []
     }
     let id = editId.value
     if (id) await api.put(`/pipelines/${id}`, payload)
     else { const r = await api.post('/pipelines', payload); id = r.id; editId.value = id }
     dirty.value = false
-    if (route.query.new || route.query.clone || route.query.id !== String(id)) router.replace({ path: '/flow-editor', query: { id: String(id) } })
+    if (route.query.new || route.query.clone || route.query.id !== String(id)) {
+      router.replace({ path: '/flow-editor', query: { id: String(id) } })
+    }
     if (showTip) message.success('工作流已保存')
     loadLists()
     return id
-  } catch (e) { message.error(errMsg(e)); return null } finally { saving.value = false }
+  } catch (e) {
+    message.error(errMsg(e))
+    return null
+  } finally {
+    saving.value = false
+  }
 }
 
 const showRun = ref(false)
-const runBranch = ref('main')
-const runParamsText = ref('')
-const runningNow = ref(false)
-
-async function runWorkflow() {
+async function saveAndOpenRun() {
   const id = await saveWorkflow(false)
-  if (!id) return
-  const params: Record<string, string> = {}
-  for (const line of runParamsText.value.split('\n')) {
-    const i = line.indexOf('=')
-    if (i > 0) params[line.slice(0, i).trim()] = line.slice(i + 1).trim()
-  }
-  runningNow.value = true
-  try {
-    const r = await api.post(`/pipelines/${id}/run`, { branch: runBranch.value || form.default_branch || 'main', params })
-    showRun.value = false
-    message.success('已触发构建，前往运行详情查看拓扑执行')
-    if (r.run_id) router.push(`/runs/${r.run_id}`)
-    else router.push(`/builds?id=${r.build_id}`)
-  } catch (e) { message.error(errMsg(e)) } finally { runningNow.value = false }
+  if (id) showRun.value = true
 }
 
+// 列表与选项
 async function loadLists() {
-  // 首屏只拉快速接口；/targets 工具链探测较慢，后台异步加载不阻塞画布首次渲染
-  const [p, pr, c, m, sv, ct] = await Promise.all([api.get('/pipelines'), api.get('/projects'), api.get('/credentials'), api.get('/members'), api.get('/servers'), api.get('/toolchain-types')])
-  pipelines.value = p; projects.value = pr; creds.value = c; members.value = m || []; servers.value = sv || []; customTypes.value = ct || []
+  const [p, pr, c, m, sv, ct] = await Promise.all([
+    api.get('/pipelines'), api.get('/projects'), api.get('/credentials'),
+    api.get('/members'), api.get('/servers'), api.get('/toolchain-types'),
+  ])
+  pipelines.value = p || []; projects.value = pr || []; creds.value = c || []
+  members.value = m || []; servers.value = sv || []; customTypes.value = ct || []
 }
+
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
 const sshServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh').map((s: any) => ({ label: `${s.name}（${s.host}:${s.port}）`, value: s.id })))
 const uploadServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ftp').map((s: any) => ({ label: `${s.name}（${s.protocol.toUpperCase()} ${s.host}:${s.port}）`, value: s.id })))
+const credOptions = computed(() => creds.value.map((c: any) => ({ label: `${c.name}（${c.kind || 'secret'}）`, value: c.id || c.name })))
+const projectName = computed(() => projects.value.find((p: any) => p.id === form.project_id)?.name || '未指定')
 
 function loadFromPipeline(p: any) {
   editId.value = p.id
   const pr = projects.value.find((x: any) => x.id === p.project_id) || {}
   Object.assign(form, {
-    name: p.name, project_id: p.project_id, default_branch: pr.default_branch || 'main',
-    target: p.target_kind || 'local', target_server: p.target_server || '',
-    jdk: p.toolchain?.jdk || null, maven: p.toolchain?.maven || null, node: p.toolchain?.node || null, rust: p.toolchain?.rust || null, go: p.toolchain?.go || null,
-    artifacts: [...(p.artifacts || [])], enabled: p.enabled !== false, repo_workflow_path: p.repo_workflow_path || ''
+    name: p.name,
+    project_id: p.project_id,
+    default_branch: pr.default_branch || 'main',
+    trigger: p.trigger_kind || 'manual',
+    target: p.target_kind || 'local',
+    target_server: p.target_server || '',
+    jdk: p.toolchain?.jdk || null,
+    maven: p.toolchain?.maven || null,
+    node: p.toolchain?.node || null,
+    rust: p.toolchain?.rust || null,
+    go: p.toolchain?.go || null,
+    artifacts: [...(p.artifacts || [])],
+    enabled: p.enabled !== false,
+    repo_workflow_path: p.repo_workflow_path || '',
   })
   const ctc: Record<string, string> = {}
-  for (const [k, v] of Object.entries(p.toolchain || {})) if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
-  form.customTc = ctc
-  form.envRows = Object.entries(p.env || {}).map(([k, v]) => String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) })
-  jobDefs.value = Array.isArray(p.jobs) ? JSON.parse(JSON.stringify(p.jobs)) : []
-  jobModels.value = jobDefs.value.map((j: any) => autoLayout(fromBackendSteps(j.steps || [])))
-  activeJobIdx.value = 0
-  expandedJob.value = null
-  if (jobDefs.value.length > 1) {
-    planMode.value = true
-    steps.value = jobModels.value[0] || []
-    selectedNodeId.value = ''
-    syncPlanFlow()
-    fitPlanSoon()
-  } else {
-    planMode.value = false
-    const mapped = fromBackendSteps(p.steps || [])
-    steps.value = autoLayout(mapped)
-    selectedNodeId.value = ''
-    syncFlow()
-    nextTick(() => fitView({ padding: 0.2, duration: 300 }))
+  for (const [k, v] of Object.entries(p.toolchain || {})) {
+    if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
   }
+  form.customTc = ctc
+  form.envRows = Object.entries(p.env || {}).map(([k, v]) =>
+    String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) }
+  )
+
+  if (Array.isArray(p.jobs) && p.jobs.length > 0) {
+    jobs.value = p.jobs.map((j: any, i: number) => ({
+      id: uid('j'),
+      key: j.key || j.job_key || `job_${i + 1}`,
+      name: j.name || j.key || `任务分支 ${i + 1}`,
+      target: j.target || j.target_kind || form.target || 'local',
+      target_server: j.target_server || j.server || '',
+      needs: Array.isArray(j.needs) ? [...j.needs] : (j.needs ? [String(j.needs)] : []),
+      steps: fromBackendSteps(j.steps || []),
+      toolchain: j.toolchain,
+      env: j.env,
+      artifacts: j.artifacts,
+      checkout: j.checkout === true ? true : (j.checkout === false ? false : undefined),
+    }))
+  } else {
+    jobs.value = [{
+      id: uid('j'),
+      key: 'main',
+      name: '主执行分支',
+      target: form.target || 'local',
+      target_server: form.target_server || '',
+      needs: [],
+      steps: fromBackendSteps(p.steps || []),
+    }]
+  }
+  selectedJobId.value = jobs.value[0]?.id || ''
+  selectedStepId.value = jobs.value[0]?.steps[0]?.id || ''
+  inspectorTab.value = selectedStepId.value ? 'step' : 'job'
 }
 
+// 键盘快捷键与离页保护
+function onKeydown(e: KeyboardEvent) {
+  const mod = e.metaKey || e.ctrlKey
+  if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveWorkflow(true); return }
+  if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+    const tag = (e.target as HTMLElement)?.tagName
+    if (!['INPUT', 'TEXTAREA'].includes(tag)) { e.preventDefault(); undoCanvas() }
+    return
+  }
+  if (mod && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+    const tag = (e.target as HTMLElement)?.tagName
+    if (!['INPUT', 'TEXTAREA'].includes(tag)) { e.preventDefault(); redoCanvas() }
+    return
+  }
+  if (e.key === 'Escape' && picker.open) closeInsertPicker()
+}
 
-const projectName = computed(() => projects.value.find((p: any) => p.id === form.project_id)?.name || '未指定')
-watch(() => form.project_id, (pid) => {
-  const pr = projects.value.find((p: any) => p.id === pid)
-  if (pr) form.default_branch = pr.default_branch || 'main'
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (dirty.value) { e.preventDefault(); e.returnValue = '' }
+}
+
+onBeforeRouteLeave(async () => {
+  if (!dirty.value) return true
+  return await confirmDialog(dialog, {
+    title: '存在未保存的修改',
+    content: '离开当前页面将丢失尚未保存的工作流编辑，确认离开吗？',
+    positiveText: '放弃并离开',
+    negativeText: '留下继续编辑',
+  })
 })
 
 onMounted(async () => {
   suppressDirty = true
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('resize', scheduleDrawDag)
+
   api.get('/targets').then(r => {
     localProbe.value = r.local_probe || {}
     const dv: Record<string, string[]> = {}
     for (const i of (r.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
     detectedByTool.value = dv
   }).catch(() => {})
+
   await loadLists()
   if (route.query.id || route.query.clone) {
     const key = route.query.id || route.query.clone
     const p = pipelines.value.find((x: any) => x.id === key)
-    if (p) { loadFromPipeline(p); if (route.query.clone) { editId.value = null; form.name = `${p.name} - 副本` } }
-    else { steps.value = [newStep('shell')]; doAutoLayout() }
-  } else {
+    if (p) {
+      loadFromPipeline(p)
+      if (route.query.clone) { editId.value = null; form.name = `${p.name} - 副本` }
+    }
+  }
+  if (!jobs.value.length) {
     const firstP = (route.query.project_id && projects.value.find((x: any) => x.id === route.query.project_id)) || projects.value[0]
     if (firstP) Object.assign(form, { project_id: firstP.id, default_branch: firstP.default_branch || 'main' })
     form.name = String(route.query.name || '新建工作流')
-    const b = newStep('shell'); b.name = '构建'; b.cmd = 'bash build.sh'; b.next = []
-    const d = newStep('deploy'); d.name = '部署'; d.cmd = 'bash deploy.sh'; d.next = []
-    b.next = [d.id]
-    steps.value = [b, d]
-    steps.value = autoLayout(steps.value)
-    doAutoLayout()
+    const b = createTypedStep('shell'); b.name = '构建打包'; b.cmd = 'bash build.sh'
+    const d = createTypedStep('deploy'); d.name = '发布部署'; d.cmd = 'bash deploy.sh'
+    jobs.value = [{
+      id: uid('j'),
+      key: 'build_deploy',
+      name: '构建与发布',
+      target: 'local',
+      target_server: '',
+      needs: [],
+      steps: [b, d],
+    }]
+    selectedJobId.value = jobs.value[0].id
+    selectedStepId.value = b.id
+    inspectorTab.value = 'step'
   }
-  if (branchOptions.value.length === 0) loadRepoBranches().catch(() => {})
+
+  const targetNode = String(route.query.node || '')
+  if (targetNode) {
+    for (const j of jobs.value) {
+      const hit = j.steps.find(s => s.id === targetNode || s.name === targetNode)
+      if (hit) {
+        selectedJobId.value = j.id
+        selectedStepId.value = hit.id
+        inspectorTab.value = 'step'
+        break
+      }
+    }
+  }
+
+  if (!branchOptions.value.length) loadRepoBranches().catch(() => {})
   await nextTick()
+  if (stageWrapRef.value) {
+    resizeObs = new ResizeObserver(scheduleDrawDag)
+    resizeObs.observe(stageWrapRef.value)
+  }
+  scheduleDrawDag()
   dirty.value = false
   suppressDirty = false
 })
 
-onBeforeUnmount(() => { yamlEditor?.dispose(); yamlEditor = null; document.removeEventListener('click', onDocClick); window.removeEventListener('keydown', onKeydown); window.removeEventListener('beforeunload', onBeforeUnload) })
-
-const envTestCond = "params.ENV == 'test'"
-function gotoYamlError(msg: string) { yamlEditor?.gotoError(msg) }
-function insertSnippetExample() {
-  yamlEditor?.insert(`      - name: 并行A\n        run: echo A\n        group: g1\n      - name: 并行B\n        run: echo B\n        group: g1\n`)
-}
+onBeforeUnmount(() => {
+  yamlEditor?.dispose()
+  yamlEditor = null
+  resizeObs?.disconnect()
+  if (rafId !== null) cancelAnimationFrame(rafId)
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  window.removeEventListener('resize', scheduleDrawDag)
+})
 </script>
 
 <template>
@@ -882,355 +1095,838 @@ function insertSnippetExample() {
     <!-- 顶部工作台工具栏 -->
     <div class="studio-bar">
       <n-button size="small" quaternary @click="router.push('/pipelines')">← 返回</n-button>
-      <span class="bar-label">工作流名</span>
       <n-input v-model:value="form.name" size="small" class="wf-title-input" placeholder="输入工作流名称" />
-      <span class="bar-label">所属项目</span>
       <n-tag size="small" :bordered="false" type="info">{{ projectName }}</n-tag>
       <n-tag v-if="dirty" size="tiny" type="warning" :bordered="false">未保存</n-tag>
+      <n-tag v-else size="tiny" type="success" :bordered="false">已同步</n-tag>
+
       <n-divider vertical />
       <n-radio-group :value="mode" size="small" @update:value="(v: 'canvas' | 'yaml') => switchMode(v)">
-        <n-radio-button value="canvas">可视化 DAG 画布</n-radio-button>
-        <n-radio-button value="yaml">YAML 工作流</n-radio-button>
+        <n-radio-button value="canvas">多 Job 泳道画布</n-radio-button>
+        <n-radio-button value="yaml">YAML 源码</n-radio-button>
       </n-radio-group>
+
       <div class="spacer"></div>
+      <n-button size="small" quaternary @click="toggleDensity" title="切换信息密度">
+        {{ uiPrefs.density === 'compact' ? '紧凑' : '舒适' }}
+      </n-button>
+      <n-button size="small" quaternary @click="toggleTheme" title="切换暗色/亮色模式">
+        {{ uiPrefs.theme === 'dark' ? '☀️' : '🌙' }}
+      </n-button>
+      <n-divider vertical />
+      <n-button size="small" :disabled="!undoStack.length" @click="undoCanvas" title="Ctrl/Cmd + Z">↩ 撤销</n-button>
+      <n-button size="small" :disabled="!redoStack.length" @click="redoCanvas" title="Ctrl/Cmd + Y">↪ 重做</n-button>
       <n-button size="small" @click="openRepoModal">仓库 YAML 驱动</n-button>
       <n-button size="small" @click="runDryRun">Dry Run 预检</n-button>
       <n-button size="small" :loading="saving" @click="saveWorkflow(true)" title="Ctrl/Cmd + S">保存</n-button>
-      <n-button size="small" type="primary" @click="showRun = true; runBranch = form.default_branch">▶ 保存并试跑</n-button>
+      <n-button size="small" type="primary" :loading="saving" @click="saveAndOpenRun">▶ 保存并试跑</n-button>
     </div>
 
+    <!-- 仓库 YAML 驱动冲突提示栏 -->
+    <div v-if="form.repo_workflow_path.trim()" class="repo-banner">
+      <div class="repo-banner-text">
+        <b>⚠ 仓库 YAML 驱动中</b>
+        <span>当前绑定 <code class="kf-mono">{{ form.repo_workflow_path }}</code>，触发时将优先读取仓库最新文件。</span>
+      </div>
+      <div class="kf-flex">
+        <n-button size="tiny" secondary @click="repoReadOnly = !repoReadOnly">
+          {{ repoReadOnly ? '解锁本地试编辑' : '切为只读预览' }}
+        </n-button>
+        <n-button size="tiny" type="warning" @click="form.repo_workflow_path = ''; repoReadOnly = false; message.success('已解绑仓库 YAML，保存后转为平台画布托管')">
+          解绑转为平台托管
+        </n-button>
+      </div>
+    </div>
+
+    <!-- 三栏工作台主体 -->
     <div class="studio-body">
-      <!-- 画布视图 -->
       <template v-if="mode === 'canvas'">
-        <div class="canvas-wrap">
-          <div class="canvas-palette">
-            <span class="kf-muted">添加节点（选中某节点后再添加会自动连线）：</span>
-            <n-button size="tiny" secondary type="primary" @click="addNode('shell')">+ Shell</n-button>
-            <n-button size="tiny" secondary type="warning" @click="addNode('deploy')">+ 部署</n-button>
-            <n-button size="tiny" secondary type="success" @click="addNode('health_check')">+ 健康检查</n-button>
-            <n-button size="tiny" secondary type="success" @click="addNode('run_tests')">+ API 测试</n-button>
-            <n-button size="tiny" secondary type="info" @click="addNode('ai_api_test')">+ AI 测试</n-button>
-            <n-button size="tiny" secondary type="warning" @click="addNode('approval')">+ 人工审批</n-button>
-            <n-button size="tiny" secondary type="warning" @click="addNode('upload')">+ 上传产物</n-button>
-            <n-divider vertical />
-            <n-button size="tiny" @click="doAutoLayout">自动布局</n-button>
-            <n-button size="tiny" @click="autoWireChain">顺序串联</n-button>
+        <!-- 左栏：可折叠 9 类节点库 -->
+        <aside class="palette-pane" :class="{ collapsed: paletteCollapsed }">
+          <div class="palette-hd">
+            <span v-if="!paletteCollapsed" class="palette-title">节点库（9 类可拖拽）</span>
+            <n-button size="tiny" quaternary @click="paletteCollapsed = !paletteCollapsed" :title="paletteCollapsed ? '展开节点库' : '折叠节点库'">
+              {{ paletteCollapsed ? '»' : '«' }}
+            </n-button>
           </div>
-          <div v-if="jobDefs.length > 1" class="job-tabs">
-            <span class="kf-muted">点击任务节点展开分支；右键步骤可向前/向后插入或删除，右键「开始/结束」可在开始或结束前加节点</span>
-          </div>
-
-          <div class="vf-host" @contextmenu="showCanvasCtx">
-            <VueFlow v-model:nodes="vfNodes" v-model:edges="vfEdges" class="vf-canvas"
-              :min-zoom="0.2" :max-zoom="2" :default-viewport="{ zoom: 0.9, x: 60, y: 60 }" :delete-key-code="['Backspace', 'Delete']">
-              <template #node-workflow="nodeProps">
-                <FlowNode v-bind="nodeProps" />
-              </template>
-              <Background pattern-color="#cbd5e1" :gap="20" />
-              <Controls position="bottom-left" />
-              <MiniMap position="bottom-right" pannable zoomable />
-            </VueFlow>
-          </div>
-
-          <div v-if="!hintDismissed" class="canvas-hint" :style="{ top: jobDefs.length > 1 ? '92px' : '54px' }">
-            拖拽节点移动位置 · 从右侧圆点拉线到目标节点左侧圆点连线 · 右键空白处/节点/连线可添加或删除 · 也可按 Delete 删除
-            <span class="hint-close" @click="dismissHint">×</span>
-          </div>
-          <KfContextMenu :show="canvasCtx.show" :x="canvasCtx.x" :y="canvasCtx.y" :items="canvasCtx.items" @select="onCanvasCtxSelect" />
-        </div>
-
-        <!-- 右侧属性面板 -->
-        <div class="props-panel">
-          <template v-if="selectedStep">
-            <div class="panel-hd">
-              <b>节点属性</b>
-              <n-button size="tiny" text type="primary" @click="selectedNodeId = ''">← 全局配置</n-button>
-            </div>
-            <n-form label-placement="top" size="small">
-              <n-form-item label="节点名称"><n-input v-model:value="selectedStep.name" size="small" /></n-form-item>
-              <n-form-item label="节点类型">
-                <n-select v-model:value="selectedStep.kind" size="small" :options="[
-                  { label: 'Shell 命令 (shell)', value: 'shell' }, { label: '部署脚本 (deploy)', value: 'deploy' },
-                  { label: '健康检查 (health_check)', value: 'health_check' }, { label: 'API 用例 (run_tests)', value: 'run_tests' },
-                  { label: 'AI 测试 (ai_api_test)', value: 'ai_api_test' }, { label: '远端动作 (remote_action)', value: 'remote_action' },
-                  { label: '人工审批 (approval)', value: 'approval' }, { label: 'UI 自动化 (ui_test)', value: 'ui_test' },
-                  { label: 'SFTP/FTP 上传 (upload)', value: 'upload' }
-                ]" />
-              </n-form-item>
-
-              <n-form-item v-if="selectedStep.kind === 'shell' || selectedStep.kind === 'deploy'" label="执行命令 (run)">
-                <n-input v-model:value="selectedStep.cmd" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="kf-mono" size="small" placeholder="bash build.sh" />
-                <template #feedback><span class="kf-muted">支持多行脚本（Enter 换行），按 bash 整体执行</span></template>
-              </n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'health_check'" label="健康检查 URL"><n-input v-model:value="selectedStep.base_url" size="small" /></n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'health_check'" label="systemd 服务（可空）"><n-input v-model:value="selectedStep.services" size="small" /></n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'run_tests'" label="API 测试 base_url"><n-input v-model:value="selectedStep.base_url" size="small" /></n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'ai_api_test'" label="OpenAPI 路径">
-                <n-input v-model:value="selectedStep.openapi" size="small" style="margin-bottom:6px" />
-                <n-input v-model:value="selectedStep.base_url" size="small" placeholder="测试目标 base_url" />
-              </n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'remote_action'" label="预授权 action_id"><n-input v-model:value="selectedStep.action_id" size="small" /></n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'ui_test'" label="Playwright 脚本"><n-input v-model:value="selectedStep.script" size="small" /></n-form-item>
-              <n-form-item v-if="selectedStep.kind === 'approval'" label="审批人（留空 = 任意管理员审批）">
-                <n-select v-model:value="selectedStep.approvers" multiple filterable size="small" :options="memberOptions"
-                  placeholder="选择团队成员（管理员始终可审批，只读成员不可审批）" />
-                <template #feedback><span class="kf-muted">只有名单内成员（非只读）或团队管理员可以点批准/拒绝；也可在 YAML 里写 role:member 表示该角色都可审批。</span></template>
-              </n-form-item>
-              <template v-if="selectedStep.kind === 'upload'">
-                <n-form-item label="目标服务器">
-                  <n-select v-model:value="selectedStep.server_id" size="small" filterable placeholder="从「服务器管理」选择"
-                    :options="uploadServerOptions" />
-                  <template #feedback><span class="kf-muted">服务器在「基础设施 → 服务器管理」维护，密码加密存储不回显</span></template>
-                </n-form-item>
-                <n-form-item label="本地文件（相对工作区，支持 glob）">
-                  <n-input v-model:value="selectedStep.local" size="small" class="kf-mono" placeholder="如 kun-spring.tar.gz 或 dist/*" />
-                </n-form-item>
-                <n-form-item label="远端目录（留空用服务器默认目录）">
-                  <n-input v-model:value="selectedStep.remote_dir" size="small" class="kf-mono" placeholder="如 /var/www/releases" />
-                </n-form-item>
-              </template>
-              <n-form-item v-if="selectedStep.kind === 'approval'" label="说明">
-                <span class="kf-muted">执行到此节点时构建会挂起（waiting_approval），审批人在构建详情页点批准后继续。</span>
-              </n-form-item>
-
-              <div class="sec-title">执行控制</div>
-              <n-form-item label="执行条件 if（留空总是执行）">
-                <n-input v-model:value="selectedStep.if_expr" size="small" placeholder="params.ENV == 'test'" class="kf-mono" />
-                <template #feedback>
-                  <div class="kf-flex" style="margin-top:4px">
-                    <n-button size="tiny" dashed @click="selectedStep.if_expr = envTestCond">ENV=test</n-button>
-                    <n-button size="tiny" dashed @click="selectedStep.if_expr = 'success()'">success()</n-button>
-                    <n-button size="tiny" dashed @click="selectedStep.if_expr = 'always()'">always()</n-button>
+          <template v-if="!paletteCollapsed">
+            <div class="palette-scroll">
+              <div v-for="grp in PALETTE_GROUPS" :key="grp" class="palette-group">
+                <div class="palette-grp-label">{{ grp }}</div>
+                <div class="palette-list">
+                  <div
+                    v-for="[kind, meta] in Object.entries(NODE_META).filter(([, m]) => m.group === grp)"
+                    :key="kind"
+                    :draggable="!isReadOnly"
+                    class="palette-item"
+                    :class="{ disabled: isReadOnly }"
+                    :style="{ background: meta.bg, borderColor: meta.border, color: meta.color }"
+                    @dragstart="onPaletteDragStart(kind, $event)"
+                    @click="onPaletteClick(kind)"
+                  >
+                    <span class="palette-dot" :style="{ background: meta.color }"></span>
+                    <span class="palette-item-label">{{ meta.label }}</span>
+                    <span class="palette-plus">+</span>
                   </div>
-                </template>
-              </n-form-item>
-              <div class="kf-flex">
-                <n-form-item label="超时(秒)" style="flex:1"><n-input-number v-model:value="selectedStep.timeout_secs" size="small" :min="1" placeholder="默认600" style="width:100%" /></n-form-item>
-                <n-form-item label="失败重试" style="flex:1"><n-input-number v-model:value="selectedStep.retries" size="small" :min="0" :max="10" style="width:100%" /></n-form-item>
+                </div>
               </div>
-              <n-form-item label="失败继续（容错 continue-on-error）"><n-switch v-model:value="selectedStep.continue_on_error" size="small" /></n-form-item>
-
-              <div class="sec-title">节点连线（下游目标）</div>
-              <div class="kf-flex" style="margin-bottom:8px">
-                <n-select size="tiny" placeholder="选择要连接到的目标节点" style="flex:1"
-                  :options="steps.filter(x => x.id !== selectedNodeId && !(selectedStep?.next || []).includes(x.id)).map(x => ({ label: x.name, value: x.id }))"
-                  @update:value="(v: string) => { if (v) addUpstreamLink(v) }" />
-              </div>
-              <div v-for="nx in selectedStep.next" :key="nx" class="kf-flex" style="justify-content:space-between;font-size:12px;padding:3px 0">
-                <span>→ {{ steps.find(s => s.id === nx)?.name || nx }}</span>
-                <n-button size="tiny" text type="error" @click="removeOutEdge(nx)">断开</n-button>
-              </div>
-              <div v-if="!selectedStep.next.length" class="kf-muted">终点节点（无下游连线）</div>
-              <n-button size="small" type="error" quaternary style="margin-top:14px" @click="removeSelectedNode">删除此节点</n-button>
-            </n-form>
+            </div>
+            <div class="palette-foot">
+              <n-button block size="small" dashed type="primary" :disabled="isReadOnly" @click="addJobBranch()">
+                + 新建任务分支 (Job)
+              </n-button>
+            </div>
           </template>
+        </aside>
 
-          <template v-else>
-            <div class="panel-hd"><b>全局配置</b><span class="kf-muted">点击画布节点编辑节点</span></div>
-            <n-form label-placement="top" size="small">
-              <n-form-item label="所属项目">
-                <div><b>{{ projectName }}</b><div class="kf-muted" style="margin-top:2px">项目与代码来源在任务区右键菜单中维护，此处不可编辑</div></div>
-              </n-form-item>
-              <n-form-item label="执行位置">
-                <n-select v-model:value="form.target" size="small" :options="[{ label: '本机执行', value: 'local' }, { label: 'Docker 隔离', value: 'docker' }, { label: '指定服务器（SSH）', value: 'ssh' }]" />
-              </n-form-item>
-              <n-form-item v-if="form.target === 'ssh'" label="目标服务器">
-                <n-select v-model:value="form.target_server" size="small" filterable placeholder="从「服务器管理」选择 SSH 服务器"
-                  :options="sshServerOptions" />
-                <template #feedback><span class="kf-muted">构建在该服务器上执行（先同步源码到服务器、构建完同步产物回本地）</span></template>
-              </n-form-item>
-              <n-form-item v-if="form.target === 'remote'" label="目标机"><n-input v-model:value="form.target_server" size="small" /></n-form-item>
+        <!-- 中栏：按 needs 分列的多 Job 并行 DAG 泳道画布 -->
+        <main class="canvas-pane">
+          <div class="canvas-alerts">
+            <div v-if="hintVisible" class="hint-pill">
+              <span>画布已按 <code class="kf-mono">needs</code> 自动分列并绘制并行 DAG 连线 · 点击 <b>+</b> 弹出 9 类节点选择器 · 悬停步骤可复制/禁用/调序</span>
+              <button type="button" class="hint-close" @click="hintVisible = false">×</button>
+            </div>
+            <div v-if="stageLayout.hasCycle" class="cycle-pill">
+              ⚠ 检测到 Job 依赖闭环，请在右侧「当前分支」检查器中调整 needs
+            </div>
+          </div>
 
-              <div class="sec-title">工具链版本 <span class="sec-tip">留空不校验</span></div>
-              <div class="tc-grid">
-                <div class="tc-item"><label>JDK</label><n-select v-model:value="form.jdk" size="small" clearable :placeholder="tcPlaceholder('JAVA_VER')" :options="tcOpts('java', ['8','11','17','21'])" /></div>
-                <div class="tc-item"><label>Maven</label><n-select v-model:value="form.maven" size="small" clearable :placeholder="tcPlaceholder('MVN_VER')" :options="tcOpts('maven', ['3.9','3.8'])" /></div>
-                <div class="tc-item"><label>Node.js</label><n-select v-model:value="form.node" size="small" clearable :placeholder="tcPlaceholder('NODE_VER')" :options="tcOpts('node', ['22','24'])" /></div>
-                <div class="tc-item"><label>Rust</label><n-select v-model:value="form.rust" size="small" clearable filterable tag :placeholder="tcPlaceholder('RUST_VER')" :options="tcOpts('rust', ['stable','1.98','1.95'])" /></div>
-                <div class="tc-item"><label>Go</label><n-select v-model:value="form.go" size="small" clearable filterable tag :placeholder="tcPlaceholder('GO_VER')" :options="tcOpts('go', ['1.24','1.23','1.22'])" /></div>
-                <div v-for="ct in customTypes" :key="ct.id" class="tc-item">
-                  <label>{{ ct.label }}</label>
-                  <n-select v-model:value="form.customTc[ct.key]" size="small" clearable filterable tag :placeholder="`${ct.key} 版本`" :options="tcOpts(ct.key, [])" />
+          <div ref="stageWrapRef" class="dag-stage-wrap">
+            <!-- 实时 SVG 贝塞尔连线层 -->
+            <svg
+              class="dag-svg"
+              :width="svgSize.width"
+              :height="svgSize.height"
+              :viewBox="`0 0 ${svgSize.width} ${svgSize.height}`"
+            >
+              <defs>
+                <marker id="dag-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#94a3b8" />
+                </marker>
+                <marker id="dag-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb" />
+                </marker>
+              </defs>
+              <g v-for="e in dagEdges" :key="e.id">
+                <path v-if="e.active" :d="e.d" fill="none" stroke="rgba(37,99,235,0.16)" stroke-width="6" stroke-linecap="round" />
+                <path
+                  :d="e.d"
+                  fill="none"
+                  :stroke="e.active ? '#2563eb' : '#94a3b8'"
+                  :stroke-width="e.active ? 2.2 : 1.75"
+                  :class="{ 'dag-edge-active': e.active }"
+                  :marker-end="e.active ? 'url(#dag-arrow-active)' : 'url(#dag-arrow)'"
+                />
+              </g>
+            </svg>
+
+            <!-- 拓扑列布局 -->
+            <div class="dag-row">
+              <!-- 开始节点 -->
+              <div class="terminal-node start-node">
+                <span>开始</span>
+                <span data-port-out="__start__" class="dag-port active port-right"></span>
+              </div>
+
+              <!-- Stage 列 -->
+              <div v-for="(colJobs, stageIdx) in stageLayout.stages" :key="stageIdx" class="stage-col">
+                <div class="stage-col-hd">
+                  <span class="stage-badge" :class="{ parallel: colJobs.length > 1 }">
+                    Stage {{ stageIdx + 1 }}{{ colJobs.length > 1 ? ` · 并行 ${colJobs.length}` : stageIdx === 0 ? ' · 入口' : stageIdx === stageLayout.stages.length - 1 ? ' · 汇合' : '' }}
+                  </span>
+                  <button v-if="!isReadOnly" type="button" class="stage-add-btn" @click="addParallelInStage(stageIdx)">
+                    + 并行分支
+                  </button>
+                </div>
+
+                <!-- 单个 Job 泳道容器 -->
+                <div
+                  v-for="job in colJobs"
+                  :key="job.id"
+                  class="job-lane"
+                  :class="{
+                    selected: selectedJobId === job.id,
+                    ring: inspectorTab === 'job' && selectedJobId === job.id,
+                    'drag-over': dragOverJobId === job.id,
+                  }"
+                  @dragover.prevent="dragOverJobId = job.id"
+                  @dragleave="dragOverJobId === job.id && (dragOverJobId = null)"
+                  @drop="onJobDrop(job.id, $event)"
+                >
+                  <span :data-port-in="job.key" class="dag-port lane-port-in" :class="{ active: selectedJobId === job.id }"></span>
+                  <span :data-port-out="job.key" class="dag-port lane-port-out" :class="{ active: selectedJobId === job.id }"></span>
+
+                  <!-- 泳道头部 -->
+                  <div class="job-lane-hd" @click="selectJob(job)">
+                    <div class="job-lane-meta">
+                      <div class="job-lane-title-row">
+                        <b class="job-lane-name">{{ job.name }}</b>
+                        <span class="job-target-pill">{{ job.target || 'local' }}</span>
+                      </div>
+                      <div class="job-lane-sub kf-mono">
+                        <span>job: {{ job.key }}</span>
+                        <span v-if="job.needs?.length" class="needs-pill">needs: {{ job.needs.join(', ') }}</span>
+                      </div>
+                    </div>
+                    <button
+                      v-if="jobs.length > 1 && !isReadOnly"
+                      type="button"
+                      class="lane-del-btn"
+                      title="删除分支"
+                      @click.stop="deleteJobBranch(job)"
+                    >×</button>
+                  </div>
+
+                  <!-- 泳道内步骤列表 -->
+                  <div class="job-lane-body">
+                    <template v-for="(step, si) in job.steps" :key="step.id">
+                      <div v-if="si > 0" class="step-edge">
+                        <div class="step-edge-line"></div>
+                        <button
+                          v-if="!isReadOnly"
+                          type="button"
+                          class="edge-insert-btn"
+                          title="点击选择并插入节点"
+                          @click="openInsertPicker(job.id, si, $event)"
+                        >+</button>
+                      </div>
+
+                      <div
+                        class="step-card"
+                        :class="{
+                          selected: inspectorTab === 'step' && selectedStepId === step.id,
+                          disabled: isStepDisabled(step),
+                        }"
+                        @click.stop="selectStep(job, step)"
+                      >
+                        <div
+                          class="step-card-hd"
+                          :style="{
+                            background: isStepDisabled(step) ? '#f1f5f9' : (NODE_META[step.kind]?.bg || '#eff6ff'),
+                            color: isStepDisabled(step) ? '#64748b' : (NODE_META[step.kind]?.color || '#2563eb'),
+                          }"
+                        >
+                          <span class="step-kind-label">{{ NODE_META[step.kind]?.label || step.kind }}</span>
+                          <div v-if="!isReadOnly" class="step-quick-actions" @click.stop>
+                            <button v-if="si > 0" type="button" title="上移" @click="moveStep(job, si, -1)">↑</button>
+                            <button v-if="si < job.steps.length - 1" type="button" title="下移" @click="moveStep(job, si, 1)">↓</button>
+                            <button type="button" title="复制步骤" @click="duplicateStep(job, si)">复制</button>
+                            <button type="button" :class="isStepDisabled(step) ? 'act-enable' : 'act-disable'" @click="toggleStepDisabled(step)">
+                              {{ isStepDisabled(step) ? '启用' : '禁用' }}
+                            </button>
+                            <button type="button" class="act-del" title="删除步骤" @click="deleteStep(job, si)">×</button>
+                          </div>
+                          <span v-else class="step-idx">#{{ si + 1 }}</span>
+                        </div>
+
+                        <div class="step-card-body">
+                          <div class="step-name" :class="{ strike: isStepDisabled(step) }">{{ step.name || '未命名步骤' }}</div>
+                          <div class="step-summary kf-mono">{{ stepSummary(step) }}</div>
+                          <div class="step-badges">
+                            <span v-if="isStepDisabled(step)" class="s-badge disabled-badge">已禁用 · 跳过</span>
+                            <span v-else-if="step.if_expr" class="s-badge if-badge">if</span>
+                            <span v-if="step.timeout_secs" class="s-badge">{{ step.timeout_secs >= 60 ? `${Math.round(step.timeout_secs / 60)}m` : `${step.timeout_secs}s` }}</span>
+                            <span v-if="step.retries" class="s-badge">重试 {{ step.retries }}</span>
+                            <span v-if="step.continue_on_error" class="s-badge warn-badge">容错</span>
+                          </div>
+                        </div>
+                      </div>
+                    </template>
+
+                    <div v-if="!job.steps.length" class="lane-empty">拖拽左侧节点到此泳道</div>
+
+                    <button
+                      v-if="!isReadOnly"
+                      type="button"
+                      class="append-step-btn"
+                      @click="openInsertPicker(job.id, job.steps.length, $event)"
+                    >+ 选择并追加步骤</button>
+                  </div>
                 </div>
               </div>
 
-              <div class="sec-title">环境变量</div>
-              <div v-if="!form.envRows.length" class="kf-muted" style="font-size:11px;margin-bottom:6px">暂无环境变量</div>
-              <div v-for="(r, i) in form.envRows" :key="i" class="env-row">
-                <n-input v-model:value="r.key" size="tiny" placeholder="变量名 KEY" />
-                <n-select v-model:value="r.source" size="tiny" :options="[{ label: '明文', value: 'plain' }, { label: '凭据库', value: 'cred' }]" />
-                <n-input v-if="r.source === 'plain'" v-model:value="r.value" size="tiny" placeholder="值" />
-                <n-select v-else v-model:value="r.value" size="tiny" :options="creds.map((c: any) => ({ label: c.name, value: c.id }))" filterable placeholder="选择加密凭据" />
-                <n-button size="tiny" quaternary @click="form.envRows.splice(i, 1)">×</n-button>
+              <!-- 结束节点 -->
+              <div class="terminal-node end-node">
+                <span data-port-in="__end__" class="dag-port port-left"></span>
+                <span>结束</span>
               </div>
-              <n-button size="tiny" dashed block @click="form.envRows.push({ key: '', source: 'plain', value: '' })">+ 环境变量</n-button>
-              <div class="kf-muted" style="margin-top:6px;font-size:11px">值可填 <code>cred:&lt;凭据ID&gt;</code> 引用加密凭据，日志自动脱敏</div>
-
-              <div class="sec-title">制品归档路径</div>
-              <div class="kf-flex" style="margin-bottom:6px">
-                <n-input v-model:value="artifactInput" size="small" placeholder="输入制品路径，回车添加" class="kf-mono" style="flex:1" @keyup.enter="addArtifact" />
-                <n-button size="small" secondary type="primary" @click="addArtifact">添加</n-button>
-              </div>
-              <div class="kf-flex" style="gap:6px">
-                <n-tag v-for="(a, i) in form.artifacts" :key="i" size="small" closable @close="form.artifacts.splice(i, 1)">{{ a }}</n-tag>
-                <span v-if="!form.artifacts.length" class="kf-muted">暂无制品路径</span>
-              </div>
-              <div class="kf-muted" style="margin-top:6px;font-size:11px">支持 glob，如 <code>target/*.jar</code>、<code>dist/</code></div>
-
-              <n-collapse class="adv-collapse">
-                <n-collapse-item title="高级配置 · 仓库 YAML 驱动" name="repo">
-                  <n-form-item label="仓库内工作流路径（可选）">
-                    <n-input v-model:value="form.repo_workflow_path" size="small" placeholder="如 .kunai-flow/deploy.yml" class="kf-mono" />
-                  </n-form-item>
-                  <div class="kf-muted">填写后：每次手动触发会自动从刚拉取的 Git 代码里读取该 YAML 作为本次执行的工作流（改仓库 YAML 即改流水线）。</div>
-                </n-collapse-item>
-              </n-collapse>
-            </n-form>
-          </template>
-        </div>
-      </template>
-
-      <!-- YAML 模式 -->
-      <template v-else>
-        <div class="monaco-wrap"><div ref="yamlContainer" class="monaco-host"></div></div>
-        <div class="props-panel yaml-side">
-          <div class="panel-hd"><b>YAML 工作流（Monaco）</b></div>
-          <div class="kf-flex" style="margin-bottom:12px">
-            <n-button size="small" type="primary" @click="applyYaml(true)">应用 YAML 到画布</n-button>
-            <n-button size="small" @click="refreshYaml">从画布生成</n-button>
-          </div>
-          <div v-if="yamlErrorList.length" class="yaml-err-list">
-            <div v-for="(e, i) in yamlErrorList" :key="i" class="yaml-err-item" @click="gotoYamlError(e)" title="点击定位到出错行">
-              ✗ {{ e }} <span style="opacity:.6">↗ 点击定位</span>
             </div>
           </div>
-          <n-divider>支持的 GitHub 风格字段</n-divider>
-          <div class="kf-muted yaml-help">
-            <p><code>jobs.&lt;名&gt;.steps</code>（也兼容顶层 steps）中的每一步支持：</p>
-            <p>job 级字段：<code>needs</code>（依赖其它 job，控制先后/并行）、<code>strategy.matrix</code>（展开多个并行 job）、<code>target</code>（local/docker/ssh）、<code>server</code>（服务器名或 ID）、<code>toolchain</code> / <code>env</code> / <code>artifacts</code>。上传步骤可用 <code>uses: kunai/upload</code>。</p>
-            <ul>
-              <li><code>run: 命令</code> 或 <code>uses: deploy/health-check/api-test/ai-test/remote-action/approval</code></li>
-              <li><code>with:</code> 传参（如 health-check 的 url）</li>
-              <li><code>id:</code> 节点 ID + <code>next: [目标id]</code> 显式画分叉/汇合连线</li>
-              <li><code>if:</code> 条件表达式（如 <code>params.ENV == 'test'</code>）</li>
-              <li><code>timeout:</code> 超时秒数、<code>retries:</code> 重试次数、<code>continueOnError: true</code> 失败继续</li>
-            </ul>
-            <p>输入 <code>Ctrl+Space</code> 触发代码补全片段。</p>
+        </main>
+
+        <!-- 右栏：三段式检查器（工作流全局 | 当前分支 | 当前步骤） -->
+        <aside class="inspector-pane">
+          <div class="insp-tabs">
+            <button type="button" :class="{ active: inspectorTab === 'global' }" @click="inspectorTab = 'global'">工作流全局</button>
+            <button type="button" :class="{ active: inspectorTab === 'job' }" @click="inspectorTab = 'job'">当前分支</button>
+            <button type="button" :class="{ active: inspectorTab === 'step' }" @click="inspectorTab = 'step'">当前步骤</button>
           </div>
-          <n-button size="small" dashed block @click="insertSnippetExample">插入分叉并行示例片段</n-button>
+
+          <div class="insp-scroll">
+            <!-- Tab 3: 当前步骤 -->
+            <template v-if="inspectorTab === 'step'">
+              <template v-if="selectedStep && selectedJob">
+                <n-form label-placement="top" size="small">
+                  <n-form-item label="步骤名称">
+                    <n-input v-model:value="selectedStep.name" :disabled="isReadOnly" size="small" />
+                  </n-form-item>
+                  <n-form-item label="节点类型（9 类全量）">
+                    <n-select
+                      v-model:value="selectedStep.kind"
+                      :disabled="isReadOnly"
+                      size="small"
+                      :options="Object.entries(NODE_META).map(([k, v]) => ({ label: `${v.label} (${k})`, value: k }))"
+                    />
+                  </n-form-item>
+
+                  <n-form-item v-if="selectedStep.kind === 'shell' || selectedStep.kind === 'deploy'" label="执行命令 (run)">
+                    <n-input
+                      v-model:value="selectedStep.cmd"
+                      :disabled="isReadOnly"
+                      type="textarea"
+                      :autosize="{ minRows: 3, maxRows: 12 }"
+                      class="kf-mono"
+                      size="small"
+                      placeholder="bash build.sh"
+                      @focus="lastFocusedField = 'cmd'"
+                    />
+                  </n-form-item>
+                  <n-form-item v-if="selectedStep.kind === 'health_check'" label="健康检查 URL">
+                    <n-input v-model:value="selectedStep.base_url" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
+                  </n-form-item>
+                  <n-form-item v-if="selectedStep.kind === 'health_check'" label="systemd 服务（可空）">
+                    <n-input v-model:value="selectedStep.services" :disabled="isReadOnly" size="small" />
+                  </n-form-item>
+                  <n-form-item v-if="selectedStep.kind === 'run_tests'" label="API 测试 base_url">
+                    <n-input v-model:value="selectedStep.base_url" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
+                  </n-form-item>
+                  <template v-if="selectedStep.kind === 'ai_api_test'">
+                    <n-form-item label="OpenAPI 路径">
+                      <n-input v-model:value="selectedStep.openapi" :disabled="isReadOnly" size="small" placeholder="openapi.yaml" />
+                    </n-form-item>
+                    <n-form-item label="测试目标 base_url">
+                      <n-input v-model:value="selectedStep.base_url" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
+                    </n-form-item>
+                  </template>
+                  <n-form-item v-if="selectedStep.kind === 'remote_action'" label="预授权 action_id">
+                    <n-input v-model:value="selectedStep.action_id" :disabled="isReadOnly" size="small" />
+                  </n-form-item>
+                  <n-form-item v-if="selectedStep.kind === 'ui_test'" label="Playwright 脚本">
+                    <n-input v-model:value="selectedStep.script" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
+                  </n-form-item>
+                  <n-form-item v-if="selectedStep.kind === 'approval'" label="审批人（留空 = 任意管理员审批）">
+                    <n-select
+                      v-model:value="selectedStep.approvers"
+                      :disabled="isReadOnly"
+                      multiple
+                      filterable
+                      size="small"
+                      :options="memberOptions"
+                      placeholder="选择团队成员"
+                    />
+                  </n-form-item>
+                  <template v-if="selectedStep.kind === 'upload'">
+                    <n-form-item label="目标服务器">
+                      <n-select v-model:value="selectedStep.server_id" :disabled="isReadOnly" size="small" filterable :options="uploadServerOptions" placeholder="选择 SFTP/FTP 服务器" />
+                    </n-form-item>
+                    <n-form-item label="本地文件（支持 glob）">
+                      <n-input v-model:value="selectedStep.local" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="dist/*" @focus="lastFocusedField = 'cmd'" />
+                    </n-form-item>
+                    <n-form-item label="远端目录（可空）">
+                      <n-input v-model:value="selectedStep.remote_dir" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="/var/www/releases" />
+                    </n-form-item>
+                  </template>
+
+                  <!-- 变量快捷插入芯片托盘 -->
+                  <div class="var-tray">
+                    <div class="var-tray-hd">
+                      <span>变量快捷插入</span>
+                      <span class="var-target-tip">目标: {{ lastFocusedField === 'if' ? 'if 条件' : '执行内容' }}</span>
+                    </div>
+                    <div class="var-row">
+                      <span class="var-grp">入参</span>
+                      <button v-for="v in inputVarChips" :key="v" type="button" class="var-chip" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                    </div>
+                    <div v-if="envAndSecretChips.length" class="var-row">
+                      <span class="var-grp">环境</span>
+                      <button v-for="v in envAndSecretChips" :key="v" type="button" class="var-chip secret" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                    </div>
+                    <div v-if="upstreamVarChips.length" class="var-row">
+                      <span class="var-grp">上游</span>
+                      <button v-for="v in upstreamVarChips" :key="v" type="button" class="var-chip upstream" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                    </div>
+                  </div>
+
+                  <div class="sec-title">执行控制</div>
+                  <n-form-item label="条件表达式 if（留空总是执行）">
+                    <div style="width:100%">
+                      <n-input
+                        v-model:value="selectedStep.if_expr"
+                        :disabled="isReadOnly"
+                        size="small"
+                        class="kf-mono"
+                        placeholder="params.ENV == 'prod'"
+                        @focus="lastFocusedField = 'if'"
+                      />
+                      <div class="if-presets">
+                        <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = `params.ENV == 'prod'`">ENV=prod</n-button>
+                        <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = 'success()'">success()</n-button>
+                        <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = 'always()'">always()</n-button>
+                      </div>
+                    </div>
+                  </n-form-item>
+
+                  <div class="kf-flex">
+                    <n-form-item label="超时(秒)" style="flex:1">
+                      <n-input-number v-model:value="selectedStep.timeout_secs" :disabled="isReadOnly" size="small" :min="1" placeholder="600" style="width:100%" />
+                    </n-form-item>
+                    <n-form-item label="失败重试" style="flex:1">
+                      <n-input-number v-model:value="selectedStep.retries" :disabled="isReadOnly" size="small" :min="0" :max="10" style="width:100%" />
+                    </n-form-item>
+                  </div>
+
+                  <div class="switch-row">
+                    <span>失败继续（容错 continue-on-error）</span>
+                    <n-switch v-model:value="selectedStep.continue_on_error" :disabled="isReadOnly" size="small" />
+                  </div>
+                  <div class="switch-row">
+                    <span>禁用此步骤（运行时跳过）</span>
+                    <n-switch :value="isStepDisabled(selectedStep)" :disabled="isReadOnly" size="small" @update:value="() => selectedStep && toggleStepDisabled(selectedStep)" />
+                  </div>
+
+                  <div v-if="!isReadOnly" class="insp-step-actions">
+                    <n-button size="small" secondary style="flex:1" @click="duplicateStep(selectedJob, selectedJob.steps.findIndex(x => x.id === selectedStep!.id))">复制步骤</n-button>
+                    <n-button size="small" type="error" secondary style="flex:1" @click="deleteStep(selectedJob, selectedJob.steps.findIndex(x => x.id === selectedStep!.id))">删除步骤</n-button>
+                  </div>
+                </n-form>
+              </template>
+              <n-empty v-else description="请在左侧泳道点击任意步骤卡片" size="small" style="margin-top:40px" />
+            </template>
+
+            <!-- Tab 2: 当前分支 (Job) -->
+            <template v-else-if="inspectorTab === 'job'">
+              <template v-if="selectedJob">
+                <n-form label-placement="top" size="small">
+                  <n-form-item label="任务分支名称">
+                    <n-input v-model:value="selectedJob.name" :disabled="isReadOnly" size="small" />
+                  </n-form-item>
+                  <n-form-item label="分支标识 (job key)">
+                    <n-input
+                      :value="selectedJob.key"
+                      :disabled="isReadOnly"
+                      size="small"
+                      class="kf-mono"
+                      @update:value="(v: string) => { const old = selectedJob!.key; selectedJob!.key = v; onJobKeyBlur(selectedJob!, old) }"
+                    />
+                  </n-form-item>
+                  <n-form-item label="执行位置">
+                    <n-select
+                      v-model:value="selectedJob.target"
+                      :disabled="isReadOnly"
+                      size="small"
+                      :options="[
+                        { label: '本机执行 (local)', value: 'local' },
+                        { label: 'Docker 容器隔离 (docker)', value: 'docker' },
+                        { label: 'SSH 远程服务器 (ssh)', value: 'ssh' },
+                      ]"
+                    />
+                  </n-form-item>
+                  <n-form-item v-if="selectedJob.target === 'ssh'" label="目标 SSH 服务器">
+                    <n-select v-model:value="selectedJob.target_server" :disabled="isReadOnly" size="small" filterable :options="sshServerOptions" placeholder="选择 SSH 服务器" />
+                  </n-form-item>
+                  <n-form-item label="拉取代码（needCode）">
+                    <n-checkbox
+                      :checked="selectedJob.checkout === true"
+                      :indeterminate="selectedJob.checkout === undefined"
+                      :disabled="isReadOnly"
+                      @update:checked="(v: boolean) => (selectedJob!.checkout = v)"
+                    >
+                      需要拉取代码
+                    </n-checkbox>
+                    <span class="kf-muted" style="margin-left:8px;font-size:11px">
+                      {{ selectedJob.checkout === undefined ? '自动：按步骤类型判断' : selectedJob.checkout ? '总是拉取' : '不拉取代码' }}
+                    </span>
+                  </n-form-item>
+
+                  <div class="sec-title">上游依赖（needs · 自动触发分列与 SVG 连线）</div>
+                  <div v-if="jobs.length > 1" class="needs-list">
+                    <label
+                      v-for="other in jobs.filter(o => o.id !== selectedJob!.id)"
+                      :key="other.id"
+                      class="needs-item"
+                    >
+                      <n-checkbox
+                        :checked="(selectedJob.needs || []).includes(other.key)"
+                        :disabled="isReadOnly"
+                        @update:checked="(chk: boolean) => toggleJobNeed(selectedJob!, other.key, chk)"
+                      />
+                      <span class="needs-item-name">{{ other.name }}</span>
+                      <span class="needs-item-key kf-mono">{{ other.key }}</span>
+                    </label>
+                  </div>
+                  <div v-else class="kf-muted" style="font-size:12px">当前仅有一个分支；点击左侧「+ 新建任务分支」可配置并行拓扑。</div>
+
+                  <n-button v-if="jobs.length > 1 && !isReadOnly" block size="small" type="error" secondary style="margin-top:16px" @click="deleteJobBranch(selectedJob)">
+                    删除当前分支
+                  </n-button>
+                </n-form>
+              </template>
+            </template>
+
+            <!-- Tab 1: 工作流全局 -->
+            <template v-else>
+              <n-form label-placement="top" size="small">
+                <n-form-item label="所属项目">
+                  <div><b>{{ projectName }}</b></div>
+                </n-form-item>
+                <n-form-item label="触发方式">
+                  <n-select
+                    v-model:value="form.trigger"
+                    size="small"
+                    :options="[
+                      { label: '手动触发 (manual)', value: 'manual' },
+                      { label: 'Cron 定时 (cron)', value: 'cron' },
+                      { label: 'Git Webhook (webhook)', value: 'webhook' },
+                    ]"
+                  />
+                </n-form-item>
+                <div class="switch-row" style="margin-bottom:12px">
+                  <span>启用该工作流</span>
+                  <n-switch v-model:value="form.enabled" size="small" />
+                </div>
+                <n-form-item label="仓库 YAML 路径（留空为平台托管）">
+                  <n-input v-model:value="form.repo_workflow_path" size="small" class="kf-mono" placeholder=".kunai-flow/release.yml" />
+                </n-form-item>
+
+                <div class="sec-title">工具链版本 <span class="kf-muted">留空不校验</span></div>
+                <div class="tc-grid">
+                  <div class="tc-item"><label>JDK</label><n-select v-model:value="form.jdk" size="small" clearable :placeholder="tcPlaceholder('JAVA_VER')" :options="tcOpts('java', ['8', '11', '17', '21'])" /></div>
+                  <div class="tc-item"><label>Maven</label><n-select v-model:value="form.maven" size="small" clearable :placeholder="tcPlaceholder('MVN_VER')" :options="tcOpts('maven', ['3.9', '3.8'])" /></div>
+                  <div class="tc-item"><label>Node.js</label><n-select v-model:value="form.node" size="small" clearable :placeholder="tcPlaceholder('NODE_VER')" :options="tcOpts('node', ['20', '22', '24'])" /></div>
+                  <div class="tc-item"><label>Rust</label><n-select v-model:value="form.rust" size="small" clearable filterable tag :placeholder="tcPlaceholder('RUST_VER')" :options="tcOpts('rust', ['stable', '1.85'])" /></div>
+                  <div class="tc-item"><label>Go</label><n-select v-model:value="form.go" size="small" clearable filterable tag :placeholder="tcPlaceholder('GO_VER')" :options="tcOpts('go', ['1.24', '1.23', '1.22'])" /></div>
+                  <div v-for="ct in customTypes" :key="ct.id" class="tc-item">
+                    <label>{{ ct.label }}</label>
+                    <n-select v-model:value="form.customTc[ct.key]" size="small" clearable filterable tag :placeholder="`${ct.key} 版本`" :options="tcOpts(ct.key, [])" />
+                  </div>
+                </div>
+
+                <div class="sec-title">环境变量</div>
+                <div v-if="!form.envRows.length" class="kf-muted" style="font-size:11px;margin-bottom:6px">暂无环境变量</div>
+                <div v-for="(r, i) in form.envRows" :key="i" class="env-row">
+                  <n-input v-model:value="r.key" size="tiny" placeholder="KEY" />
+                  <n-select v-model:value="r.source" size="tiny" :options="[{ label: '明文', value: 'plain' }, { label: '凭据', value: 'cred' }]" />
+                  <n-input v-if="r.source === 'plain'" v-model:value="r.value" size="tiny" placeholder="值" />
+                  <n-select v-else v-model:value="r.value" size="tiny" :options="credOptions" placeholder="选择凭据" />
+                  <n-button size="tiny" text type="error" @click="form.envRows.splice(i, 1)">×</n-button>
+                </div>
+                <n-button size="tiny" dashed block @click="form.envRows.push({ key: '', source: 'plain', value: '' })">+ 添加环境变量</n-button>
+
+                <div class="sec-title">制品归档路径</div>
+                <div class="kf-flex" style="margin-bottom:6px">
+                  <n-input v-model:value="newArtifact" size="tiny" class="kf-mono" placeholder="如 dist/*.tar.gz" @keyup.enter="addArtifact" />
+                  <n-button size="tiny" @click="addArtifact">添加</n-button>
+                </div>
+                <div class="kf-flex" style="flex-wrap:wrap">
+                  <n-tag v-for="(a, i) in form.artifacts" :key="a" size="small" closable @close="form.artifacts.splice(i, 1)">{{ a }}</n-tag>
+                </div>
+              </n-form>
+            </template>
+          </div>
+        </aside>
+      </template>
+
+      <!-- YAML 源码模式 -->
+      <template v-else>
+        <div class="yaml-pane">
+          <div class="yaml-bar">
+            <span class="kf-mono">workflow.yml（与泳道画布双向同步）</span>
+            <div class="kf-flex">
+              <n-button size="tiny" @click="refreshYaml(true)">从画布重新生成</n-button>
+              <n-button size="tiny" type="primary" @click="applyYaml(true)">应用 YAML 并切回画布</n-button>
+            </div>
+          </div>
+          <div v-if="yamlErrorList.length" class="yaml-errs">
+            <div v-for="(err, i) in yamlErrorList" :key="i" class="yaml-err-item" @click="gotoYamlError(err)">⚠ {{ err }}</div>
+          </div>
+          <div ref="yamlContainer" class="yaml-host"></div>
         </div>
       </template>
     </div>
 
-    <!-- 仓库 YAML 导入弹窗 -->
-    <n-modal v-model:show="showRepoModal" style="width:780px">
-      <n-card title="从 Git 仓库读取工作流 YAML" :bordered="false" size="small">
-        <div class="kf-flex" style="margin-bottom:12px">
-          <span class="kf-muted">仓库分支：</span>
-          <n-select v-model:value="form.default_branch" :options="branchOptions" filterable tag size="small" style="width:160px" />
-          <n-button size="small" type="primary" secondary :loading="repoScanning" @click="scanRepoFiles">扫描 .kunai-flow/ 与 .github/workflows/</n-button>
+    <!-- 浮动 9 类节点快速插入浮层 -->
+    <Teleport to="body">
+      <div v-if="picker.open" class="picker-backdrop" @click="closeInsertPicker">
+        <div
+          class="picker-box"
+          :style="{ left: `${picker.left}px`, top: `${picker.top}px` }"
+          @click.stop
+        >
+          <div class="picker-hd">
+            <span>插入步骤到「{{ pickerJobName }}」#{{ picker.insertIndex + 1 }}</span>
+            <button type="button" class="picker-close" @click="closeInsertPicker">✕</button>
+          </div>
+          <div class="picker-search-wrap">
+            <n-input v-model:value="picker.query" size="small" autofocus clearable placeholder="搜索 9 类节点（如 审批 / UI / 上传）..." />
+          </div>
+          <div class="picker-list">
+            <template v-if="filteredPickerGroups.length">
+              <div v-for="g in filteredPickerGroups" :key="g.group" class="picker-grp">
+                <div class="picker-grp-hd">{{ g.group }}</div>
+                <button
+                  v-for="item in g.items"
+                  :key="item.kind"
+                  type="button"
+                  class="picker-item"
+                  :style="{ background: item.bg, borderColor: item.border, color: item.color }"
+                  @click="pickInsertKind(item.kind)"
+                >
+                  <span class="palette-dot" :style="{ background: item.color }"></span>
+                  <span class="picker-item-label">{{ item.label }}</span>
+                  <span class="picker-item-kind kf-mono">{{ item.kind }}</span>
+                </button>
+              </div>
+            </template>
+            <div v-else class="picker-empty">没有匹配的节点类型</div>
+          </div>
         </div>
-        <div v-if="!repoFiles.length && !repoScanning" class="kf-muted" style="padding:16px 0">
-          未找到工作流 YAML 文件。你可以在仓库里新建 <code>.kunai-flow/build.yml</code> 放入 GitHub 风格工作流配置，之后在这里一键导入或绑定。
-        </div>
-        <div v-for="f in repoFiles" :key="f.path" class="repo-file-item">
-          <div class="kf-flex" style="justify-content:space-between">
-            <b class="kf-mono">{{ f.path }}</b>
+      </div>
+    </Teleport>
+
+    <!-- Dry Run 预检抽屉 -->
+    <n-drawer v-model:show="dryRunOpen" :width="480">
+      <n-drawer-content title="Dry Run 预检报告" closable>
+        <n-spin :show="dryRunning">
+          <template v-if="dryResult">
+            <n-alert :type="dryResult.ok ? 'success' : 'error'" :title="dryResult.ok ? '预检通过，可以执行' : '发现配置问题'" style="margin-bottom:12px" />
+            <div v-if="dryResult.errors?.length" style="margin-bottom:12px">
+              <div class="sec-title">错误</div>
+              <div v-for="(e, i) in dryResult.errors" :key="i" style="color:#dc2626;font-size:12px;margin-bottom:4px">• {{ e }}</div>
+            </div>
+            <div v-if="dryResult.warnings?.length" style="margin-bottom:12px">
+              <div class="sec-title">警告</div>
+              <div v-for="(w, i) in dryResult.warnings" :key="i" style="color:#d97706;font-size:12px;margin-bottom:4px">• {{ w }}</div>
+            </div>
+            <div v-if="dryResult.levels?.length">
+              <div class="sec-title">拓扑执行分层</div>
+              <div v-for="(lv, i) in dryResult.levels" :key="i" style="font-size:12px;margin-bottom:4px">
+                Stage {{ i + 1 }}：{{ Array.isArray(lv) ? lv.join(' / ') : lv }}
+              </div>
+            </div>
+          </template>
+        </n-spin>
+      </n-drawer-content>
+    </n-drawer>
+
+    <!-- 仓库 YAML 扫描弹窗 -->
+    <n-modal v-model:show="showRepoModal" preset="card" title="仓库 YAML 驱动" style="width: 640px; max-width: 94vw">
+      <div class="kf-flex" style="margin-bottom:12px">
+        <n-select v-model:value="form.default_branch" size="small" :options="branchOptions" placeholder="分支" style="width:200px" />
+        <n-button size="small" :loading="repoScanning" @click="scanRepoFiles">重新扫描仓库</n-button>
+      </div>
+      <n-spin :show="repoScanning">
+        <div v-if="repoFiles.length" class="repo-file-list">
+          <div v-for="f in repoFiles" :key="f.path" class="repo-file-item">
+            <span class="kf-mono">{{ f.path }}</span>
             <div class="kf-flex">
-              <n-button size="tiny" type="primary" secondary @click="importRepoFileToCanvas(f)">载入编辑器</n-button>
-              <n-button size="tiny" type="warning" secondary @click="bindRepoFileToCanvas(f)">绑定为触发源（每次触发读仓库）</n-button>
+              <n-button size="tiny" secondary @click="importRepoFileToCanvas(f)">导入到画布</n-button>
+              <n-button size="tiny" type="primary" @click="bindRepoFileToCanvas(f)">绑定为驱动文件</n-button>
             </div>
           </div>
-          <div class="kf-muted" style="margin-top:4px;font-size:12px">{{ f.content.slice(0, 120).replace(/\n/g, ' ') }}…</div>
         </div>
-      </n-card>
+        <n-empty v-else description="当前分支未扫描到 .kunai-flow/*.yml 工作流文件" size="small" />
+      </n-spin>
     </n-modal>
 
-    <!-- Dry Run 预检结果 -->
-    <n-modal v-model:show="dryRunOpen" style="width:760px">
-      <n-card title="Dry Run 预检报告（不执行构建）" :bordered="false" size="small">
-        <div v-if="dryRunning" style="padding:20px">正在检查拓扑、条件语法与本机工具链…</div>
-        <template v-else-if="dryResult">
-          <n-alert :type="dryResult.ok ? 'success' : 'error'" :bordered="false" style="margin-bottom:12px">
-            {{ dryResult.ok ? `预检通过：共 ${dryResult.steps_count} 个节点，可安全执行` : `预检未通过：发现 ${dryResult.errors.length} 个问题` }}
-          </n-alert>
-          <div v-if="dryResult.errors.length">
-            <b style="color:#dc2626">错误</b>
-            <div v-for="(e, i) in dryResult.errors" :key="'e'+i" style="color:#dc2626;font-size:12px;padding:2px 0">✗ {{ e }}</div>
-          </div>
-          <div v-if="dryResult.warnings?.length" style="margin-top:10px">
-            <b style="color:#d97706">提醒</b>
-            <div v-for="(w, i) in dryResult.warnings" :key="'w'+i" style="color:#b45309;font-size:12px;padding:2px 0">⚠ {{ w }}</div>
-          </div>
-          <div v-if="dryResult.levels?.length" style="margin-top:14px">
-            <b>执行波次拓扑（同一波内的节点并行执行，波与波之间串行）</b>
-            <div v-for="(lv, i) in dryResult.levels" :key="i" style="font-size:12px;margin-top:6px">
-              <n-tag size="tiny" :bordered="false">第 {{ i + 1 }} 波</n-tag>
-              <span style="margin-left:8px">{{ lv.join('  ┃  ') }}</span>
-            </div>
-          </div>
-          <div v-if="dryResult.toolchain_report?.length" style="margin-top:14px">
-            <b>本机环境插件实测</b>
-            <div v-for="(t, i) in dryResult.toolchain_report" :key="'t'+i" style="font-size:12px;margin-top:4px" class="kf-flex">
-              <n-tag size="tiny" :bordered="false" :type="t.ok ? 'success' : 'error'">{{ t.ok ? '匹配' : '不符' }}</n-tag>
-              <span>{{ t.tool }}：要求 {{ t.want }}，实测 {{ t.got }}</span>
-            </div>
-          </div>
-        </template>
-      </n-card>
-    </n-modal>
-
-    <!-- 试跑弹窗 -->
-    <n-modal v-model:show="showRun" style="width:480px">
-      <n-card title="保存并手动触发试跑" :bordered="false" size="small">
-        <n-form label-placement="top" size="small">
-          <n-form-item label="构建分支"><n-input v-model:value="runBranch" /></n-form-item>
-          <n-form-item label="构建参数（用于条件分支测试，每行 KEY=VALUE）">
-            <n-input v-model:value="runParamsText" type="textarea" :rows="3" placeholder="ENV=test&#10;APP_VERSION=1.0.0" />
-          </n-form-item>
-        </n-form>
-        <template #footer><div class="kf-flex" style="justify-content:flex-end">
-          <n-button size="small" @click="showRun = false">取消</n-button>
-          <n-button size="small" type="primary" :loading="runningNow" @click="runWorkflow">触发并查看执行</n-button>
-        </div></template>
-      </n-card>
-    </n-modal>
+    <!-- 统一手动试跑弹窗 -->
+    <RunWorkflowModal
+      v-model:show="showRun"
+      :pipeline-id="editId || undefined"
+      :pipeline-name="form.name"
+      :project-id="form.project_id"
+      :default-branch="form.default_branch"
+      @started="(runId: string) => router.push('/runs/' + runId)"
+    />
   </div>
 </template>
 
-
-
 <style scoped>
-.studio { width: 100vw; height: 100vh; display: flex; flex-direction: column; background: #f8fafc; }
-.studio-bar { height: 52px; background: #fff; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 10px; padding: 0 14px; flex-shrink: 0; }
-.wf-title-input { width: 200px; font-weight: 600; }
-.bar-label { font-size: 11px; color: #94a3b8; margin-right: -4px; white-space: nowrap; }
-.sec-title { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 700; color: #334155; margin: 14px 0 10px; padding-left: 8px; border-left: 3px solid #2563eb; }
-.sec-tip { font-size: 11px; color: #94a3b8; font-weight: 400; }
-.tc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
-.tc-item { display: flex; align-items: center; gap: 6px; }
-.tc-item label { width: 52px; text-align: right; flex-shrink: 0; font-size: 11px; color: #64748b; }
-.tc-item :deep(.n-select) { flex: 1; min-width: 0; }
-.env-row { display: grid; grid-template-columns: 96px 66px 1fr 22px; gap: 6px; align-items: center; margin-bottom: 6px; }
-.adv-collapse { margin-top: 14px; }
-.adv-collapse :deep(.n-collapse-item__header-main) { font-size: 12px; font-weight: 600; color: #334155; }
-.yaml-err-list { margin-bottom: 10px; }
-.yaml-err-item { color: #f87171; font-size: 12px; padding: 4px 6px; border-radius: 6px; cursor: pointer; background: #fef2f2; margin-bottom: 4px; }
-.yaml-err-item:hover { background: #fee2e2; }
-.vue-flow__minimap { width: 140px !important; height: 96px !important; }
-.hint-close { margin-left: 8px; cursor: pointer; font-weight: 700; }
+.studio { display: flex; flex-direction: column; width: 100%; height: 100vh; background: var(--kf-bg, #f8fafc); color: var(--kf-ink, #0f172a); overflow: hidden; }
+.studio-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 14px; background: var(--kf-surface, #fff); border-bottom: 1px solid var(--kf-border, #e2e8f0); flex-shrink: 0; }
+.wf-title-input { width: 200px; }
 .spacer { flex: 1; }
-.studio-body { flex: 1; display: flex; min-height: 0; }
-.canvas-wrap { flex: 1; position: relative; display: flex; flex-direction: column; min-width: 0; }
-.canvas-palette { padding: 8px 12px; background: #fff; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; z-index: 5; }
-.job-tabs { padding: 6px 12px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; z-index: 5; }
-.vf-host { flex: 1; display: flex; min-height: 0; }
-.vf-canvas { flex: 1; height: 100%; }
-.canvas-hint { position: absolute; top: 54px; left: 14px; background: rgba(255,255,255,.9); border: 1px solid #e2e8f0; border-radius: 6px; padding: 4px 10px; font-size: 11px; color: #64748b; pointer-events: none; z-index: 5; }
-.props-panel { width: 380px; flex-shrink: 0; background: #fff; border-left: 1px solid #e2e8f0; overflow-y: auto; padding: 14px 16px; }
-.panel-hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; font-size: 14px; }
-.monaco-wrap { flex: 1; min-width: 0; padding: 0; background: #1e1e1e; }
-.monaco-host { width: 100%; height: 100%; }
-.yaml-side .yaml-help { font-size: 12px; line-height: 1.6; }
-.repo-file-item { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+
+.repo-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 14px; background: #fffbeb; border-bottom: 1px solid #fde68a; color: #92400e; font-size: 12px; flex-shrink: 0; }
+.repo-banner-text { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.studio-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+
+/* 左栏：节点库 */
+.palette-pane { width: 212px; background: var(--kf-surface, #fff); border-right: 1px solid var(--kf-border, #e2e8f0); display: flex; flex-direction: column; flex-shrink: 0; transition: width 0.18s; }
+.palette-pane.collapsed { width: 42px; }
+.palette-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid var(--kf-border, #e2e8f0); }
+.palette-title { font-size: 12px; font-weight: 600; color: var(--kf-ink, #0f172a); }
+.palette-scroll { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 12px; }
+.palette-grp-label { font-size: 11px; font-weight: 600; color: var(--kf-muted, #94a3b8); margin-bottom: 6px; padding-left: 2px; }
+.palette-list { display: flex; flex-direction: column; gap: 5px; }
+.palette-item { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-radius: 8px; border: 1px solid; font-size: 12px; font-weight: 500; cursor: grab; user-select: none; transition: transform 0.12s, box-shadow 0.12s; }
+.palette-item:hover { box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08); transform: translateY(-1px); }
+.palette-item.disabled { opacity: 0.45; pointer-events: none; }
+.palette-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.palette-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-plus { font-size: 11px; opacity: 0.65; }
+.palette-foot { padding: 10px; border-top: 1px solid var(--kf-border, #e2e8f0); }
+
+/* 中栏：并行 DAG 泳道画布 */
+.canvas-pane { flex: 1; overflow: auto; padding: 18px 24px; background-color: var(--kf-bg, #f8fafc); background-image: radial-gradient(rgba(148, 163, 184, 0.35) 1px, transparent 1px); background-size: 20px 20px; position: relative; }
+.canvas-alerts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.hint-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 8px; background: var(--kf-surface, #fff); border: 1px solid var(--kf-border, #e2e8f0); font-size: 11px; color: var(--kf-muted, #475569); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
+.hint-close { border: none; background: transparent; cursor: pointer; font-size: 14px; color: #64748b; padding: 0 4px; }
+.cycle-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; background: #fff1f2; border: 1px solid #fecdd3; color: #be123c; font-size: 11px; font-weight: 600; }
+
+.dag-stage-wrap { position: relative; min-width: max-content; padding: 8px 16px 56px 4px; }
+.dag-svg { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 1; }
+.dag-edge-active { stroke-dasharray: 6 4; animation: dagFlow 1.2s linear infinite; }
+@keyframes dagFlow { to { stroke-dashoffset: -20; } }
+
+.dag-row { position: relative; z-index: 2; display: flex; align-items: flex-start; gap: 58px; }
+
+.terminal-node { margin-top: 76px; position: relative; padding: 8px 14px; border-radius: 10px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.start-node { background: #0f172a; color: #fff; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16); }
+.end-node { background: #e2e8f0; color: #334155; }
+
+.dag-port { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid #94a3b8; position: absolute; z-index: 3; transition: border-color 0.15s, background 0.15s; }
+.dag-port.active { border-color: #2563eb; background: #dbeafe; }
+.port-right { right: -7px; top: 50%; transform: translateY(-50%); }
+.port-left { left: -7px; top: 50%; transform: translateY(-50%); }
+.lane-port-in { left: -7px; top: 26px; }
+.lane-port-out { right: -7px; top: 26px; }
+
+.stage-col { display: flex; flex-direction: column; gap: 18px; flex-shrink: 0; }
+.stage-col-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; }
+.stage-badge { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 999px; background: #e2e8f0; color: #475569; }
+.stage-badge.parallel { background: #f3e8ff; color: #7e22ce; border: 1px solid #d8b4fe; }
+.stage-add-btn { border: none; background: transparent; color: #2563eb; font-size: 11px; font-weight: 600; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.stage-add-btn:hover { background: rgba(37, 99, 235, 0.1); }
+
+/* Job 泳道容器 */
+.job-lane { position: relative; width: 296px; border-radius: 14px; border: 2px dashed var(--kf-border, #cbd5e1); background: var(--kf-surface, #fff); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05); transition: border-color 0.15s, box-shadow 0.15s; }
+.job-lane.selected { border-style: solid; border-color: #60a5fa; }
+.job-lane.ring { border-style: solid; border-color: #2563eb; box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.14); }
+.job-lane.drag-over { border-color: #2563eb; background: rgba(37, 99, 235, 0.04); }
+
+.job-lane-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--kf-border, #e2e8f0); background: var(--kf-surface-soft, #f8fafc); border-radius: 12px 12px 0 0; cursor: pointer; }
+.job-lane-meta { min-width: 0; flex: 1; }
+.job-lane-title-row { display: flex; align-items: center; gap: 6px; }
+.job-lane-name { font-size: 13px; color: var(--kf-ink, #0f172a); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-target-pill { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--kf-surface, #fff); border: 1px solid var(--kf-border, #e2e8f0); color: var(--kf-muted, #64748b); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.job-lane-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; font-size: 10px; color: var(--kf-muted, #64748b); }
+.needs-pill { background: #eff6ff; color: #2563eb; padding: 0 5px; border-radius: 4px; }
+.lane-del-btn { border: none; background: transparent; color: #94a3b8; cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
+.lane-del-btn:hover { color: #e11d48; background: rgba(225, 29, 72, 0.08); }
+
+.job-lane-body { padding: 12px; display: flex; flex-direction: column; align-items: center; }
+
+.step-edge { height: 28px; width: 100%; display: flex; align-items: center; justify-content: center; position: relative; }
+.step-edge-line { width: 2px; height: 100%; background: #cbd5e1; }
+.edge-insert-btn { position: absolute; width: 20px; height: 20px; border-radius: 50%; border: none; background: #2563eb; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35); opacity: 0.25; transition: opacity 0.15s, transform 0.15s; }
+.step-edge:hover .edge-insert-btn, .edge-insert-btn:focus { opacity: 1; transform: scale(1.1); }
+
+/* 步骤卡片 */
+.step-card { width: 100%; border-radius: 10px; border: 1px solid var(--kf-border, #e2e8f0); background: var(--kf-surface, #fff); overflow: hidden; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+.step-card:hover { border-color: #60a5fa; }
+.step-card.selected { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); }
+.step-card.disabled { opacity: 0.7; border-style: dashed; }
+
+.step-card-hd { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 9px; font-size: 11px; font-weight: 600; }
+.step-kind-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-quick-actions { display: flex; align-items: center; gap: 2px; background: rgba(255, 255, 255, 0.9); border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 5px; padding: 1px 4px; opacity: 0; transition: opacity 0.12s; }
+.step-card:hover .step-quick-actions, .step-card.selected .step-quick-actions { opacity: 1; }
+.step-quick-actions button { border: none; background: transparent; cursor: pointer; font-size: 10px; color: #475569; padding: 1px 3px; border-radius: 3px; }
+.step-quick-actions button:hover { color: #2563eb; background: rgba(37, 99, 235, 0.08); }
+.step-quick-actions .act-disable { color: #d97706; }
+.step-quick-actions .act-enable { color: #059669; font-weight: 700; }
+.step-quick-actions .act-del:hover { color: #e11d48; }
+.step-idx { font-size: 10px; opacity: 0.7; }
+
+.step-card-body { padding: 8px 10px; }
+.step-name { font-size: 12px; font-weight: 600; color: var(--kf-ink, #0f172a); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-name.strike { text-decoration: line-through; color: var(--kf-muted, #64748b); }
+.step-summary { font-size: 11px; color: var(--kf-muted, #64748b); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.step-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.s-badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--kf-surface-soft, #f1f5f9); color: var(--kf-muted, #475569); }
+.disabled-badge { background: #e2e8f0; color: #475569; font-weight: 600; }
+.if-badge { background: #f3e8ff; color: #7e22ce; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.warn-badge { background: #fffbeb; color: #b45309; }
+
+.lane-empty { padding: 20px 8px; font-size: 12px; color: var(--kf-muted, #94a3b8); text-align: center; }
+.append-step-btn { margin-top: 10px; width: 100%; padding: 6px 10px; border-radius: 8px; border: 1px dashed var(--kf-border, #cbd5e1); background: transparent; color: var(--kf-muted, #64748b); font-size: 12px; cursor: pointer; transition: all 0.15s; }
+.append-step-btn:hover { border-color: #2563eb; color: #2563eb; background: rgba(37, 99, 235, 0.05); }
+
+/* 右栏：三段式检查器 */
+.inspector-pane { width: 328px; background: var(--kf-surface, #fff); border-left: 1px solid var(--kf-border, #e2e8f0); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+.insp-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 8px; background: var(--kf-surface-soft, #f8fafc); border-bottom: 1px solid var(--kf-border, #e2e8f0); }
+.insp-tabs button { border: 1px solid transparent; background: transparent; padding: 6px 4px; border-radius: 6px; font-size: 12px; font-weight: 500; color: var(--kf-muted, #64748b); cursor: pointer; transition: all 0.15s; }
+.insp-tabs button.active { background: var(--kf-surface, #fff); color: #2563eb; border-color: var(--kf-border, #e2e8f0); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); font-weight: 600; }
+.insp-scroll { flex: 1; overflow-y: auto; padding: 14px; }
+
+.sec-title { font-size: 12px; font-weight: 600; color: var(--kf-ink, #334155); margin: 14px 0 8px; padding-top: 10px; border-top: 1px solid var(--kf-border, #f1f5f9); display: flex; justify-content: space-between; align-items: center; }
+
+.var-tray { margin: 2px 0 12px; padding: 9px 10px; border-radius: 8px; background: var(--kf-surface-soft, #f8fafc); border: 1px solid var(--kf-border, #e2e8f0); display: flex; flex-direction: column; gap: 6px; }
+.var-tray-hd { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 600; color: var(--kf-muted, #475569); }
+.var-target-tip { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #2563eb; font-size: 10px; }
+.var-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.var-grp { font-size: 10px; color: var(--kf-muted, #94a3b8); margin-right: 2px; }
+.var-chip { font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--kf-border, #cbd5e1); background: var(--kf-surface, #fff); color: var(--kf-ink, #334155); cursor: pointer; }
+.var-chip:hover { border-color: #2563eb; color: #2563eb; }
+.var-chip.secret { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+.var-chip.upstream { background: #f5f3ff; border-color: #ddd6fe; color: #6d28d9; }
+
+.if-presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.switch-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; padding: 6px 0; color: var(--kf-ink, #334155); }
+.insp-step-actions { display: flex; gap: 8px; margin-top: 12px; }
+
+.needs-list { display: flex; flex-direction: column; gap: 6px; }
+.needs-item { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--kf-border, #e2e8f0); cursor: pointer; font-size: 12px; }
+.needs-item:hover { background: var(--kf-surface-soft, #f8fafc); }
+.needs-item-name { font-weight: 500; color: var(--kf-ink, #0f172a); }
+.needs-item-key { margin-left: auto; font-size: 10px; color: var(--kf-muted, #94a3b8); }
+
+.tc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.tc-item label { display: block; font-size: 11px; color: var(--kf-muted, #64748b); margin-bottom: 3px; }
+.env-row { display: grid; grid-template-columns: 1fr 72px 1fr 22px; gap: 5px; align-items: center; margin-bottom: 6px; }
+
+/* YAML 模式 */
+.yaml-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #0f172a; }
+.yaml-bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; background: #1e293b; color: #cbd5e1; font-size: 12px; }
+.yaml-errs { padding: 8px 14px; background: rgba(225, 29, 72, 0.15); color: #fda4af; font-size: 12px; }
+.yaml-err-item { cursor: pointer; padding: 2px 0; }
+.yaml-host { flex: 1; min-height: 0; }
+
+/* 浮动节点选择器 */
+.picker-backdrop { position: fixed; inset: 0; z-index: 2000; background: transparent; }
+.picker-box { position: fixed; width: 300px; max-height: 380px; background: var(--kf-surface, #fff); border: 1px solid var(--kf-border, #e2e8f0); border-radius: 12px; box-shadow: 0 20px 45px rgba(15, 23, 42, 0.2); display: flex; flex-direction: column; overflow: hidden; }
+.picker-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--kf-surface-soft, #f8fafc); border-bottom: 1px solid var(--kf-border, #e2e8f0); font-size: 12px; font-weight: 600; color: var(--kf-ink, #0f172a); }
+.picker-close { border: none; background: transparent; cursor: pointer; color: #64748b; font-size: 13px; }
+.picker-search-wrap { padding: 8px 10px; border-bottom: 1px solid var(--kf-border, #f1f5f9); }
+.picker-list { flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 10px; }
+.picker-grp-hd { font-size: 10px; font-weight: 600; color: var(--kf-muted, #94a3b8); margin-bottom: 4px; padding-left: 2px; }
+.picker-item { width: 100%; display: flex; align-items: center; gap: 7px; padding: 6px 9px; margin-bottom: 4px; border-radius: 8px; border: 1px solid; font-size: 12px; font-weight: 500; cursor: pointer; text-align: left; }
+.picker-item:hover { filter: brightness(0.97); }
+.picker-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-item-kind { font-size: 10px; opacity: 0.7; }
+.picker-empty { padding: 24px 0; text-align: center; font-size: 12px; color: #94a3b8; }
+
+.repo-file-list { display: flex; flex-direction: column; gap: 8px; }
+.repo-file-item { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--kf-border, #e2e8f0); }
+
+/* 暗色模式适配 */
+:global(html.kf-dark) .repo-banner { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; }
+:global(html.kf-dark) .start-node { background: #2563eb; }
+:global(html.kf-dark) .end-node { background: #1e293b; color: #cbd5e1; }
+:global(html.kf-dark) .stage-badge { background: #1e293b; color: #cbd5e1; }
+:global(html.kf-dark) .stage-badge.parallel { background: rgba(126, 34, 206, 0.25); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.45); }
+:global(html.kf-dark) .step-quick-actions { background: rgba(15, 23, 42, 0.92); border-color: rgba(148, 163, 184, 0.25); }
+:global(html.kf-dark) .step-quick-actions button { color: #cbd5e1; }
+:global(html.kf-dark) .needs-pill { background: rgba(37, 99, 235, 0.2); color: #93c5fd; }
 </style>

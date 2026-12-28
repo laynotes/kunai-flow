@@ -510,6 +510,7 @@ async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path
             env: serde_json::from_str(&db::col_str(&row, "env_json")).unwrap_or(json!({})),
             artifacts: serde_json::from_str(&db::col_str(&row, "artifacts_json")).unwrap_or(json!([])),
             target: db::col_str(&row, "target_kind"), server: db::col_str(&row, "target_server"), needs: Vec::new(),
+            checkout: None,
         }]
     };
     if jobs.is_empty() { return Err(AppError::bad("工作流没有定义任何 job")); }
@@ -641,6 +642,27 @@ async fn webhook_git(State(s): State<Arc<AppState>>, Path(project_id): Path<Stri
 
 // ─────────────── 构建 / 日志 SSE / 重跑 / 制品 ───────────────
 
+/// 按 needs 依赖算 job 所在层（0=入口，无依赖；上游缺失按 0 处理；有环保护）
+fn run_job_layer(jobs: &[Value], key: &str, memo: &mut std::collections::HashMap<String, i64>, visiting: &mut Vec<String>) -> i64 {
+    if let Some(v) = memo.get(key) { return *v; }
+    if visiting.iter().any(|k| k == key) { return 0; }
+    let needs: Vec<String> = jobs.iter().find(|j| j.get("job_key").and_then(|v| v.as_str()) == Some(key))
+        .and_then(|j| j.get("needs"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    visiting.push(key.to_string());
+    let mut max = -1i64;
+    for n in &needs {
+        if jobs.iter().any(|j| j.get("job_key").and_then(|v| v.as_str()) == Some(n.as_str())) {
+            max = max.max(run_job_layer(jobs, n, memo, visiting));
+        }
+    }
+    visiting.pop();
+    let layer = if max < 0 { 0 } else { max + 1 };
+    memo.insert(key.to_string(), layer);
+    layer
+}
+
 async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
     let id = db::col_str(r, "id");
     let jrows = sqlx::query("SELECT id, job_key, job_name, status, started_at, finished_at, steps_state, job_def_json FROM build WHERE run_id = $1 ORDER BY started_at, job_key")
@@ -658,6 +680,14 @@ async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
             "steps_state": steps_state
         }));
     }
+    // 按 needs 拓扑分层排序（入口 → 并行层 → 汇合），同层保持原顺序；与编排预览/画布一致，避免按创建顺序显示错乱
+    let mut layers: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for j in &jobs {
+        let k = j.get("job_key").and_then(|v| v.as_str()).unwrap_or("");
+        let mut visiting = Vec::new();
+        run_job_layer(&jobs, k, &mut layers, &mut visiting);
+    }
+    jobs.sort_by_key(|j| *layers.get(j.get("job_key").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or(&0));
     let status = if running { "running" } else if failed { "failed" } else if canceled { "canceled" } else if jobs.is_empty() { "queued" } else { "succeeded" };
     json!({
         "id": id, "pipeline_id": db::col_str(r, "pipeline_id"), "pipeline_name": db::col_str(r, "pipeline_name_snap"),
@@ -728,14 +758,18 @@ async fn get_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
     b["finishedAt"] = b.get("finished_at").cloned().unwrap_or(Value::Null);
     b["steps_state"] = serde_json::from_str::<Value>(&db::col_str(&row, "steps_state")).unwrap_or(json!([]));
     let resolved_raw = db::col_str(&row, "resolved_steps_json");
-    let meta_src = if resolved_raw.is_empty() { db::col_str(&row, "steps_json") } else { resolved_raw };
+    let job_steps = serde_json::from_str::<Value>(&db::col_str(&row, "job_def_json")).ok()
+        .and_then(|v| v.get("steps").cloned());
+    let meta_src = if !resolved_raw.is_empty() { resolved_raw }
+        else if let Some(steps) = job_steps { steps.to_string() }
+        else { db::col_str(&row, "steps_json") };
     let steps_meta: Value = serde_json::from_str(&meta_src).unwrap_or(json!([]));
     b["steps_meta"] = steps_meta;
     b["params"] = serde_json::from_str::<Value>(&db::col_str(&row, "params_json")).unwrap_or(json!({}));
     b["parent_build_id"] = json!(db::col_opt(&row, "parent_build_id"));
 
-    let lrows = sqlx::query("SELECT seq, ts, stream, line FROM build_log WHERE build_id = $1 ORDER BY seq ASC LIMIT 5000").bind(&id).fetch_all(&s.db).await?;
-    let logs: Vec<Value> = lrows.iter().map(|r| json!({ "seq": db::col_i64(r, "seq"), "ts": db::col_str(r, "ts"), "stream": db::col_str(r, "stream"), "line": db::col_str(r, "line") })).collect();
+    let lrows = sqlx::query("SELECT seq, ts, stream, line, step_name FROM build_log WHERE build_id = $1 ORDER BY seq ASC LIMIT 5000").bind(&id).fetch_all(&s.db).await?;
+    let logs: Vec<Value> = lrows.iter().map(|r| json!({ "seq": db::col_i64(r, "seq"), "ts": db::col_str(r, "ts"), "stream": db::col_str(r, "stream"), "line": db::col_str(r, "line"), "step_name": db::col_str(r, "step_name") })).collect();
     let arows = sqlx::query("SELECT id, name, size, sha256, storage, path FROM artifact WHERE build_id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_all(&s.db).await?;
     let arts: Vec<Value> = arows.iter().map(|r| json!({
         "id": db::col_str(r, "id"), "name": db::col_str(r, "name"), "size": db::col_i64(r, "size"),
@@ -787,6 +821,27 @@ async fn retry_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<
     auth.require("member")?;
     let row = sqlx::query("SELECT * FROM build WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
         .ok_or_else(|| AppError::not_found("构建不存在"))?;
+    // job 构建（多 Job 链路里的单个任务）：像 GitHub Actions 一样只重跑该任务，新建单 job 的 run 聚合结果，不污染原 run
+    if !db::col_str(&row, "run_id").is_empty() {
+        let run_id = db::new_id();
+        let now = db::now_ts();
+        sqlx::query("INSERT INTO workflow_run (id, tenant_id, pipeline_id, project_id, branch, trigger_by, params_json, status, job_count, created_at, started_at, pipeline_name_snap, project_name_snap) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',1,$8,$9,$10,$11)")
+            .bind(&run_id).bind(&auth.tenant_id).bind(db::col_str(&row, "pipeline_id")).bind(db::col_str(&row, "project_id"))
+            .bind(db::col_str(&row, "branch")).bind(&auth.actor()).bind(db::col_str(&row, "params_json"))
+            .bind(&now).bind(&now).bind(db::col_str(&row, "pipeline_name_snap")).bind(db::col_str(&row, "project_name_snap"))
+            .execute(&s.db).await?;
+        let params: Value = serde_json::from_str(&db::col_str(&row, "params_json")).unwrap_or(json!({}));
+        let bid = engine::create_build(&s, &auth.tenant_id, &db::col_str(&row, "pipeline_id"), &db::col_str(&row, "project_id"),
+            &db::col_str(&row, "branch"), &db::col_str(&row, "commit_sha"), &auth.actor(), &params, Some(&id), None, 0).await?;
+        let mut jd: Value = serde_json::from_str(&db::col_str(&row, "job_def_json")).unwrap_or(json!({}));
+        if let Some(o) = jd.as_object_mut() { o.insert("needs".into(), json!([])); }
+        sqlx::query("UPDATE build SET run_id = $1, job_key = $2, job_name = $3, job_def_json = $4, target_kind_snap = $5 WHERE id = $6")
+            .bind(&run_id).bind(db::col_str(&row, "job_key")).bind(db::col_str(&row, "job_name")).bind(jd.to_string())
+            .bind(db::col_str(&row, "target_kind_snap")).bind(&bid).execute(&s.db).await?;
+        db::audit(&s.db, &auth.tenant_id, &auth.actor(), "build.retry", "build", &bid, "ok", &format!("rerun job of {id} in run {run_id}")).await;
+        engine::spawn_run_scheduler(s.clone(), run_id.clone());
+        return Ok(Json(json!({ "build_id": bid, "run_id": run_id })));
+    }
     let wd = db::col_str(&row, "workdir");
     let ws_ready = !wd.is_empty() && std::path::Path::new(&wd).is_dir() && std::fs::read_dir(&wd).map(|mut i| i.next().is_some()).unwrap_or(false);
     // 构建结束会清理工作区：若已清理则退化为全量重跑

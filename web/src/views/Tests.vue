@@ -18,24 +18,33 @@ const aiLoading = ref(false)
 const runLoading = ref(false)
 const runBaseUrl = ref('http://127.0.0.1:8080')
 const runAll = ref(true)
+const rerunCaseIds = ref<string[] | null>(null)
 const aiProjectId = ref('')
 const aiOpenapi = ref('')
+const resultFilter = ref<'all' | 'failed'>('all')
+const expandedResultId = ref<string | null>(null)
 
 const manual = ref({ project_id: '', name: '', method: 'GET', path: '/api/health', expected_status: 200, body: '', expected_contains: '' })
 
 const latestResults = computed(() => {
   const m: Record<string, any> = {}
   for (const r of runs.value) {
-    for (const res of r.results || []) if (!m[res.case_id]) m[res.case_id] = { ...res, run_id: r.id, run_started: r.started_at }
+    for (const res of r.results || []) if (!m[res.case_id]) m[res.case_id] = { ...res, run_id: r.id, run_started: r.started_at, base_url: r.base_url }
   }
   return m
 })
+const failedCaseIds = computed(() =>
+  Object.entries(latestResults.value)
+    .filter(([, res]) => res.status !== 'passed')
+    .map(([cid]) => cid)
+)
 const passRate = computed<number | null>(() => {
   const t = runs.value.reduce((a, r) => a + (r.total || 0), 0)
   const p = runs.value.reduce((a, r) => a + (r.passed || 0), 0)
   return t ? Math.round(p / t * 100) : null
 })
 const projectNameMap = computed(() => Object.fromEntries(projects.value.map((p: any) => [p.id, p.name])))
+const caseMap = computed(() => Object.fromEntries(cases.value.map((c: any) => [c.id, c])))
 const filterProject = ref<string | null>(null)
 const filteredCases = computed(() => cases.value.filter((c: any) => !filterProject.value || c.project_id === filterProject.value))
 
@@ -54,12 +63,25 @@ async function load() {
   cases.value = c; runs.value = r; projects.value = p
   if (!manual.value.project_id && p[0]) manual.value.project_id = p[0].id
   if (!aiProjectId.value && p[0]) aiProjectId.value = p[0].id
+  if (r[0]?.base_url) runBaseUrl.value = r[0].base_url
+  if (!expandedResultId.value && r[0]?.results) {
+    const firstFail = r[0].results.find((x: any) => x.status !== 'passed')
+    if (firstFail) expandedResultId.value = firstFail.id || firstFail.case_id
+  }
 }
 function toggleCheck(id: string, v: boolean) {
   if (v) { if (!checkedKeys.value.includes(id)) checkedKeys.value.push(id) }
   else checkedKeys.value = checkedKeys.value.filter(x => x !== id)
 }
-function openRun(all: boolean) { runAll.value = all; showRun.value = true }
+function openRun(all: boolean, customIds?: string[]) {
+  runAll.value = all
+  rerunCaseIds.value = customIds || null
+  showRun.value = true
+}
+function openRerunFailed() {
+  if (!failedCaseIds.value.length) return message.info('当前没有失败用例')
+  openRun(false, [...failedCaseIds.value])
+}
 
 async function createManual() {
   try {
@@ -81,8 +103,10 @@ async function genAi() {
 async function runCases() {
   runLoading.value = true
   try {
-    await api.post('/test-runs', { case_ids: runAll.value ? [] : checkedKeys.value, base_url: runBaseUrl.value })
+    const ids = rerunCaseIds.value ? rerunCaseIds.value : (runAll.value ? [] : checkedKeys.value)
+    await api.post('/test-runs', { case_ids: ids, base_url: runBaseUrl.value })
     showRun.value = false
+    rerunCaseIds.value = null
     message.success('测试执行完成')
     await load()
   } catch (e) { message.error(errMsg(e)) } finally { runLoading.value = false }
@@ -99,15 +123,24 @@ async function delChecked() {
     load()
   } catch (e) { message.error(errMsg(e)) }
 }
+function toggleExpandResult(res: any) {
+  const key = res.id || res.case_id
+  expandedResultId.value = expandedResultId.value === key ? null : key
+}
+function visibleRunResults(r: any) {
+  const list = r.results || []
+  return resultFilter.value === 'failed' ? list.filter((x: any) => x.status !== 'passed') : list
+}
 onMounted(load)
 </script>
 
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">AI 测试报告</h1><div class="kf-sub">AI 生成落库为可审可复跑用例 · 确定性 HTTP 执行器复跑</div></div>
+      <div><h1 class="kf-title">AI 测试报告</h1><div class="kf-sub">AI 生成落库为可审可复跑用例 · 断言 Request/Response 对比 · 一键只重跑失败用例</div></div>
       <div class="kf-flex">
         <n-button size="small" @click="showManual = true">新增用例</n-button>
+        <n-button v-if="failedCaseIds.length" size="small" type="error" @click="openRerunFailed">▶ 重跑失败用例 ({{ failedCaseIds.length }})</n-button>
         <n-button size="small" @click="openRun(false)" :disabled="!checkedKeys.length" :title="!checkedKeys.length ? '请先勾选要执行的用例' : ''">执行选中 ({{ checkedKeys.length }})</n-button>
         <n-button size="small" type="error" secondary :disabled="!checkedKeys.length" :title="!checkedKeys.length ? '请先勾选要删除的用例' : ''" @click="delChecked">批量删除 ({{ checkedKeys.length }})</n-button>
         <n-button size="small" @click="openRun(true)">执行全部用例</n-button>
@@ -121,7 +154,7 @@ onMounted(load)
       <n-gi><n-card size="small">
         <template v-if="passRate !== null">
           <n-statistic label="累计通过率" :value="passRate" suffix="%" />
-          <div style="margin-top:8px"><n-progress type="line" :percentage="passRate" :show-indicator="false" status="success" /></div>
+          <div style="margin-top:8px"><n-progress type="line" :percentage="passRate" :show-indicator="false" :status="failedCaseIds.length ? 'warning' : 'success'" /></div>
         </template>
         <template v-else>
           <div class="kf-muted" style="font-size:13px">累计通过率</div>
@@ -129,11 +162,61 @@ onMounted(load)
           <div class="kf-muted">暂无测试批次</div>
         </template>
       </n-card></n-gi>
-      <n-gi><n-card size="small"><n-statistic label="测试批次" :value="runs.length" />
-        <template #footer><span class="kf-muted">最近一次：{{ runs[0] ? toLocal(runs[0].started_at) : '—' }}</span></template></n-card></n-gi>
+      <n-gi><n-card size="small"><n-statistic label="最近失败用例" :value="failedCaseIds.length" />
+        <template #footer><span class="kf-muted">共 {{ runs.length }} 个批次 · 最近：{{ runs[0] ? toLocal(runs[0].started_at) : '—' }}</span></template></n-card></n-gi>
     </n-grid>
 
+    <!-- Recent Test Runs with Expandable Request / Expected / Actual Diff -->
     <n-card size="small" style="margin-bottom:16px">
+      <template #header>
+        <div class="kf-flex" style="justify-content:space-between;width:100%">
+          <b>最近测试结果与断言对比（点击用例展开 Request / Expected / Actual）</b>
+          <n-button-group size="tiny">
+            <n-button :type="resultFilter === 'all' ? 'primary' : 'default'" @click="resultFilter = 'all'">全部</n-button>
+            <n-button :type="resultFilter === 'failed' ? 'error' : 'default'" @click="resultFilter = 'failed'">仅失败 ({{ failedCaseIds.length }})</n-button>
+          </n-button-group>
+        </div>
+      </template>
+      <template v-if="runs.length">
+        <div v-for="r in runs.slice(0, 4)" :key="r.id" style="margin-bottom:14px">
+          <div class="kf-flex" style="margin-bottom:8px">
+            <n-tag size="small" :bordered="false" :type="r.status === 'succeeded' ? 'success' : 'error'">{{ r.passed }}/{{ r.total }} 通过</n-tag>
+            <span class="kf-muted">{{ toLocal(r.started_at) }} · {{ r.base_url || '—' }}</span>
+          </div>
+          <div v-for="res in visibleRunResults(r)" :key="res.id || res.case_id" class="tc-item" :class="{ failed: res.status !== 'passed' }">
+            <div class="tc-head" @click="toggleExpandResult(res)">
+              <div class="kf-flex" style="gap:8px">
+                <span class="kf-mono" style="color:#94a3b8">{{ expandedResultId === (res.id || res.case_id) ? '▾' : '▸' }}</span>
+                <n-tag size="tiny" :bordered="false" :type="res.status === 'passed' ? 'success' : 'error'">{{ res.status === 'passed' ? '通过' : '失败' }}</n-tag>
+                <span v-if="caseMap[res.case_id]" class="kf-mono" style="font-weight:700;color:#2563eb">{{ caseMap[res.case_id].method }} {{ caseMap[res.case_id].path }}</span>
+                <b style="font-size:12px">{{ res.name }}</b>
+              </div>
+              <div class="kf-flex" style="gap:8px">
+                <span class="kf-mono kf-muted">{{ res.duration_ms ?? 0 }}ms</span>
+                <n-button v-if="res.status !== 'passed' && res.case_id" size="tiny" type="primary" secondary @click.stop="openRun(false, [res.case_id])">重跑此条</n-button>
+              </div>
+            </div>
+            <div v-if="expandedResultId === (res.id || res.case_id)" class="tc-diff-grid">
+              <div class="tc-panel">
+                <div class="tc-panel-title">REQUEST</div>
+                <pre class="kf-log" style="max-height:160px">{{ caseMap[res.case_id] ? `${caseMap[res.case_id].method} ${r.base_url || ''}${caseMap[res.case_id].path}\n${caseMap[res.case_id].body || '(无请求体)'}` : '(未关联用例定义)' }}</pre>
+              </div>
+              <div class="tc-panel">
+                <div class="tc-panel-title" style="color:#16a34a">EXPECTED ASSERTION</div>
+                <pre class="kf-log" style="max-height:160px">{{ caseMap[res.case_id] ? `HTTP Status: ${caseMap[res.case_id].expected_status}\nContains: ${caseMap[res.case_id].expected_contains || '(无字符串约束)'}` : 'HTTP 200' }}</pre>
+              </div>
+              <div class="tc-panel">
+                <div class="tc-panel-title" :style="{ color: res.status === 'passed' ? '#2563eb' : '#ef4444' }">ACTUAL RESPONSE</div>
+                <pre class="kf-log" style="max-height:160px">{{ res.error || res.response_body || res.body || (res.status === 'passed' ? `HTTP ${res.actual_status || caseMap[res.case_id]?.expected_status || 200} OK (${res.duration_ms}ms)` : '执行失败') }}</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+      <n-empty v-else description="还没有测试运行记录" size="small" />
+    </n-card>
+
+    <n-card size="small">
       <template #header><div class="kf-flex" style="justify-content:space-between;width:100%">
         <b>用例库</b>
         <n-select v-model:value="filterProject" :options="projects.map((p: any) => ({ label: p.name, value: p.id }))" clearable size="small" placeholder="按项目筛选" style="width:150px" />
@@ -157,21 +240,6 @@ onMounted(load)
       </KfTable>
     </n-card>
 
-    <n-card size="small" title="最近测试结果与失败原因">
-      <template v-if="runs.length">
-        <div v-for="r in runs.slice(0, 5)" :key="r.id" style="margin-bottom:14px">
-          <div class="kf-flex" style="margin-bottom:6px">
-            <n-tag size="small" :bordered="false" :type="r.status === 'succeeded' ? 'success' : 'error'">{{ r.passed }}/{{ r.total }} 通过</n-tag>
-            <span class="kf-muted">{{ toLocal(r.started_at) }} · {{ r.base_url || '—' }}</span>
-          </div>
-          <div v-for="res in r.results.filter((x: any) => x.status !== 'passed')" :key="res.id" style="color:#dc2626;font-size:12px;padding:2px 0">
-            ✗ {{ res.name }}：{{ res.error || '失败' }}
-          </div>
-        </div>
-      </template>
-      <n-empty v-else description="还没有测试运行记录" size="small" />
-    </n-card>
-
     <n-modal v-model:show="showManual" style="width:560px">
       <n-card title="新增确定性 API 用例" :bordered="false" size="small">
         <n-form label-width="100" size="small">
@@ -191,7 +259,7 @@ onMounted(load)
     </n-modal>
 
     <n-modal v-model:show="showRun" style="width:440px">
-      <n-card :title="runAll ? '执行全部 API 用例' : `执行选中的 ${checkedKeys.length} 条用例`" :bordered="false" size="small">
+      <n-card :title="rerunCaseIds ? `重跑 ${rerunCaseIds.length} 条失败用例` : runAll ? '执行全部 API 用例' : `执行选中的 ${checkedKeys.length} 条用例`" :bordered="false" size="small">
         <n-form label-width="90" size="small">
           <n-form-item label="目标地址"><n-input v-model:value="runBaseUrl" placeholder="http://127.0.0.1:8080" /></n-form-item>
         </n-form>
@@ -216,3 +284,12 @@ onMounted(load)
     </n-modal>
   </div>
 </template>
+
+<style scoped>
+.tc-item { border: 1px solid var(--kf-border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
+.tc-item.failed { border-color: rgba(239, 68, 68, 0.35); }
+.tc-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; cursor: pointer; background: var(--kf-surface); }
+.tc-head:hover { background: var(--kf-surface-soft); }
+.tc-diff-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 10px 12px; border-top: 1px solid var(--kf-border); background: var(--kf-surface-soft); }
+.tc-panel-title { font-size: 10px; font-weight: 700; color: var(--kf-muted); margin-bottom: 4px; letter-spacing: .4px; }
+</style>

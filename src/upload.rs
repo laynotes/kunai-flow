@@ -15,9 +15,10 @@ pub async fn upload_files(
     s: &Arc<AppState>, tenant_id: &str, server_id: &str,
     files: &[String], remote_dir_override: Option<&str>,
 ) -> Result<(i32, String), String> {
-    let row = sqlx::query("SELECT protocol, host, port, username, password_ciphertext, remote_dir FROM server WHERE id = $1 AND tenant_id = $2")
+    let row = sqlx::query("SELECT name, protocol, host, port, username, password_ciphertext, remote_dir FROM server WHERE id = $1 AND tenant_id = $2")
         .bind(server_id).bind(tenant_id).fetch_optional(&s.db).await
         .map_err(|e| e.to_string())?.ok_or_else(|| "服务器不存在或不属于当前团队".to_string())?;
+    let server_name = db::col_str(&row, "name");
     let protocol = db::col_str(&row, "protocol");
     let host = db::col_str(&row, "host");
     let port = db::col_i64(&row, "port");
@@ -33,6 +34,8 @@ pub async fn upload_files(
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).ok(); }
     let _guard = TmpDir(tmp.clone());
     let mut out = Vec::new();
+    out.push(format!("目标服务器: {server_name}（{protocol}://{username}@{host}:{port}）"));
+    out.push(format!("远程目录: {remote_dir}"));
 
     if protocol == "sftp" || protocol == "ssh" {
         let askpass = tmp.join("askpass.sh");
@@ -41,6 +44,7 @@ pub async fn upload_files(
         let mut batch = if files.is_empty() { "pwd\n".to_string() } else { format!("cd {}\n", q(&remote_dir)) };
         for f in files {
             let name = PathBuf::from(f).file_name().unwrap_or_default().to_string_lossy().to_string();
+            out.push(format!("SFTP 上传 {f} -> {remote_dir}/{name}"));
             batch.push_str(&format!("put {} {}\n", q(f), q(&name)));
         }
         batch.push_str("bye\n");
@@ -58,9 +62,11 @@ pub async fn upload_files(
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("KF_SSH_PASS", &password)
             .stdin(std::process::Stdio::null()).output()).await.map_err(|_| "SFTP 连接/上传超时".to_string())?.map_err(|e| e.to_string())?;
-        out.push(format!("sftp {target} -> {remote_dir}"));
-        out.push(String::from_utf8_lossy(&o.stdout).chars().take(3000).collect());
-        out.push(String::from_utf8_lossy(&o.stderr).chars().take(1000).collect());
+        if !files.is_empty() { out.push(format!("SFTP 上传结果: {}", if o.status.success() { "成功" } else { "失败" })); }
+        let so = String::from_utf8_lossy(&o.stdout).chars().take(3000).collect::<String>();
+        if !so.trim().is_empty() { out.push(so); }
+        let se = String::from_utf8_lossy(&o.stderr).chars().take(1000).collect::<String>();
+        if !se.trim().is_empty() { out.push(se); }
         Ok((o.status.code().unwrap_or(1), out.join("\n").trim().to_string()))
     } else if protocol == "ftp" {
         let netrc = tmp.join(".netrc");
@@ -73,18 +79,22 @@ pub async fn upload_files(
                 .args(["-sS", "--disable-epsv", "--connect-timeout", "15", "--max-time", "20", "--netrc-file", &netrc.display().to_string(), "--list-only", &url])
                 .output()).await.map_err(|_| "FTP 连接超时".to_string())?.map_err(|e| e.to_string())?;
             code = o.status.code().unwrap_or(1);
-            out.push(format!("ftp {url} -> {}", if code == 0 { "ok" } else { "failed" }));
-            out.push(String::from_utf8_lossy(&o.stderr).chars().take(1000).collect());
+            out.push(format!("FTP 探测 {url} -> {}", if code == 0 { "成功" } else { "失败" }));
+            let se = String::from_utf8_lossy(&o.stderr).chars().take(1000).collect::<String>();
+            if !se.trim().is_empty() { out.push(se); }
         } else {
             for f in files {
                 let name = PathBuf::from(f).file_name().unwrap_or_default().to_string_lossy().to_string();
+                let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
                 let url = format!("ftp://{host}:{port}/{}/{name}", remote_dir.trim_start_matches('/'));
+                out.push(format!("FTP 上传 {f} ({:.1} KiB) -> {url}", size as f64 / 1024.0));
                 let o = tokio::time::timeout(std::time::Duration::from_secs(120), Command::new("curl")
                     .args(["-sS", "--disable-epsv", "--connect-timeout", "15", "--max-time", "120", "--netrc-file", &netrc.display().to_string(), "-T", f, &url])
                     .output()).await.map_err(|_| "FTP 上传超时".to_string())?.map_err(|e| e.to_string())?;
                 if !o.status.success() { code = o.status.code().unwrap_or(1); }
-                out.push(format!("ftp {url} -> {}", if o.status.success() { "ok" } else { "failed" }));
-                out.push(String::from_utf8_lossy(&o.stderr).chars().take(1000).collect());
+                out.push(format!("  结果: {name} -> {}", if o.status.success() { "成功" } else { "失败" }));
+                let se = String::from_utf8_lossy(&o.stderr).chars().take(1000).collect::<String>();
+                if !se.trim().is_empty() { out.push(se); }
             }
         }
         Ok((code, out.join("\n").trim().to_string()))

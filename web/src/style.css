@@ -1,16 +1,50 @@
-:root { --kf-bg: #f6f8fb; --kf-border: #e6ebf2; --kf-ink: #16203a; --kf-muted: #8896ad; }
+:root {
+  --kf-bg: #f6f8fb;
+  --kf-surface: #ffffff;
+  --kf-surface-soft: #f8fafc;
+  --kf-border: #e6ebf2;
+  --kf-ink: #16203a;
+  --kf-muted: #64748b;
+}
+html.kf-dark {
+  --kf-bg: #0b1120;
+  --kf-surface: #111827;
+  --kf-surface-soft: #0f172a;
+  --kf-border: #1f2937;
+  --kf-ink: #f1f5f9;
+  --kf-muted: #94a3b8;
+}
 html, body, #app { height: 100%; margin: 0; }
-body { background: var(--kf-bg); color: var(--kf-ink);
-  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif; }
+body {
+  background: var(--kf-bg);
+  color: var(--kf-ink);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+}
 .kf-page { padding: 22px 26px; }
+html.kf-compact .kf-page { padding: 12px 16px; }
 .kf-head { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 18px; gap: 12px; }
+html.kf-compact .kf-head { margin-bottom: 10px; }
 .kf-title { font-size: 22px; font-weight: 650; letter-spacing: -0.2px; color: var(--kf-ink); margin: 0; }
+html.kf-compact .kf-title { font-size: 18px; }
 .kf-sub { font-size: 13px; color: var(--kf-muted); margin-top: 6px; }
+html.kf-compact .kf-sub { font-size: 12px; margin-top: 2px; }
 .kf-mono { font-family: 'JetBrains Mono', 'SF Mono', Menlo, monospace; font-size: 12px; }
-.kf-log { background: #111827; color: #d1d5db; border-radius: 8px; padding: 12px 14px; margin: 0;
-  font-family: 'JetBrains Mono', 'SF Mono', Menlo, monospace; font-size: 12px; line-height: 1.75;
-  max-height: 280px; overflow: auto; white-space: pre-wrap; }
+.kf-log {
+  background: #0b1120;
+  color: #d1d5db;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 0;
+  font-family: 'JetBrains Mono', 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.75;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
 .kf-log .err { color: #fb7185; }
 .kf-log .ok { color: #4ade80; }
 .kf-flex { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+html.kf-compact .kf-flex { gap: 6px; }
 .kf-muted { color: var(--kf-muted); font-size: 12px; }
+html.kf-dark .vue-flow { background: #0b1120; }

@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
 import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
+import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
 import { session } from '@/store'
@@ -21,6 +22,9 @@ const environments = ref<any[]>([])
 const schedules = ref<any[]>([])
 const treeKw = ref(localStorage.getItem('kf_pipelines_treekw') || '')
 const collapsed = ref<string[]>([])
+const treeCollapsed = ref(localStorage.getItem('kf_pipelines_tree_collapsed') === '1')
+watch(treeCollapsed, v => localStorage.setItem('kf_pipelines_tree_collapsed', v ? '1' : '0'))
+const wfTab = ref<'overview' | 'history' | 'config'>('overview')
 const selection = computed<{ kind: 'project' | 'workflow'; id: string }>(() => {
   if (route.query.workflow) return { kind: 'workflow', id: String(route.query.workflow) }
   if (route.query.project) return { kind: 'project', id: String(route.query.project) }
@@ -267,7 +271,7 @@ onUnmounted(() => {
 
 function selectProject(id: string) { setSelection('project', id); ctx.show = false }
 function selectWorkflow(id: string, pid?: string) { if (pid) collapsed.value = collapsed.value.filter(x => x !== pid); setSelection('workflow', id); ctx.show = false }
-function openFlowEditor(id?: string) { router.push(id ? `/flow-editor?id=${id}` : '/flow-editor?new=1') }
+function openFlowEditor(id?: string, nodeId?: string) { router.push(id ? `/flow-editor?id=${id}${nodeId ? '&node=' + encodeURIComponent(nodeId) : ''}` : '/flow-editor?new=1') }
 
 // 右键菜单
 const ctx = reactive<{ show: boolean; x: number; y: number; items: CtxItem[]; obj: any }>({ show: false, x: 0, y: 0, items: [], obj: null })
@@ -476,51 +480,22 @@ async function delPipeline(p: any) {
 function clonePipeline(p: any) { router.push(`/flow-editor?clone=${p.id}`) }
 function onWfMore(key: string, pl: any) { if (key === 'clone') clonePipeline(pl); else if (key === 'del') delPipeline(pl) }
 
-// 手动触发弹窗
+// 手动触发弹窗（复用统一组件 RunWorkflowModal）
 const showRun = ref(false)
 const runTarget = ref<any>(null)
 const runBranch = ref('main')
-const runBranchOpts = ref<{ label: string; value: string }[]>([])
-const runLoadingBranches = ref(false)
-const runParams = ref<{ key: string; value: string }[]>([])
-const running = ref(false)
+const runPrefillParams = ref<Record<string, string> | undefined>(undefined)
 async function openRun(p: any, prefillBranch?: string, prefillParams?: Record<string, string>) {
   runTarget.value = p
   runBranch.value = prefillBranch || projects.value.find((x: any) => x.id === p.project_id)?.default_branch || 'main'
-  runBranchOpts.value = [{ label: runBranch.value, value: runBranch.value }]
-  runParams.value = prefillParams ? Object.entries(prefillParams).map(([k, v]) => ({ key: k, value: String(v) })) : []
+  runPrefillParams.value = prefillParams
   showRun.value = true
-  runLoadingBranches.value = true
-  try {
-    const r = await api.get(`/projects/${p.project_id}/branches`)
-    runBranchOpts.value = (r.branches || []).map((b: string) => ({ label: b, value: b }))
-  } catch { /* fallback text */ } finally { runLoadingBranches.value = false }
 }
 async function rerunBuild(p: any, b: any) {
   try {
     const d = await api.get(`/builds/${b.id}`)
     await openRun(p, d.build.branch, d.build.params || {})
   } catch (e) { message.error(errMsg(e)) }
-}
-function addExampleParam() {
-  if (runParams.value.some(p => p.key.trim().toUpperCase() === 'ENV')) { message.info('已有 ENV 参数'); return }
-  runParams.value.push({ key: 'ENV', value: 'test' })
-}
-async function doRun() {
-  const params: Record<string, string> = {}
-  for (const p of runParams.value) {
-    const k = p.key.trim()
-    if (!k) continue
-    if (k in params) { message.warning(`参数名「${k}」重复`); return }
-    params[k] = p.value
-  }
-  running.value = true
-  try {
-    const r = await api.post(`/pipelines/${runTarget.value.id}/run`, { branch: runBranch.value.trim() || undefined, params })
-    showRun.value = false
-    message.success(`已在分支 ${runBranch.value} 触发构建`)
-    router.push(`/builds?id=${r.build_id}`)
-  } catch (e) { message.error(errMsg(e)) } finally { running.value = false }
 }
 </script>
 
@@ -542,12 +517,18 @@ async function doRun() {
     </n-empty>
 
     <div v-else class="pipe-layout">
-      <!-- 左侧项目树 -->
-      <aside class="tree-panel">
+      <!-- 左侧项目树（支持折叠释放宽度） -->
+      <aside v-if="treeCollapsed" class="tree-collapsed-bar">
+        <n-button size="tiny" quaternary @click="treeCollapsed = false" title="展开项目树">▸</n-button>
+      </aside>
+      <aside v-else class="tree-panel">
         <div class="tree-hd">
           <div class="kf-flex" style="justify-content:space-between">
             <b>项目树</b>
-            <n-button size="tiny" secondary type="primary" @click="openProjectModal()">+ 新建项目</n-button>
+            <div class="kf-flex" style="gap:4px">
+              <n-button size="tiny" secondary type="primary" @click="openProjectModal()">+ 新建项目</n-button>
+              <n-button size="tiny" quaternary @click="treeCollapsed = true" title="收起项目树">◂</n-button>
+            </div>
           </div>
           <n-input ref="searchRef" v-model:value="treeKw" clearable placeholder="搜索项目 / 工作流（按 / 聚焦）" size="small"
             @keydown.esc="treeKw = ''" @keydown.enter="onSearchEnter" />
@@ -750,17 +731,13 @@ async function doRun() {
             </div>
           </div>
 
-          <div class="kpi-grid">
-            <n-card size="small" class="kpi-link" @click="openBuild(workflowStats(selectedWorkflow).last?.id)"><div class="kpi-lb">最近状态</div><div class="kpi-vl" style="font-size:17px;padding-top:4px">
-              <n-tag v-if="workflowStats(selectedWorkflow).last" size="small" :bordered="false" :type="buildStatusMap[workflowStats(selectedWorkflow).last.status]?.type || 'info'">{{ buildStatusMap[workflowStats(selectedWorkflow).last.status]?.label || workflowStats(selectedWorkflow).last.status }}</n-tag>
-              <span v-else class="kf-muted">未运行</span></div>
-              <div class="kpi-ft">{{ workflowStats(selectedWorkflow).last ? '# ' + workflowStats(selectedWorkflow).last.id.slice(0, 8) + ' · ' + durationText(workflowStats(selectedWorkflow).last) : '尚未触发' }}</div></n-card>
-            <n-card size="small"><div class="kpi-lb">工作流状态</div><div class="kpi-vl" style="font-size:17px;padding-top:4px"><n-tag size="small" :bordered="false" :type="selectedWorkflow.enabled ? 'success' : 'gray'">{{ selectedWorkflow.enabled ? '启用' : '停用' }}</n-tag></div><div class="kpi-ft">{{ selectedWorkflow.trigger_kind === 'webhook' ? 'Webhook' : selectedWorkflow.trigger_kind === 'cron' ? 'Cron 定时' : '手动触发' }}</div></n-card>
-            <n-card size="small"><div class="kpi-lb">执行位置</div><div class="kpi-vl" style="font-size:17px;padding-top:4px">{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : selectedWorkflow.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</div><div class="kpi-ft">{{ Object.entries(selectedWorkflow.toolchain || {}).filter(([, v]) => v).map(([k, v]) => `${k.toUpperCase()} ${v}`).join(' · ') || '不限工具链' }}</div></n-card>
-            <n-card size="small"><div class="kpi-lb">制品路径</div><div class="kpi-vl kf-mono" style="font-size:15px;padding-top:6px">{{ (selectedWorkflow.artifacts || []).join(', ') || '—' }}</div><div class="kpi-ft">工作流成功率 {{ workflowStats(selectedWorkflow).rate === null ? '—' : workflowStats(selectedWorkflow).rate + '%' }}</div></n-card>
-          </div>
+          <n-tabs v-model:value="wfTab" type="line" size="small" style="margin-bottom:12px">
+            <n-tab name="overview">概览与编排</n-tab>
+            <n-tab name="history">运行历史</n-tab>
+            <n-tab name="config">基础配置</n-tab>
+          </n-tabs>
 
-          <n-card size="small" class="d-card">
+          <n-card v-if="wfTab === 'config'" size="small" class="d-card">
             <template #header><b>基础信息</b></template>
             <div class="kv">
               <div class="k">所属项目</div><div class="v"><span class="link" tabindex="0" role="button" @click="selectProject(selectedWorkflow.project_id)" @keydown.enter="selectProject(selectedWorkflow.project_id)">{{ projects.find((p: any) => p.id === selectedWorkflow.project_id)?.name }}</span> <span class="kf-muted kf-mono">{{ projects.find((p: any) => p.id === selectedWorkflow.project_id)?.repo_url || projects.find((p: any) => p.id === selectedWorkflow.project_id)?.local_dir }}</span></div>
@@ -772,8 +749,8 @@ async function doRun() {
             </div>
           </n-card>
 
-          <n-card size="small" class="d-card">
-            <template #header><b>{{ workflowJobs(selectedWorkflow).length > 1 ? '编排预览（多任务并行 · ' + workflowJobs(selectedWorkflow).length + ' 个任务）' : 'DAG 编排预览（' + (selectedWorkflow.steps || []).length + ' 个节点）' }}</b></template>
+          <n-card v-if="wfTab === 'overview'" size="small" class="d-card">
+            <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>{{ workflowJobs(selectedWorkflow).length > 1 ? '编排预览（多任务并行 · ' + workflowJobs(selectedWorkflow).length + ' 个任务）' : 'DAG 编排预览（' + (selectedWorkflow.steps || []).length + ' 个节点）' }}</b><span class="kf-muted" style="font-size:11px">点击节点直达画布编辑</span></div></template>
             <div v-if="workflowJobs(selectedWorkflow).length > 1" class="pp-chain">
               <div class="pp-node">开始</div>
               <div class="pp-arrow">→</div>
@@ -788,7 +765,7 @@ async function doRun() {
                   </div>
                   <div class="pp-steps-row">
                     <template v-for="(s, si) in (j.steps || [])" :key="si">
-                      <div class="pp-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }">
+                      <div class="pp-step clickable-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }" @click="openFlowEditor(selectedWorkflow.id, s.id)">
                         <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}</div>
                         <div class="fn-name">{{ s.name }}</div>
                         <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
@@ -808,7 +785,7 @@ async function doRun() {
               <template v-for="(col, ci) in flowColumns(selectedWorkflow)" :key="ci">
                 <div class="flow-col" :class="{ parallel: col.length > 1 }">
                   <div v-if="col.length > 1" class="col-parallel-tag">并行 ×{{ col.length }}</div>
-                  <div v-for="(s, si) in col" :key="si" class="flow-node" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }">
+                  <div v-for="(s, si) in col" :key="si" class="flow-node clickable-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }" @click="openFlowEditor(selectedWorkflow.id, s.id)">
                     <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}<span v-if="s.if_expr" style="color:#7c3aed"> · if</span></div>
                     <div class="fn-name">{{ s.name }}</div>
                     <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
@@ -820,8 +797,8 @@ async function doRun() {
             </div>
           </n-card>
 
-          <n-card size="small" class="d-card">
-            <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>{{ workflowJobs(selectedWorkflow).length > 1 ? '最近运行（每次执行含 ' + workflowJobs(selectedWorkflow).length + ' 个任务）' : '最近打包历史' }}</b><n-button size="tiny" text type="primary" @click="router.push('/builds')">全部构建记录 →</n-button></div></template>
+          <n-card v-if="wfTab === 'overview' || wfTab === 'history'" size="small" class="d-card">
+            <template #header><div class="kf-flex" style="justify-content:space-between;width:100%"><b>{{ workflowJobs(selectedWorkflow).length > 1 ? '最近运行（每次执行含 ' + workflowJobs(selectedWorkflow).length + ' 个任务）' : '最近运行历史' }}</b><n-button size="tiny" text type="primary" @click="router.push('/builds')">全部构建记录 →</n-button></div></template>
             <template v-if="workflowJobs(selectedWorkflow).length > 1">
               <div v-if="workflowRuns(selectedWorkflow).length">
                 <div v-for="r in workflowRuns(selectedWorkflow)" :key="r.id" class="wf-run-row" @click="router.push('/runs/' + r.id)">
@@ -914,36 +891,24 @@ async function doRun() {
       </n-card>
     </n-modal>
 
-    <n-modal v-model:show="showRun" style="width:580px">
-      <n-card :title="`手动触发构建 · ${runTarget?.name || ''}`" :bordered="false" size="small">
-        <n-form label-width="90" size="small">
-          <n-form-item label="构建分支"><n-select v-model:value="runBranch" :options="runBranchOpts" :loading="runLoadingBranches" filterable tag placeholder="main" /></n-form-item>
-          <n-form-item label="构建参数">
-            <div style="width:100%">
-              <div class="kf-flex" style="margin-bottom:8px">
-                <n-button size="tiny" dashed @click="runParams.push({ key: '', value: '' })">+ 参数</n-button>
-                <n-button size="tiny" text type="primary" @click="addExampleParam">示例 ENV=test（配合 if 条件分支）</n-button>
-              </div>
-              <div v-for="(p, i) in runParams" :key="i" class="kf-flex" style="margin-bottom:6px">
-                <n-input v-model:value="p.key" placeholder="参数名" size="small" style="width:200px" />
-                <n-input v-model:value="p.value" placeholder="值" size="small" style="flex:1" />
-                <n-button size="small" quaternary @click="runParams.splice(i, 1)">×</n-button>
-              </div>
-            </div>
-          </n-form-item>
-        </n-form>
-        <template #footer><div class="kf-flex" style="justify-content:flex-end">
-          <n-button size="small" @click="showRun = false">取消</n-button>
-          <n-button size="small" type="primary" :loading="running" @click="doRun">开始构建</n-button>
-        </div></template>
-      </n-card>
-    </n-modal>
+    <RunWorkflowModal
+      v-model:show="showRun"
+      :pipeline-id="runTarget?.id"
+      :project-id="runTarget?.project_id"
+      :pipeline-name="runTarget?.name"
+      :default-branch="runBranch"
+      :prefill-params="runPrefillParams"
+      @triggered="(r) => r.run_id ? router.push('/runs/' + r.run_id) : router.push('/builds?id=' + r.build_id)"
+    />
   </div>
 </template>
 
 <style scoped>
 .pipe-layout { display: flex; gap: 14px; align-items: flex-start; min-height: 640px; }
 .tree-panel { width: 262px; flex: 0 0 262px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; }
+.tree-collapsed-bar { width: 34px; flex: 0 0 34px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 8px 4px; display: flex; justify-content: center; }
+.clickable-step { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.clickable-step:hover { border-color: #2563eb; box-shadow: 0 2px 6px rgba(37,99,235,.12); }
 .tree-hd { padding: 12px 13px; border-bottom: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 9px; }
 .tree-list { padding: 8px; max-height: calc(100vh - 220px); min-height: 420px; overflow: auto; }
 .p-node { margin-bottom: 4px; }

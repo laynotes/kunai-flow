@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import KfTable from '@/components/KfTable.vue'
 import { api, errMsg, tokenQuery } from '@/api'
-import { toLocal, logLocalTime, timeAgo } from '@/time'
+import { toLocal, timeAgo } from '@/time'
 import { session } from '@/store'
 
 const route = useRoute()
@@ -23,11 +23,14 @@ const liveCount = ref(0)
 const searchKw = ref(localStorage.getItem('kf_builds_search') || '')
 const filterProject = ref<string | null>(localStorage.getItem('kf_builds_project') || null)
 const filterBranch = ref<string | null>(localStorage.getItem('kf_builds_branch') || null)
+const page = ref(1)
+const pageSize = ref(20)
 watch([searchKw, filterProject, filterBranch], () => {
   localStorage.setItem('kf_builds_search', searchKw.value)
   localStorage.setItem('kf_builds_project', filterProject.value || '')
   localStorage.setItem('kf_builds_branch', filterBranch.value || '')
 })
+watch([searchKw, filterProject, filterBranch, filterStatus, pageSize], () => { page.value = 1 })
 
 let timer: number | undefined
 let es: EventSource | null = null
@@ -77,6 +80,12 @@ const displayRows = computed(() => builds.value
     project_name: b.project_name || '已删除项目',
     duration: buildDuration(b)
   })))
+const pagedRows = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return displayRows.value.slice(start, start + pageSize.value)
+})
+const totalPages = computed(() => Math.max(1, Math.ceil(displayRows.value.length / pageSize.value)))
+watch(totalPages, tp => { if (page.value > tp) page.value = tp })
 const artifactCols = [
   { title: '名称', key: 'name' }, { title: '大小', key: 'size_text', width: 100 },
   { title: 'SHA-256', key: 'shortSha', width: 130 }, { title: '下载', key: 'dl', width: 80 }
@@ -119,7 +128,7 @@ async function decideStep(stepIndex: number, approve: boolean) {
 }
 
 async function load() {
-  builds.value = await api.get('/builds', filterStatus.value ? { status: filterStatus.value } : {})
+  builds.value = await api.get('/builds', { limit: 5000, ...(filterStatus.value ? { status: filterStatus.value } : {}) })
 }
 async function loadDetail(id: string) {
   const r = await api.get(`/builds/${id}`)
@@ -205,7 +214,7 @@ async function doDeploy() {
     </div>
 
     <n-card size="small">
-      <KfTable :columns="columns" :data="displayRows" clickable empty="没有匹配的构建记录" @row-click="openBuild">
+      <KfTable :columns="columns" :data="pagedRows" clickable empty="没有匹配的构建记录" @row-click="openBuild">
         <template #cell-pipeline_name="{ row }"><span :class="{ 'kf-muted': row.pipeline_name === '已删除的流水线' }">{{ row.pipeline_name }}</span></template>
         <template #cell-status="{ row }">
           <n-tag size="small" :bordered="false" :type="statusType[row.status] || 'info'">{{ statusText[row.status] || row.status }}</n-tag>
@@ -214,6 +223,10 @@ async function doDeploy() {
           <span :title="timeAgo(row.started_at)">{{ toLocal(row.started_at) }}</span>
         </template>
       </KfTable>
+      <div v-if="displayRows.length" class="kf-flex" style="justify-content:flex-end;align-items:center;gap:10px;margin-top:12px">
+        <span class="kf-muted" style="font-size:12px">共 {{ displayRows.length }} 条</span>
+        <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="displayRows.length" :page-sizes="[20, 50, 100]" show-size-picker />
+      </div>
     </n-card>
 
     <n-drawer :show="showDrawer" :width="820" placement="right" @update:show="(v: boolean) => { showDrawer = v; if (!v) closeStream() }">
@@ -261,7 +274,7 @@ async function doDeploy() {
           <n-card size="small" style="margin-bottom:14px">
             <template #header><div class="kf-flex"><b>实时日志</b><n-tag v-if="es" size="tiny" :bordered="false" type="success">SSE 已连接</n-tag></div></template>
             <div class="kf-log" style="max-height:420px">
-              <div v-for="l in logs" :key="l.seq" :class="{ err: l.stream === 'stderr' }">{{ logLocalTime(l.ts) }} {{ l.line }}</div>
+              <div v-for="l in logs" :key="l.seq" :class="{ err: l.stream === 'stderr' }">{{ toLocal(l.ts) }} {{ l.line }}</div>
               <div v-if="!logs.length" style="color:#6b7280">（暂无日志输出）</div>
             </div>
           </n-card>

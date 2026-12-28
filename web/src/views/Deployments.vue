@@ -12,9 +12,12 @@ const dialog = useDialog()
 const deps = ref<any[]>([])
 const envs = ref<any[]>([])
 const builds = ref<any[]>([])
+const viewMode = ref<'matrix' | 'cards'>('matrix')
 const showNew = ref(false)
 const showEnv = ref(false)
 const showHealth = ref(false)
+const showRollbackDiff = ref(false)
+const rollbackTarget = ref<any>(null)
 const current = ref<any>(null)
 const newBuildId = ref<string | null>(null)
 const newEnvId = ref<string | null>(null)
@@ -49,12 +52,33 @@ async function load() {
   if (!newBuildId.value && builds.value[0]) newBuildId.value = builds.value[0].id
   if (!envForm.value.project_id && envs.value[0]) envForm.value.project_id = envs.value[0].project_id
 }
+
 const envCards = computed(() => envs.value.map(e => {
   const list = deps.value.filter(d => d.environment_id === e.id)
   const latest = list.find(d => d.status === 'succeeded') || list[0] || null
+  const prev = list.filter(d => d.status === 'succeeded' && d.id !== latest?.id)[0] || null
   const b = latest ? builds.value.find(x => x.id === latest.build_id) : null
-  return { env: e, latest, branch: b?.branch || '-', history: list.slice(0, 3) }
+  return { env: e, latest, prev, branch: b?.branch || '-', history: list.slice(0, 3) }
 }))
+
+// Service × Environment Matrix (test / staging / prod)
+const matrixRows = computed(() => {
+  const byProj = new Map<string, { projectName: string; cells: Record<string, any[]> }>()
+  for (const card of envCards.value) {
+    const pname = card.env.project_name || '未命名项目'
+    if (!byProj.has(pname)) byProj.set(pname, { projectName: pname, cells: { test: [], staging: [], prod: [] } })
+    const bucket = ['test', 'staging', 'prod'].includes(card.env.env_type) ? card.env.env_type : 'test'
+    byProj.get(pname)!.cells[bucket].push(card)
+  }
+  return [...byProj.values()]
+})
+
+const rollbackPrevDep = computed(() => {
+  const d = rollbackTarget.value
+  if (!d) return null
+  return deps.value.find(x => x.environment_id === d.environment_id && x.status === 'succeeded' && x.id !== d.id) || null
+})
+
 function latestBuildForEnv(envId: string | null) {
   const env = envs.value.find((e: any) => e.id === envId)
   if (!env) return null
@@ -128,11 +152,16 @@ async function approve(d: any, ok: boolean) {
   try { await api.post(`/deployments/${d.id}/approve`, { approve: ok }); message.success(ok ? '已批准执行' : '已拒绝'); load() }
   catch (e) { message.error(errMsg(e)) }
 }
-async function rollback(d: any) {
-  if (!await confirmDialog(dialog, { title: '一键回滚', content: `将 ${d.projectName} · ${d.env_name} 回滚到上一次成功部署的构建？操作写入审计日志。`, positiveText: '确认回滚', negativeText: '取消' })) return
+function rollback(d: any) {
+  rollbackTarget.value = d
+  showRollbackDiff.value = true
+}
+async function confirmRollback() {
+  if (!rollbackTarget.value) return
   try {
-    await api.post(`/deployments/${d.id}/rollback`)
-    message.success('回滚任务已下发')
+    await api.post(`/deployments/${rollbackTarget.value.id}/rollback`)
+    showRollbackDiff.value = false
+    message.success('回滚任务已下发并写入审计日志')
     load()
   } catch (e: any) { if (e?.response || e?.message) message.error(errMsg(e)) }
 }
@@ -142,14 +171,59 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">部署与回滚</h1><div class="kf-sub">check_server 健康探测 · 非测试环境审批门禁 · 一键回滚到上一成功构建</div></div>
+      <div><h1 class="kf-title">部署与回滚</h1><div class="kf-sub">服务 × 环境矩阵 · 版本回滚差异确认 · 非测试环境审批门禁</div></div>
       <div class="kf-flex">
+        <n-button-group size="small">
+          <n-button :type="viewMode === 'matrix' ? 'primary' : 'default'" @click="viewMode = 'matrix'">环境矩阵</n-button>
+          <n-button :type="viewMode === 'cards' ? 'primary' : 'default'" @click="viewMode = 'cards'">卡片视图</n-button>
+        </n-button-group>
         <n-button size="small" @click="openNewEnv">新建环境</n-button>
         <n-button size="small" type="primary" @click="openNewDeploy">发起部署</n-button>
       </div>
     </div>
 
-    <div class="env-grid">
+    <!-- Service x Environment Matrix View -->
+    <n-card v-if="viewMode === 'matrix'" size="small" style="margin-bottom:16px">
+      <div v-if="matrixRows.length" class="matrix-wrap">
+        <div class="matrix-head">
+          <div>服务 / 项目</div>
+          <div><n-tag size="small" :bordered="false" type="success">TEST 测试环境</n-tag></div>
+          <div><n-tag size="small" :bordered="false" type="warning">STAGING 预发环境</n-tag></div>
+          <div><n-tag size="small" :bordered="false" type="error">PROD 生产环境</n-tag></div>
+        </div>
+        <div v-for="row in matrixRows" :key="row.projectName" class="matrix-row">
+          <div class="matrix-svc">
+            <b>{{ row.projectName }}</b>
+            <span class="kf-muted">{{ Object.values(row.cells).flat().length }} 个环境</span>
+          </div>
+          <div v-for="envKey in ['test', 'staging', 'prod']" :key="envKey" class="matrix-cell">
+            <template v-if="row.cells[envKey].length">
+              <div v-for="c in row.cells[envKey]" :key="c.env.id" class="matrix-card">
+                <div class="kf-flex" style="justify-content:space-between">
+                  <b style="font-size:13px">{{ c.env.name }}</b>
+                  <n-tag v-if="c.latest" size="tiny" :bordered="false" :type="statusType[c.latest.status] || 'info'">{{ statusText[c.latest.status] || c.latest.status }}</n-tag>
+                </div>
+                <template v-if="c.latest">
+                  <div class="kf-mono" style="margin-top:4px;color:#2563eb;font-weight:600">构建 #{{ c.latest.build_id.slice(0, 8) }}</div>
+                  <div class="kf-muted" style="margin-top:2px">{{ c.branch }} · {{ c.latest.deployedBy }} · {{ toLocal(c.latest.at) }}</div>
+                </template>
+                <div v-else class="kf-muted" style="margin:6px 0">尚未部署</div>
+                <div class="kf-flex" style="margin-top:8px;gap:4px">
+                  <n-button size="tiny" type="primary" secondary @click="deployToEnv(c.env.id)">部署</n-button>
+                  <n-button v-if="c.latest" size="tiny" type="warning" secondary @click="rollback(c.latest)">回滚 Diff</n-button>
+                  <n-button size="tiny" quaternary @click="openEditEnv(c.env)">编辑</n-button>
+                </div>
+              </div>
+            </template>
+            <div v-else class="matrix-empty">未配置</div>
+          </div>
+        </div>
+      </div>
+      <n-empty v-else description="暂无部署环境，点击右上角「新建环境」" size="small" />
+    </n-card>
+
+    <!-- Classic Env Cards View -->
+    <div v-else class="env-grid">
       <div v-for="c in envCards" :key="c.env.id" class="env-card">
         <div class="kf-flex" style="justify-content:space-between;margin-bottom:10px">
           <b style="font-size:15px"><span :style="{ color: c.env.project_name ? undefined : '#94a3b8' }">{{ c.env.project_name || '已删除项目' }}</span> · {{ c.env.name }}</b>
@@ -172,7 +246,7 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
         </div>
         <div class="kf-flex" style="margin-top:12px">
           <n-button size="small" type="primary" secondary @click="deployToEnv(c.env.id)">部署到此环境</n-button>
-          <n-button v-if="c.latest" size="small" @click="rollback(c.latest)">回滚</n-button>
+          <n-button v-if="c.latest" size="small" @click="rollback(c.latest)">回滚 Diff</n-button>
           <n-button size="small" quaternary @click="openEditEnv(c.env)">编辑</n-button>
           <n-button size="small" text type="error" @click="deleteEnv(c.env)">删除</n-button>
         </div>
@@ -200,6 +274,39 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
         </template>
       </KfTable>
     </n-card>
+
+    <!-- Rollback Version Diff Confirmation Modal -->
+    <n-modal v-model:show="showRollbackDiff" style="width:540px">
+      <n-card title="版本回滚差异确认" :bordered="false" size="small">
+        <template v-if="rollbackTarget">
+          <div class="kf-muted" style="margin-bottom:12px">
+            目标：<b>{{ rollbackTarget.projectName || '当前项目' }}</b> · <span class="kf-mono">{{ rollbackTarget.env_name }}</span>（操作将写入审计日志）
+          </div>
+          <div class="diff-grid">
+            <div class="diff-box cur">
+              <div class="diff-label">当前版本（将被替换）</div>
+              <div class="kf-mono" style="font-weight:700;font-size:14px">#{{ rollbackTarget.build_id.slice(0, 8) }}</div>
+              <div class="kf-muted" style="margin-top:4px">{{ rollbackTarget.deployedBy }} · {{ toLocal(rollbackTarget.at) }}</div>
+            </div>
+            <div class="diff-box prev">
+              <div class="diff-label">回滚目标稳定版</div>
+              <div class="kf-mono" style="font-weight:700;font-size:14px">
+                {{ rollbackPrevDep ? '#' + rollbackPrevDep.build_id.slice(0, 8) : '上一成功构建' }}
+              </div>
+              <div class="kf-muted" style="margin-top:4px">
+                {{ rollbackPrevDep ? `${rollbackPrevDep.deployedBy} · ${toLocal(rollbackPrevDep.at)}` : '由后端自动定位最近一次历史稳定包' }}
+              </div>
+            </div>
+          </div>
+        </template>
+        <template #footer>
+          <div class="kf-flex" style="justify-content:flex-end">
+            <n-button size="small" @click="showRollbackDiff = false">取消</n-button>
+            <n-button size="small" type="warning" @click="confirmRollback">确认执行回滚</n-button>
+          </div>
+        </template>
+      </n-card>
+    </n-modal>
 
     <n-modal v-model:show="showNew" style="width:460px">
       <n-card title="发起部署" :bordered="false" size="small">
@@ -253,5 +360,18 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
 
 <style scoped>
 .env-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; margin-bottom: 18px; }
-.env-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px 18px; }
+.env-card { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: 10px; padding: 16px 18px; }
+.matrix-wrap { display: flex; flex-direction: column; gap: 10px; overflow-x: auto; }
+.matrix-head, .matrix-row { display: grid; grid-template-columns: 180px repeat(3, minmax(210px, 1fr)); gap: 12px; align-items: stretch; }
+.matrix-head { font-size: 12px; font-weight: 600; color: var(--kf-muted); padding: 0 4px 6px; border-bottom: 1px solid var(--kf-border); }
+.matrix-svc { background: var(--kf-surface-soft); border: 1px solid var(--kf-border); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
+.matrix-cell { display: flex; flex-direction: column; gap: 8px; }
+.matrix-card { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: 10px; padding: 10px 12px; transition: border-color .15s; }
+.matrix-card:hover { border-color: #3b82f6; }
+.matrix-empty { border: 1px dashed var(--kf-border); border-radius: 10px; color: var(--kf-muted); font-size: 12px; display: flex; align-items: center; justify-content: center; min-height: 76px; }
+.diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.diff-box { padding: 12px; border-radius: 8px; border: 1px solid var(--kf-border); }
+.diff-box.cur { background: rgba(225, 29, 72, 0.06); border-color: rgba(225, 29, 72, 0.28); }
+.diff-box.prev { background: rgba(16, 185, 129, 0.06); border-color: rgba(16, 185, 129, 0.28); }
+.diff-label { font-size: 11px; font-weight: 600; color: var(--kf-muted); margin-bottom: 6px; }
 </style>

@@ -152,16 +152,21 @@ pub fn yaml_to_spec(yaml: &str) -> Result<Value, String> {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowJob {
     pub key: String,      // 实例 key：无 matrix 时= job key；有 matrix 时如 build[linux]
-    pub job_key: String,  // 原始 job key
+    #[serde(default)]
+    pub job_key: String,  // 原始 job key（编辑器保存的 jobs_json 只有 key，没有 job_key）
     pub name: String,
     pub steps: Vec<Value>,
     pub toolchain: Value,
     pub env: Value,
     pub artifacts: Value,
+    #[serde(default, alias = "target_kind")]
     pub target: String,
+    #[serde(default, alias = "target_server")]
     pub server: String,
     #[serde(default)]
     pub needs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<bool>,
 }
 
 fn matrix_sub_str(s: &str, vars: &[(String, String)]) -> String {
@@ -286,6 +291,7 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
                     }
                 }
                 let has_matrix = matrix.is_some();
+                let job_checkout = j.get("checkout").and_then(|v| v.as_bool());
                 let get_t = |name: &str, combo: &Vec<(String, String)>| -> String {
                     combo.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
                         .or_else(|| j.get(name).and_then(yaml_as_str))
@@ -305,6 +311,7 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
                         steps: steps_sub.as_array().cloned().unwrap_or_default(),
                         toolchain: toolchain.clone(), env: env.clone(), artifacts: artifacts.clone(),
                         target: get_t("target", combo), server: get_t("server", combo), needs: Vec::new(),
+                        checkout: job_checkout,
                     });
                 }
             }
@@ -336,6 +343,7 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
         target: obj.get("target").and_then(yaml_as_str).unwrap_or_default(),
         server: obj.get("server").and_then(yaml_as_str).unwrap_or_default(),
         needs: Vec::new(),
+        checkout: None,
     }])
 }
 
@@ -362,6 +370,7 @@ pub fn jobs_to_yaml(name: &str, jobs: &[Value]) -> Result<String, String> {
         if let Some(t) = j.get("target").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { jm.insert("target".into(), json!(t)); }
         if let Some(sv) = j.get("server").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { jm.insert("server".into(), json!(sv)); }
         if let Some(needs) = j.get("needs").and_then(|n| n.as_array()).filter(|a| !a.is_empty()) { jm.insert("needs".into(), Value::Array(needs.clone())); }
+        if let Some(c) = j.get("checkout").and_then(|v| v.as_bool()) { jm.insert("checkout".into(), json!(c)); }
         if let Some(tc) = j.get("toolchain").and_then(|t| t.as_object()).filter(|m| !m.is_empty()) { jm.insert("toolchain".into(), Value::Object(tc.clone())); }
         if let Some(env) = j.get("env").and_then(|t| t.as_object()).filter(|m| !m.is_empty()) { jm.insert("env".into(), Value::Object(env.clone())); }
         if let Some(arts) = j.get("artifacts").and_then(|a| a.as_array()).filter(|a| !a.is_empty()) { jm.insert("artifacts".into(), Value::Array(arts.clone())); }
@@ -591,5 +600,32 @@ jobs:
     fn unknown_uses_is_rejected() {
         let err = yaml_to_spec("steps:\n  - name: x\n    uses: docker/login-action@v3\n").unwrap_err();
         assert!(err.contains("暂不支持的 uses"));
+    }
+
+    #[test]
+    fn editor_saved_jobs_json_parses_checkout() {
+        // FlowEditor 保存的 jobs_json 只有 key/target/target_server，没有 job_key/server
+        let raw = r#"[{"key":"prepare","name":"前置准备","target":"local","target_server":"","needs":[],"checkout":false,"steps":[{"id":"n0","name":"前置环境检查","kind":"shell","cmd":"echo ok","next":[]}],"toolchain":{},"env":{},"artifacts":[]}]"#;
+        let jobs: Vec<WorkflowJob> = serde_json::from_str(raw).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].key, "prepare");
+        assert_eq!(jobs[0].checkout, Some(false));
+        assert_eq!(jobs[0].server, "");
+    }
+
+    #[test]
+    fn job_checkout_yaml_roundtrip() {
+        let y = "name: c\njobs:\n  prepare:\n    checkout: false\n    steps:\n      - { name: p, run: echo ok }\n  build:\n    checkout: true\n    steps:\n      - { name: b, run: make }\n";
+        let jobs = yaml_to_workflow_jobs(y).unwrap();
+        let get = |k: &str| jobs.iter().find(|j| j.key == k).unwrap();
+        assert_eq!(get("prepare").checkout, Some(false));
+        assert_eq!(get("build").checkout, Some(true));
+        let jobs_val = serde_json::to_value(&jobs).unwrap();
+        let back = jobs_to_yaml("c", jobs_val.as_array().unwrap()).unwrap();
+        assert!(back.contains("checkout: false"));
+        assert!(back.contains("checkout: true"));
+        let again = yaml_to_workflow_jobs(&back).unwrap();
+        assert_eq!(again.iter().find(|j| j.key == "prepare").unwrap().checkout, Some(false));
+        assert_eq!(again.iter().find(|j| j.key == "build").unwrap().checkout, Some(true));
     }
 }

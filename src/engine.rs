@@ -55,6 +55,7 @@ struct BCtx {
     target_kind: String,
     target_server: Option<String>,
     local_workdir: String,
+    step_name: String,
 }
 
 impl BCtx {
@@ -62,12 +63,12 @@ impl BCtx {
         let line = crypto::mask_secrets(raw, &self.secrets);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let ts = db::now_ts();
-        let r = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-            .bind(db::new_id()).bind(&self.tenant_id).bind(&self.build_id).bind(seq).bind(&ts).bind(stream).bind(&line)
+        let r = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line, step_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+            .bind(db::new_id()).bind(&self.tenant_id).bind(&self.build_id).bind(seq).bind(&ts).bind(stream).bind(&line).bind(&self.step_name)
             .execute(&self.state.db).await;
         if let Err(e) = r { tracing::warn!("log persist failed: {e}"); }
         let _ = self.state.log_tx.send(json!({
-            "build_id": self.build_id, "seq": seq, "ts": ts, "stream": stream, "line": line
+            "build_id": self.build_id, "seq": seq, "ts": ts, "stream": stream, "line": line, "step_name": self.step_name
         }).to_string());
     }
 
@@ -85,7 +86,7 @@ impl BCtx {
     async fn run_local(&self, cmd: &str, timeout_secs: u64) -> Result<i32, String> {
         let mut full_env = self.env.clone();
         for (k, v) in &self.params { full_env.entry(format!("PARAM_{k}")).or_insert_with(|| v.clone()); }
-        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.workdir, cmd, &full_env, timeout_secs, &self.cancel).await
+        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.step_name, &self.workdir, cmd, &full_env, timeout_secs, &self.cancel).await
     }
 
     async fn run_remote_output(&self, cmd: &str, log_output: bool) -> Result<(i64, String), String> {
@@ -129,7 +130,7 @@ impl BCtx {
         env.extend(ap.env.clone());
         let mut secrets = self.secrets.as_ref().clone();
         secrets.push(conn.password.clone());
-        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &secrets,
+        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &secrets, &self.step_name,
             &self.state.cfg.data_dir.display().to_string(), &script, &env, timeout_secs, &self.cancel).await
     }
 
@@ -150,7 +151,7 @@ impl BCtx {
         let env_args: Vec<String> = full_env.iter_mut().flat_map(|(k, v)| { let kv = format!("{k}={v}"); vec!["-e".into(), kv] }).collect();
         let dcmd = format!("docker run --rm -v {}:/work -w /work {} {} bash -lc {}",
             shell_quote(&self.workdir), env_args.join(" "), shell_quote(image), shell_quote(cmd));
-        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.workdir, &dcmd, &BTreeMap::new(), 900, &self.cancel).await
+        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.step_name, &self.workdir, &dcmd, &BTreeMap::new(), 900, &self.cancel).await
     }
 }
 
@@ -177,6 +178,7 @@ fn with_env_prelude(script: &str, env: &BTreeMap<String, String>) -> String {
 
 async fn run_streaming_local(
     state: &Arc<AppState>, tenant_id: &str, build_id: &str, seq: &Arc<AtomicI64>, secrets: &[String],
+    step_name: &str,
     workdir: &str, script: &str, env: &BTreeMap<String, String>, timeout_secs: u64, cancel: &Arc<AtomicBool>,
 ) -> Result<i32, String> {
     let script = with_env_prelude(script, env);
@@ -215,10 +217,10 @@ async fn run_streaming_local(
                     let line = crypto::mask_secrets(&line, secrets);
                     let seq_val = seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let ts = db::now_ts();
-                    let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-                        .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line)
+                    let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line, step_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+                        .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line).bind(step_name)
                         .execute(&state.db).await;
-                    let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line }).to_string());
+                    let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line, "step_name": step_name }).to_string());
                 }
             }
             r = child.wait(), if exited.is_none() => {
@@ -235,10 +237,10 @@ async fn run_streaming_local(
                 let line = crypto::mask_secrets(&line, secrets);
                 let seq_val = seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let ts = db::now_ts();
-                let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-                    .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line)
+                let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line, step_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+                    .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line).bind(step_name)
                     .execute(&state.db).await;
-                let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line }).to_string());
+                let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line, "step_name": step_name }).to_string());
             }
             break;
         }
@@ -497,7 +499,8 @@ pub async fn create_job_build(
     let id = create_build(state, tenant_id, pipeline_id, project_id, branch, commit_sha, trigger_by, params, None, None, 0).await?;
     let jd = json!({
         "steps": job.steps, "toolchain": job.toolchain, "env": job.env, "artifacts": job.artifacts,
-        "target_kind": target_kind, "target_server": target_server, "needs": job.needs
+        "target_kind": target_kind, "target_server": target_server, "needs": job.needs,
+        "checkout": job.checkout
     });
     sqlx::query("UPDATE build SET run_id = $1, job_key = $2, job_name = $3, job_def_json = $4, target_kind_snap = $5 WHERE id = $6")
         .bind(run_id).bind(&job.key).bind(&job.name).bind(jd.to_string()).bind(target_kind).bind(&id)
@@ -623,6 +626,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: build_id.clone(), seq: Arc::new(AtomicI64::new(start_seq)), secrets: Arc::new(secrets),
         workdir: get_s("workdir"), local_workdir: get_s("workdir"), env, params: params.clone(), cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
+        step_name: String::new(),
     };
 
     // 恢复重跑起点：若 steps_state 里已有前置成功步骤则从其之后继续
@@ -641,13 +645,24 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         job_def.get("toolchain").cloned().unwrap_or(json!({}))
     } else { serde_json::from_str(&get_s("toolchain_json")).unwrap_or(json!({})) };
     let mut ssh_ctx: Option<(String, String)> = None;
+    // 是否需要代码工作区：job 级 checkout 显式指定优先；否则按步骤类型自动判断（只有需要工作区文件的步骤才拉代码）；读仓库 YAML 的兜底路径必须拉
+    let job_checkout = job_def.get("checkout").and_then(|v| v.as_bool());
+    let repo_wf_driven = job_def_json.trim().is_empty() && !get_s("repo_workflow_path").trim().is_empty();
+    let need_code = repo_wf_driven || job_checkout.unwrap_or_else(|| pipeline_steps.iter().any(|s| step_needs_code(&s.kind)));
     let run_result: Result<(), String> = async {
-        // 1. 代码准备（仅本地工作区且起始步为 0 且尚未准备）
-        if ctx.workdir.starts_with(&state.cfg.data_dir.display().to_string()) {
-            tokio::fs::create_dir_all(&ctx.workdir).await.map_err(|e| e.to_string())?;
+        // 1. 代码准备：需要代码的 job 才分配工作区并拉取；其余用共享空目录当 cwd，不建工作区
+        if need_code {
+            if ctx.workdir.starts_with(&state.cfg.data_dir.display().to_string()) {
+                tokio::fs::create_dir_all(&ctx.workdir).await.map_err(|e| e.to_string())?;
+            }
+        } else {
+            let empty_cwd = state.cfg.data_dir.join("tmp-empty-cwd");
+            tokio::fs::create_dir_all(&empty_cwd).await.map_err(|e| e.to_string())?;
+            ctx.workdir = empty_cwd.display().to_string();
+            ctx.log("stdout", "当前任务无需拉取代码，跳过 git clone").await;
         }
         let is_fresh_workdir = Path::new(&ctx.workdir).read_dir().map(|mut i| i.next().is_none()).unwrap_or(true);
-        if start_index == 0 && is_fresh_workdir && ctx.target_kind != "remote" {
+        if need_code && start_index == 0 && is_fresh_workdir && ctx.target_kind != "remote" {
             let repo_url = get_s("repo_url");
             let local_dir = get_s("local_dir");
             if !repo_url.is_empty() {
@@ -667,18 +682,18 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
                         }
                     }
                 }
-                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &mask_secrets, &state.cfg.data_dir.display().to_string(), &c, &clone_env, 180, &cancel).await?;
+                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &mask_secrets, "", &state.cfg.data_dir.display().to_string(), &c, &clone_env, 180, &cancel).await?;
                 drop(ap_guard);
                 if code != 0 { return Err(format!("git clone 失败 exit={code}（若为私有仓库请在项目里配置有效的 Git 访问令牌）")); }
             } else if !local_dir.is_empty() {
                 // 同步本地目录到本次构建独立工作区，保证回滚可复现原构建产物
                 ctx.log("stdout", &format!("准备构建工作区（来源 {local_dir}）")).await;
                 let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(&ctx.workdir));
-                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &ctx.secrets, &state.cfg.data_dir.display().to_string(), &c, &BTreeMap::new(), 120, &cancel).await?;
+                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &ctx.secrets, "", &state.cfg.data_dir.display().to_string(), &c, &BTreeMap::new(), 120, &cancel).await?;
                 if code != 0 { return Err(format!("本地源码同步失败 exit={code}")); }
             }
         }
-        if ctx.target_kind == "ssh" {
+        if need_code && ctx.target_kind == "ssh" {
             let sid = ctx.target_server.clone().ok_or("执行位置为 SSH 服务器，但工作流未指定服务器")?;
             let conn = crate::ssh::load_server(&state, &tenant_id, &sid).await?;
             let base = if conn.remote_dir.trim().is_empty() { "/tmp".to_string() } else { conn.remote_dir.trim_end_matches('/').to_string() };
@@ -783,7 +798,8 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
             sqlx::query("UPDATE build SET status = 'running', steps_state = $1 WHERE id = $2").bind(serde_json::to_string(&states_map.values().cloned().collect::<Vec<_>>()).unwrap_or_default()).bind(&build_id).execute(&state.db).await.ok();
 
             let outcomes = futures::future::join_all(ready.iter().map(|&i| {
-                let ctx = ctx.clone();
+                let mut ctx = ctx.clone();
+                ctx.step_name = pipeline_steps[i].name.clone();
                 let stp = pipeline_steps[i].clone();
                 let br = get_s("branch");
                 async move { (i, run_with_policy(&ctx, &stp, i, &br).await) }
@@ -816,7 +832,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         }
     }
     // 收集制品（只要产物已生成）
-    if !artifact_patterns.is_empty() {
+    if need_code && !artifact_patterns.is_empty() {
         collect_artifacts(&state, &tenant_id, &build_id, &local_workdir, &artifact_patterns).await;
     }
 
@@ -840,7 +856,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         crate::ssh::cleanup_dir(&state, &tenant_id, sid, rwd).await;
     }
     let ws_root = state.cfg.data_dir.join("workspaces");
-    if Path::new(&local_workdir).starts_with(&ws_root) {
+    if need_code && Path::new(&local_workdir).starts_with(&ws_root) {
         match tokio::fs::remove_dir_all(&local_workdir).await {
             Ok(_) => ctx.log("stdout", &format!("已清理构建工作区 {local_workdir}")).await,
             Err(e) => tracing::warn!("清理构建工作区失败 {local_workdir}: {e}"),
@@ -853,6 +869,11 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         fire_alerts(&state, &tenant_id, "build.succeeded", &json!({ "build_id": build_id })).await;
     }
     Ok(())
+}
+
+/// 步骤类型是否需要工作区里的代码文件（approval / health_check / remote_action 不需要）
+fn step_needs_code(kind: &str) -> bool {
+    !matches!(kind, "approval" | "health_check" | "remote_action")
 }
 
 async fn persist_steps_state(state: &AppState, build_id: &str, sm: &BTreeMap<usize, StepState>) {
@@ -999,9 +1020,14 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
                 .map(|p| p.to_string_lossy().to_string()).collect();
             if files.is_empty() { return Err(format!("未找到待上传文件: {}", pat)); }
             files.sort();
-            ctx.log("stdout", &format!("上传 {} 个文件到服务器 {}", files.len(), sid)).await;
+            ctx.log("stdout", &format!("待上传产物 {} 个，匹配路径: {}", files.len(), pat)).await;
+            for f in &files {
+                let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+                ctx.log("stdout", &format!("  - {} ({:.1} KiB)", f, size as f64 / 1024.0)).await;
+            }
             let (code, output) = crate::upload::upload_files(&ctx.state, &ctx.tenant_id, &sid, &files, step.remote_dir.as_deref()).await?;
             for l in output.lines() { ctx.log("stdout", l).await; }
+            ctx.log("stdout", &format!("上传结束: {}（exit={}）", if code == 0 { "成功" } else { "失败" }, code)).await;
             Ok(code as i32)
         }
         _ => Err(format!("未知步骤类型: {}", step.kind)),
@@ -1266,7 +1292,7 @@ async fn run_playwright_test(ctx: &BCtx, step: &Step) -> Result<i32, String> {
     let out_dir = ctx.state.cfg.data_dir.join("evidence").join(&ctx.build_id);
     std::fs::create_dir_all(&out_dir).ok();
     let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
-    let code = run_streaming_local(&ctx.state, &ctx.tenant_id, &ctx.build_id, &ctx.seq, &ctx.secrets, &ctx.workdir, &cmd, &ctx.env, 300, &ctx.cancel).await?;
+    let code = run_streaming_local(&ctx.state, &ctx.tenant_id, &ctx.build_id, &ctx.seq, &ctx.secrets, &ctx.step_name, &ctx.workdir, &cmd, &ctx.env, 300, &ctx.cancel).await?;
     attach_playwright_evidence(&ctx.state, &ctx.tenant_id, &ctx.build_id, &out_dir, &script).await;
     Ok(code)
 }
@@ -1395,7 +1421,7 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
         workdir: workdir.clone(), local_workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
-        cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server,
+        cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server, step_name: String::new(),
     };
 
     let run: Result<Value, String> = async {

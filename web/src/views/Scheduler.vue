@@ -31,6 +31,68 @@ const cronPresets = [
   { label: '工作日 09:00', value: '0 9 * * 1-5' }
 ]
 
+const cronVisualMode = ref<'daily' | 'weekly' | 'interval'>('daily')
+const cronHour = ref(2)
+const cronMinute = ref(0)
+const cronWeekdays = ref<number[]>([1, 2, 3, 4, 5])
+const cronIntervalHours = ref(4)
+const weekdayOpts = [
+  { v: 1, l: '周一' }, { v: 2, l: '周二' }, { v: 3, l: '周三' },
+  { v: 4, l: '周四' }, { v: 5, l: '周五' }, { v: 6, l: '周六' }, { v: 0, l: '周日' }
+]
+
+function toggleWeekday(v: number) {
+  if (cronWeekdays.value.includes(v)) {
+    if (cronWeekdays.value.length > 1) cronWeekdays.value = cronWeekdays.value.filter(x => x !== v)
+  } else {
+    cronWeekdays.value = [...cronWeekdays.value, v].sort((a, b) => a - b)
+  }
+  applyVisualCron()
+}
+
+function applyVisualCron() {
+  const m = Math.max(0, Math.min(59, Number(cronMinute.value) || 0))
+  const h = Math.max(0, Math.min(23, Number(cronHour.value) || 0))
+  if (cronVisualMode.value === 'daily') {
+    jobForm.value.cron_expr = `${m} ${h} * * *`
+  } else if (cronVisualMode.value === 'weekly') {
+    const days = cronWeekdays.value.length ? cronWeekdays.value : [1]
+    jobForm.value.cron_expr = `${m} ${h} * * ${days.join(',')}`
+  } else {
+    const iv = Math.max(1, Math.min(24, Number(cronIntervalHours.value) || 4))
+    jobForm.value.cron_expr = `${m} */${iv} * * *`
+  }
+}
+
+const nextFiveRuns = computed(() => {
+  const expr = String(jobForm.value.cron_expr || '').trim()
+  const parts = expr.split(/\s+/)
+  if (parts.length !== 5) return []
+  const [mStr, hStr, , , wdStr] = parts
+  const matchField = (val: number, spec: string) => {
+    if (spec === '*') return true
+    if (spec.startsWith('*/')) { const step = parseInt(spec.slice(2), 10); return step > 0 && val % step === 0 }
+    return spec.split(',').some(tok => {
+      if (tok.includes('-')) { const [a, b] = tok.split('-').map(Number); return val >= a && val <= b }
+      return Number(tok) === val
+    })
+  }
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const wdNames = ['日', '一', '二', '三', '四', '五', '六']
+  const out: string[] = []
+  const cur = new Date(Date.now() + 60000)
+  cur.setSeconds(0, 0)
+  let guard = 0
+  while (out.length < 5 && guard < 30000) {
+    guard++
+    if (matchField(cur.getMinutes(), mStr) && matchField(cur.getHours(), hStr) && matchField(cur.getDay(), wdStr)) {
+      out.push(`${cur.getFullYear()}-${pad(cur.getMonth() + 1)}-${pad(cur.getDate())} ${pad(cur.getHours())}:${pad(cur.getMinutes())} (周${wdNames[cur.getDay()]})`)
+    }
+    cur.setTime(cur.getTime() + 60000)
+  }
+  return out
+})
+
 // 脚本执行器
 const scriptTitle = ref('手动脚本')
 const scriptContent = ref('echo "hello from KunAIFlow scheduler"\ndate\nuname -a')
@@ -349,6 +411,39 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
               <div class="kf-flex" style="margin-top:6px">
                 <n-button v-for="p in cronPresets" :key="p.value" size="tiny" :type="jobForm.cron_expr === p.value ? 'primary' : 'default'" secondary @click="jobForm.cron_expr = p.value">{{ p.label }}</n-button>
               </div>
+              <div class="cron-builder">
+                <div class="kf-flex" style="justify-content:space-between;margin-bottom:8px">
+                  <span style="font-size:11px;font-weight:600">可视化生成器</span>
+                  <n-button-group size="tiny">
+                    <n-button :type="cronVisualMode === 'daily' ? 'primary' : 'default'" @click="cronVisualMode = 'daily'; applyVisualCron()">按天</n-button>
+                    <n-button :type="cronVisualMode === 'weekly' ? 'primary' : 'default'" @click="cronVisualMode = 'weekly'; applyVisualCron()">按周</n-button>
+                    <n-button :type="cronVisualMode === 'interval' ? 'primary' : 'default'" @click="cronVisualMode = 'interval'; applyVisualCron()">按间隔</n-button>
+                  </n-button-group>
+                </div>
+                <div v-if="cronVisualMode === 'weekly'" class="kf-flex" style="margin-bottom:8px;gap:4px">
+                  <n-button v-for="w in weekdayOpts" :key="w.v" size="tiny" :type="cronWeekdays.includes(w.v) ? 'primary' : 'default'" secondary @click="toggleWeekday(w.v)">{{ w.l }}</n-button>
+                </div>
+                <div class="kf-flex" style="gap:8px;margin-bottom:8px">
+                  <template v-if="cronVisualMode === 'interval'">
+                    <span class="kf-muted">每隔</span>
+                    <n-input-number v-model:value="cronIntervalHours" :min="1" :max="24" size="tiny" style="width:86px" @update:value="applyVisualCron" />
+                    <span class="kf-muted">小时，第</span>
+                  </template>
+                  <template v-else>
+                    <span class="kf-muted">时间</span>
+                    <n-input-number v-model:value="cronHour" :min="0" :max="23" size="tiny" style="width:86px" @update:value="applyVisualCron" />
+                    <span class="kf-muted">时</span>
+                  </template>
+                  <n-input-number v-model:value="cronMinute" :min="0" :max="59" size="tiny" style="width:86px" @update:value="applyVisualCron" />
+                  <span class="kf-muted">分</span>
+                </div>
+                <div v-if="nextFiveRuns.length" class="cron-preview">
+                  <div class="kf-muted" style="font-size:11px;margin-bottom:4px">未来 5 次触发时间预览：</div>
+                  <div class="cron-preview-list">
+                    <span v-for="(t, idx) in nextFiveRuns" :key="idx" class="kf-mono cron-chip">{{ idx + 1 }}. {{ t }}</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </n-form-item>
 
@@ -390,4 +485,8 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
 <style scoped>
 .script-editor { width: 100%; height: 260px; background: #0f172a; color: #e2e8f0; border-radius: 8px; border: 1px solid #1e293b; padding: 12px; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 12.5px; line-height: 1.6; resize: vertical; box-sizing: border-box; outline: none; }
 .script-editor:focus { border-color: #3b82f6; }
+.cron-builder { margin-top: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--kf-border); background: var(--kf-surface-soft); }
+.cron-preview { padding-top: 6px; border-top: 1px dashed var(--kf-border); }
+.cron-preview-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.cron-chip { font-size: 11px; padding: 2px 6px; border-radius: 5px; background: var(--kf-surface); border: 1px solid var(--kf-border); }
 </style>

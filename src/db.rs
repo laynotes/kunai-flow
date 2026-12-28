@@ -72,6 +72,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS job_key VARCHAR(128) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS job_name VARCHAR(128) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS job_def_json TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE build_log ADD COLUMN IF NOT EXISTS step_name VARCHAR(255) NOT NULL DEFAULT ''",
         "CREATE TABLE IF NOT EXISTS approval_gate (build_id VARCHAR(36) NOT NULL, step_index BIGINT NOT NULL, status VARCHAR(24) NOT NULL, approver VARCHAR(128), created_at VARCHAR(32) NOT NULL, decided_at VARCHAR(32), required_approvers TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (build_id, step_index))",
         "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS required_approvers TEXT NOT NULL DEFAULT '[]'",
     ] {
