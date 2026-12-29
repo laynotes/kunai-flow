@@ -1,41 +1,178 @@
 <script setup lang="ts">
+import { nextTick, reactive, ref, watch } from 'vue'
+
 export interface CtxItem {
   key?: string
   label?: string
   divider?: boolean
   danger?: boolean
+  disabled?: boolean
+  shortcut?: string
   children?: CtxItem[]
 }
-defineProps<{ show: boolean; x: number; y: number; items: CtxItem[] }>()
+
+const props = defineProps<{ show: boolean; x: number; y: number; items: CtxItem[] }>()
 const emit = defineEmits<{ (e: 'select', key: string): void }>()
+
+const menuRef = ref<HTMLElement | null>(null)
+const pos = reactive({ left: 0, top: 0 })
+
+function clampPosition() {
+  pos.left = props.x
+  pos.top = props.y
+  if (!props.show) return
+  nextTick(() => {
+    const el = menuRef.value
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    pos.left = Math.max(8, Math.min(props.x, window.innerWidth - r.width - 8))
+    pos.top = Math.max(8, Math.min(props.y, window.innerHeight - r.height - 8))
+  })
+}
+
+watch([() => props.show, () => props.x, () => props.y, () => props.items], clampPosition, { immediate: true })
+
+function onItemClick(it: CtxItem) {
+  if (it.disabled || it.children?.length) return
+  emit('select', it.key || '')
+}
 </script>
 
 <template>
-  <div v-if="show" class="kf-ctx" role="menu" :style="{ left: x + 'px', top: y + 'px' }" @click.stop @contextmenu.prevent>
-    <template v-for="(it, i) in items" :key="i">
-      <div v-if="it.divider" class="kf-ctx-sep" />
-      <div v-else class="kf-ctx-item" :class="{ danger: it.danger, sub: !!it.children?.length }" role="menuitem" tabindex="0"
-        @click="!it.children?.length && emit('select', it.key || '')"
-        @keydown.enter.prevent="!it.children?.length && emit('select', it.key || '')">
-        <span>{{ it.label }}</span>
-        <span v-if="it.children?.length" class="kf-ctx-arrow">▸</span>
-        <div v-if="it.children?.length" class="kf-ctx-sub">
-          <div v-for="(c, j) in it.children" :key="j" class="kf-ctx-item" role="menuitem" tabindex="0" @click.stop="emit('select', c.key || '')" @keydown.enter.prevent="emit('select', c.key || '')">{{ c.label }}</div>
+  <Teleport to="body">
+    <div
+      v-if="show"
+      ref="menuRef"
+      class="kf-ctx"
+      role="menu"
+      :style="{ left: pos.left + 'px', top: pos.top + 'px' }"
+      @click.stop
+      @contextmenu.prevent
+    >
+      <template v-for="(it, i) in items" :key="i">
+        <div v-if="it.divider" class="kf-ctx-sep" />
+        <div
+          v-else
+          class="kf-ctx-item"
+          :class="{ danger: it.danger, disabled: !!it.disabled, sub: !!it.children?.length }"
+          role="menuitem"
+          :aria-disabled="it.disabled ? 'true' : undefined"
+          :tabindex="it.disabled ? -1 : 0"
+          @click="onItemClick(it)"
+          @keydown.enter.prevent="onItemClick(it)"
+        >
+          <span class="kf-ctx-label">{{ it.label }}</span>
+          <span v-if="it.shortcut" class="kf-ctx-shortcut kf-mono">{{ it.shortcut }}</span>
+          <span v-else-if="it.children?.length" class="kf-ctx-arrow">▸</span>
+          <div v-if="it.children?.length" class="kf-ctx-sub">
+            <div
+              v-for="(c, j) in it.children"
+              :key="j"
+              class="kf-ctx-item"
+              :class="{ danger: c.danger, disabled: !!c.disabled }"
+              role="menuitem"
+              :aria-disabled="c.disabled ? 'true' : undefined"
+              :tabindex="c.disabled ? -1 : 0"
+              @click.stop="onItemClick(c)"
+              @keydown.enter.prevent="onItemClick(c)"
+            >
+              <span class="kf-ctx-label">{{ c.label }}</span>
+              <span v-if="c.shortcut" class="kf-ctx-shortcut kf-mono">{{ c.shortcut }}</span>
+            </div>
+          </div>
         </div>
-      </div>
-    </template>
-  </div>
+      </template>
+    </div>
+  </Teleport>
 </template>
 
-<style scoped>
-.kf-ctx { position: fixed; z-index: 3000; min-width: 170px; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; box-shadow: 0 8px 24px rgba(15, 23, 42, .16); padding: 5px; font-size: 12px; }
-.kf-ctx-item { position: relative; padding: 7px 10px; border-radius: 5px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #1e293b; white-space: nowrap; }
-.kf-ctx-item:hover { background: #eff6ff; color: #1d4ed8; }
-.kf-ctx-item:focus-visible { outline: 2px solid #93c5fd; outline-offset: -2px; background: #eff6ff; color: #1d4ed8; }
-.kf-ctx-item.danger { color: #dc2626; }
-.kf-ctx-item.danger:hover { background: #fef2f2; }
-.kf-ctx-sep { height: 1px; background: #e2e8f0; margin: 4px 2px; }
-.kf-ctx-arrow { color: #94a3b8; font-size: 10px; }
-.kf-ctx-sub { display: none; position: absolute; left: 100%; top: -5px; min-width: 160px; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; box-shadow: 0 8px 24px rgba(15, 23, 42, .16); padding: 5px; }
-.kf-ctx-item.sub:hover .kf-ctx-sub { display: block; }
+<style>
+.kf-ctx {
+  position: fixed;
+  z-index: 3200;
+  min-width: 172px;
+  max-width: 280px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  background: var(--kf-elevated);
+  border: 1px solid var(--kf-border-strong);
+  border-radius: var(--kf-radius-sm);
+  box-shadow: var(--kf-shadow-overlay);
+  padding: 4px;
+  font-size: 12.5px;
+  color: var(--kf-ink);
+  user-select: none;
+}
+.kf-ctx-item {
+  position: relative;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  line-height: 1.4;
+  color: var(--kf-ink);
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.kf-ctx-item:hover {
+  background: var(--kf-primary-soft);
+  color: var(--kf-primary);
+}
+.kf-ctx-item:focus-visible {
+  outline: 1.5px solid var(--kf-primary-border);
+  outline-offset: -2px;
+  background: var(--kf-primary-soft);
+  color: var(--kf-primary);
+}
+.kf-ctx-item.danger {
+  color: var(--kf-danger-ink);
+}
+.kf-ctx-item.danger:hover {
+  background: var(--kf-danger-bg);
+  color: var(--kf-danger-ink);
+}
+.kf-ctx-item.disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.kf-ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kf-ctx-shortcut {
+  font-size: 10.5px;
+  color: var(--kf-muted);
+  margin-left: 16px;
+}
+.kf-ctx-sep {
+  height: 1px;
+  background: var(--kf-border);
+  margin: 4px 6px;
+}
+.kf-ctx-arrow {
+  color: var(--kf-muted);
+  font-size: 10px;
+}
+.kf-ctx-sub {
+  display: none;
+  position: absolute;
+  left: 100%;
+  top: -4px;
+  min-width: 160px;
+  background: var(--kf-elevated);
+  border: 1px solid var(--kf-border-strong);
+  border-radius: var(--kf-radius-sm);
+  box-shadow: var(--kf-shadow-overlay);
+  padding: 4px;
+  color: var(--kf-ink);
+}
+.kf-ctx-item.sub:hover .kf-ctx-sub {
+  display: block;
+}
 </style>

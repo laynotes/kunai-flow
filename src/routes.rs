@@ -256,10 +256,10 @@ async fn remove_member(State(s): State<Arc<AppState>>, auth: Auth, Path(user_id)
 
 // ─────────────── 项目 / 流水线 ───────────────
 
-const PROJ_COLS: &[&str] = &["id", "tenant_id", "name", "repo_url", "local_dir", "default_branch", "created_at", "git_cred_id"];
+const PROJ_COLS: &[&str] = &["id", "tenant_id", "name", "repo_url", "local_dir", "default_branch", "created_at", "git_cred_id", "note"];
 
 async fn list_projects(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
-    let rows = sqlx::query("SELECT id, tenant_id, name, repo_url, local_dir, default_branch, created_at, git_cred_id FROM project WHERE tenant_id = $1 ORDER BY created_at DESC")
+    let rows = sqlx::query("SELECT id, tenant_id, name, repo_url, local_dir, default_branch, created_at, git_cred_id, note FROM project WHERE tenant_id = $1 ORDER BY created_at DESC")
         .bind(&auth.tenant_id).fetch_all(&s.db).await?;
     Ok(Json(db::rows_json(&rows, PROJ_COLS)))
 }
@@ -267,7 +267,7 @@ async fn list_projects(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<
 #[derive(Deserialize)]
 struct ProjectReq {
     name: String, repo_url: Option<String>, local_dir: Option<String>, default_branch: Option<String>,
-    git_token: Option<String>, git_credential_id: Option<String>,
+    git_token: Option<String>, git_credential_id: Option<String>, note: Option<String>,
 }
 
 
@@ -293,9 +293,10 @@ async fn create_project(State(s): State<Arc<AppState>>, auth: Auth, Json(req): J
     let id = db::new_id();
     let secret = hex::encode(rand::random::<[u8; 16]>());
     let git_cred_id = save_git_credential_if_any(&s, &auth.tenant_id, &id, &req).await?;
-    sqlx::query("INSERT INTO project (id, tenant_id, name, repo_url, local_dir, default_branch, webhook_secret, created_at, git_cred_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+    let note = req.note.as_deref().map(str::trim).unwrap_or("");
+    sqlx::query("INSERT INTO project (id, tenant_id, name, repo_url, local_dir, default_branch, webhook_secret, created_at, git_cred_id, note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")
         .bind(&id).bind(&auth.tenant_id).bind(req.name.trim()).bind(req.repo_url.unwrap_or_default()).bind(req.local_dir.unwrap_or_default())
-        .bind(req.default_branch.unwrap_or_else(|| "main".into())).bind(&secret).bind(db::now_ts()).bind(&git_cred_id).execute(&s.db).await?;
+        .bind(req.default_branch.unwrap_or_else(|| "main".into())).bind(&secret).bind(db::now_ts()).bind(&git_cred_id).bind(note).execute(&s.db).await?;
     sqlx::query("INSERT INTO environment (id, tenant_id, project_id, name, env_type, config_json, created_at) VALUES ($1, $2, $3, 'test', 'test', '{}', $4)")
         .bind(db::new_id()).bind(&auth.tenant_id).bind(&id).bind(db::now_ts()).execute(&s.db).await?;
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "project.create", "project", &id, "ok", &req.name).await;
@@ -305,9 +306,10 @@ async fn create_project(State(s): State<Arc<AppState>>, auth: Auth, Json(req): J
 async fn update_project(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<ProjectReq>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
     let git_cred_id = save_git_credential_if_any(&s, &auth.tenant_id, &id, &req).await?;
-    sqlx::query("UPDATE project SET name = $1, repo_url = $2, local_dir = $3, default_branch = $4, git_cred_id = $5 WHERE id = $6 AND tenant_id = $7")
+    let note = req.note.as_deref().map(str::trim);
+    sqlx::query("UPDATE project SET name = $1, repo_url = $2, local_dir = $3, default_branch = $4, git_cred_id = $5, note = COALESCE($6, note) WHERE id = $7 AND tenant_id = $8")
         .bind(&req.name).bind(req.repo_url.unwrap_or_default()).bind(req.local_dir.unwrap_or_default())
-        .bind(req.default_branch.unwrap_or_else(|| "main".into())).bind(&git_cred_id).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+        .bind(req.default_branch.unwrap_or_else(|| "main".into())).bind(&git_cred_id).bind(note).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "project.update", "project", &id, "ok", &req.name).await;
     Ok(Json(json!({ "ok": true })))
 }
@@ -596,15 +598,62 @@ async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path
 }
 
 
+fn ls_remote_branch_names(txt: &str) -> Vec<String> {
+    let mut branches: Vec<String> = txt.lines().filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.trim().to_string()))
+        .filter(|b| !b.is_empty()).collect();
+    branches.sort(); branches.dedup();
+    branches
+}
+
+fn branch_items_from_names(names: &[String], source: &str) -> Vec<Value> {
+    names.iter().map(|n| json!({ "name": n, "source": source })).collect()
+}
+
+/// 本地仓库分支：refs/heads/* 标记为本机，refs/remotes/origin/* 标记为 origin 远端
+fn local_repo_branch_items(txt: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in txt.lines() {
+        let rn = line.trim();
+        let (name, source) = if let Some(n) = rn.strip_prefix("refs/heads/") {
+            (n, "local")
+        } else if let Some(n) = rn.strip_prefix("refs/remotes/origin/") {
+            if n == "HEAD" { continue; }
+            (n, "remote")
+        } else { continue; };
+        if name.is_empty() || !seen.insert(format!("{source}:{name}")) { continue; }
+        items.push(json!({ "name": name, "source": source }));
+    }
+    items
+}
+
 async fn project_branches(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let row = sqlx::query("SELECT repo_url, local_dir, default_branch, git_cred_id FROM project WHERE id = $1 AND tenant_id = $2")
         .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("项目不存在"))?;
     let repo = db::col_str(&row, "repo_url");
     let local = db::col_str(&row, "local_dir");
-    let url = if !repo.is_empty() { repo } else { local };
+    let has_repo = !repo.is_empty();
+    let url = if has_repo { repo.clone() } else { local.clone() };
     let default_branch = db::col_str(&row, "default_branch");
-    if url.is_empty() { return Ok(Json(json!({ "branches": [default_branch], "default_branch": default_branch }))); }
+    if url.is_empty() {
+        return Ok(Json(json!({ "branches": [default_branch], "branch_items": [{ "name": default_branch, "source": "default" }], "default_branch": default_branch })));
+    }
     if url.starts_with('-') || url.len() > 512 { return Err(AppError::bad("非法仓库地址")); }
+    // 本地目录项目：直接读本地仓库的 refs/heads 与 refs/remotes/origin，区分「本机」与「origin/」分支
+    if !has_repo && !local.is_empty() {
+        let local_out = tokio::time::timeout(std::time::Duration::from_secs(10),
+            tokio::process::Command::new("git").args(["-C", &local, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"]).stdin(std::process::Stdio::null()).output()).await;
+        if let Ok(Ok(o)) = local_out {
+            if o.status.success() {
+                let items = local_repo_branch_items(&String::from_utf8_lossy(&o.stdout));
+                if !items.is_empty() {
+                    let mut branches: Vec<String> = items.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect();
+                    branches.sort(); branches.dedup();
+                    return Ok(Json(json!({ "branches": branches, "branch_items": items, "default_branch": default_branch })));
+                }
+            }
+        }
+    }
     let state_arc = s.clone();
     let cred_id = db::col_str(&row, "git_cred_id");
     let mut askpass = None;
@@ -618,14 +667,14 @@ async fn project_branches(State(s): State<Arc<AppState>>, auth: Auth, Path(id): 
     match out {
         Ok(Ok(o)) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
-            let mut branches: Vec<String> = txt.lines().filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.trim().to_string()))
-                .filter(|b| !b.is_empty()).collect();
-            branches.sort(); branches.dedup();
+            let mut branches = ls_remote_branch_names(&txt);
             if branches.is_empty() { branches.push(default_branch.clone()); }
-            Ok(Json(json!({ "branches": branches, "default_branch": default_branch })))
+            let source = if has_repo { "remote" } else { "local" };
+            let items = branch_items_from_names(&branches, source);
+            Ok(Json(json!({ "branches": branches, "branch_items": items, "default_branch": default_branch })))
         }
-        Ok(Ok(o)) => Ok(Json(json!({ "branches": [default_branch.clone()], "default_branch": default_branch, "warning": crate::git_auth::friendly_git_error(&String::from_utf8_lossy(&o.stderr)) }))),
-        _ => Ok(Json(json!({ "branches": [default_branch.clone()], "default_branch": default_branch, "warning": "拉取远端分支超时，可手动输入分支名" })))
+        Ok(Ok(o)) => Ok(Json(json!({ "branches": [default_branch.clone()], "branch_items": [{ "name": default_branch, "source": "default" }], "default_branch": default_branch, "warning": crate::git_auth::friendly_git_error(&String::from_utf8_lossy(&o.stderr)) }))),
+        _ => Ok(Json(json!({ "branches": [default_branch.clone()], "branch_items": [{ "name": default_branch, "source": "default" }], "default_branch": default_branch, "warning": "拉取远端分支超时，可手动输入分支名" })))
     }
 }
 
@@ -650,10 +699,9 @@ async fn git_remote_branches(State(s): State<Arc<AppState>>, auth: Auth, Json(re
     match out {
         Ok(Ok(o)) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
-            let mut branches: Vec<String> = txt.lines().filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.trim().to_string()))
-                .filter(|b| !b.is_empty()).collect();
-            branches.sort(); branches.dedup();
-            Ok(Json(json!({ "branches": branches, "count": branches.len() })))
+            let branches = ls_remote_branch_names(&txt);
+            let items = branch_items_from_names(&branches, "remote");
+            Ok(Json(json!({ "branches": branches, "branch_items": items, "count": branches.len() })))
         }
         Ok(Ok(o)) => Err(AppError::bad(crate::git_auth::friendly_git_error(&String::from_utf8_lossy(&o.stderr)))),
         _ => Err(AppError::bad("拉取远端分支超时（15 秒），请确认服务器能访问该仓库")),
@@ -718,19 +766,29 @@ fn run_job_layer(jobs: &[Value], key: &str, memo: &mut std::collections::HashMap
 
 async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
     let id = db::col_str(r, "id");
-    let jrows = sqlx::query("SELECT id, job_key, job_name, status, started_at, finished_at, steps_state, job_def_json FROM build WHERE run_id = $1 ORDER BY started_at, job_key")
-        .bind(&id).fetch_all(&s.db).await.unwrap_or_default();
+    let jrows = sqlx::query("SELECT b.id, b.job_key, b.job_name, b.status, b.started_at, b.finished_at, b.steps_state, b.job_def_json, b.resolved_steps_json, COALESCE(p.steps_json, '') AS steps_json FROM build b LEFT JOIN pipeline p ON p.id = b.pipeline_id WHERE b.run_id = $1 ORDER BY b.started_at, b.job_key")
+        .bind(&id).fetch_all(&s.db).await
+        .unwrap_or_else(|e| { tracing::warn!("load run jobs failed: {e}"); Vec::new() });
     let mut jobs = Vec::new();
     let (mut running, mut failed, mut canceled) = (false, false, false);
     for jr in &jrows {
         let st = db::col_str(jr, "status");
         match st.as_str() { "queued" | "running" | "waiting_approval" => running = true, "failed" => failed = true, "canceled" => canceled = true, _ => {} }
         let steps_state: Value = serde_json::from_str(&db::col_str(jr, "steps_state")).unwrap_or(json!([]));
+        // 链路图展开 job 内部步骤用：只带 name/kind，避免把完整步骤定义塞进轮询接口
+        let job_def = serde_json::from_str::<Value>(&db::col_str(jr, "job_def_json")).ok();
+        let resolved_raw = db::col_str(jr, "resolved_steps_json");
+        let meta_full: Value = if !resolved_raw.is_empty() { serde_json::from_str(&resolved_raw).unwrap_or(json!([])) }
+            else if let Some(steps) = job_def.as_ref().and_then(|v| v.get("steps").cloned()) { steps }
+            else { serde_json::from_str(&db::col_str(jr, "steps_json")).unwrap_or(json!([])) };
+        let steps_meta: Vec<Value> = meta_full.as_array().map(|a| a.iter().map(|m| json!({
+            "name": m.get("name").cloned().unwrap_or(Value::Null), "kind": m.get("kind").cloned().unwrap_or(Value::Null)
+        })).collect()).unwrap_or_default();
         jobs.push(json!({
             "id": db::col_str(jr, "id"), "job_key": db::col_str(jr, "job_key"), "job_name": db::col_str(jr, "job_name"),
             "status": st, "started_at": db::col_str(jr, "started_at"), "finished_at": db::col_str(jr, "finished_at"),
             "needs": serde_json::from_str::<Value>(&db::col_str(jr, "job_def_json")).ok().and_then(|v| v.get("needs").cloned()).unwrap_or(json!([])),
-            "steps_state": steps_state
+            "steps_state": steps_state, "steps_meta": steps_meta
         }));
     }
     // 按 needs 拓扑分层排序（入口 → 并行层 → 汇合），同层保持原顺序；与编排预览/画布一致，避免按创建顺序显示错乱

@@ -10,6 +10,28 @@ impl Drop for TmpDir {
 
 fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
+/// sftp 没有 mkdir -p，只能逐级 mkdir：前缀 `-` 忽略"已存在/无权限"错误，`@` 不回显命令。
+/// 真正建不出来时后面的 `cd` 会失败并中止，所以逐级失败信息可以安全过滤。
+fn sftp_mkdirs(remote_dir: &str) -> String {
+    let mut out = String::new();
+    let mut cur = String::new();
+    let abs = remote_dir.starts_with('/');
+    for seg in remote_dir.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..") {
+        if !cur.is_empty() || abs { cur.push('/'); }
+        cur.push_str(seg);
+        out.push_str(&format!("-@mkdir {}\n", q(&cur)));
+    }
+    out
+}
+
+/// 去掉逐级 mkdir 时上级目录已存在/无权限产生的 `remote mkdir "...": Failure` 噪音
+fn filter_sftp_stderr(se: &str) -> String {
+    se.lines().filter(|l| {
+        let t = l.trim();
+        !t.is_empty() && !(t.starts_with("remote mkdir ") && t.ends_with(": Failure"))
+    }).collect::<Vec<_>>().join("\n")
+}
+
 /// 通过系统 sftp/curl 上传文件；files 为空时仅做连接与登录探测。
 pub async fn upload_files(
     s: &Arc<AppState>, tenant_id: &str, server_id: &str,
@@ -41,7 +63,8 @@ pub async fn upload_files(
         let askpass = tmp.join("askpass.sh");
         std::fs::write(&askpass, "#!/bin/sh\nprintf '%s\\n' \"$KF_SSH_PASS\"\n").map_err(|e| e.to_string())?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).ok(); }
-        let mut batch = if files.is_empty() { "pwd\n".to_string() } else { format!("cd {}\n", q(&remote_dir)) };
+        if !files.is_empty() { out.push(format!("确保远程目录存在（不存在则逐级创建）: {remote_dir}")); }
+        let mut batch = if files.is_empty() { "pwd\n".to_string() } else { format!("{}cd {}\n", sftp_mkdirs(&remote_dir), q(&remote_dir)) };
         for f in files {
             let name = PathBuf::from(f).file_name().unwrap_or_default().to_string_lossy().to_string();
             out.push(format!("SFTP 上传 {f} -> {remote_dir}/{name}"));
@@ -56,7 +79,7 @@ pub async fn upload_files(
         let o = tokio::time::timeout(std::time::Duration::from_secs(180), Command::new("sftp")
             .args(["-P", &port.to_string(), "-o", "StrictHostKeyChecking=accept-new",
                 "-o", &format!("UserKnownHostsFile={}", crate::ssh::msys_path(&known.display().to_string())),
-                "-o", "ConnectTimeout=15", "-o", "BatchMode=no",
+                "-o", "ConnectTimeout=15", "-o", "BatchMode=no", "-o", "LogLevel=ERROR",
                 "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1",
                 "-b", &crate::ssh::msys_path(&batch_file.display().to_string()), &target])
             .env("SSH_ASKPASS", crate::ssh::msys_path(&askpass.display().to_string()))
@@ -66,7 +89,7 @@ pub async fn upload_files(
         if !files.is_empty() { out.push(format!("SFTP 上传结果: {}", if o.status.success() { "成功" } else { "失败" })); }
         let so = String::from_utf8_lossy(&o.stdout).chars().take(3000).collect::<String>();
         if !so.trim().is_empty() { out.push(so); }
-        let se = String::from_utf8_lossy(&o.stderr).chars().take(1000).collect::<String>();
+        let se = filter_sftp_stderr(&String::from_utf8_lossy(&o.stderr)).chars().take(1000).collect::<String>();
         if !se.trim().is_empty() { out.push(se); }
         Ok((o.status.code().unwrap_or(1), out.join("\n").trim().to_string()))
     } else if protocol == "ftp" {
@@ -90,7 +113,7 @@ pub async fn upload_files(
                 let url = format!("ftp://{host}:{port}/{}/{name}", remote_dir.trim_start_matches('/'));
                 out.push(format!("FTP 上传 {f} ({:.1} KiB) -> {url}", size as f64 / 1024.0));
                 let o = tokio::time::timeout(std::time::Duration::from_secs(120), Command::new("curl")
-                    .args(["-sS", "--disable-epsv", "--connect-timeout", "15", "--max-time", "120", "--netrc-file", &netrc.display().to_string(), "-T", f, &url])
+                    .args(["-sS", "--disable-epsv", "--ftp-create-dirs", "--connect-timeout", "15", "--max-time", "120", "--netrc-file", &netrc.display().to_string(), "-T", f, &url])
                     .output()).await.map_err(|_| "FTP 上传超时".to_string())?.map_err(|e| e.to_string())?;
                 if !o.status.success() { code = o.status.code().unwrap_or(1); }
                 out.push(format!("  结果: {name} -> {}", if o.status.success() { "成功" } else { "失败" }));
@@ -101,5 +124,23 @@ pub async fn upload_files(
         Ok((code, out.join("\n").trim().to_string()))
     } else {
         Err(format!("不支持的服务器协议: {protocol}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_mkdirs_absolute_and_relative() {
+        assert_eq!(sftp_mkdirs("/home/a/b"), "-@mkdir '/home'\n-@mkdir '/home/a'\n-@mkdir '/home/a/b'\n");
+        assert_eq!(sftp_mkdirs("rel/a/b"), "-@mkdir 'rel'\n-@mkdir 'rel/a'\n-@mkdir 'rel/a/b'\n");
+        assert_eq!(sftp_mkdirs("."), "");
+    }
+
+    #[test]
+    fn filter_mkdir_noise_keeps_real_errors() {
+        let se = "remote mkdir \"/home\": Failure\nremote mkdir \"/home/u\": Failure\nremote /x: No such file or directory\n";
+        assert_eq!(filter_sftp_stderr(se), "remote /x: No such file or directory");
     }
 }

@@ -42,6 +42,7 @@ import {
 } from './store'
 import CommandPalette from './components/CommandPalette.vue'
 import RunWorkflowModal from './components/RunWorkflowModal.vue'
+import BrandLogo from './components/BrandLogo.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -239,10 +240,7 @@ function onUserMenu(k: string) {
         >
           <div class="kf-brand" :class="{ collapsed: siderCollapsed }" @click="router.push('/dashboard')">
             <span class="kf-brand-logo" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                <path d="M4 12c2.5-4.5 6.2-6 10-4.2L20 5l-2.2 5.4c1.2 1.8 1 4.2-.8 5.8-2.8 2.5-8.5 2.4-13-4.2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-                <circle cx="14.5" cy="11.5" r="1.4" fill="currentColor" />
-              </svg>
+              <BrandLogo :size="16" />
             </span>
             <template v-if="!siderCollapsed">
               <span class="kf-brand-name">鲲流</span>
@@ -409,11 +407,9 @@ function onUserMenu(k: string) {
 .kf-brand-name {
   font-size: 16px;
   font-weight: 700;
-  color: var(--kf-sider-active-ink);
+  color: var(--kf-sider-brand-ink);
   letter-spacing: 0.4px;
 }
-html[data-style="linear"] .kf-brand-name,
-html[data-style="gitlab"] .kf-brand-name { color: var(--kf-ink); }
 .kf-brand-en {
   font-size: 11px;
   color: var(--kf-sider-muted);
@@ -577,8 +573,8 @@ html[data-style="gitlab"] .kf-brand-name { color: var(--kf-ink); }
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: var(--kf-primary);
-  color: #fff;
+  background: var(--kf-sider-logo-bg);
+  color: var(--kf-sider-logo-ink);
   font-size: 12px;
   font-weight: 600;
   display: inline-flex;

@@ -109,7 +109,7 @@ onMounted(load)
           <template #icon><Plus :size="14" /></template>
           新建工作流
         </n-button>
-        <n-button size="small" type="primary" @click="router.push('/pipelines')">
+        <n-button size="small" type="primary" icon-placement="right" @click="router.push('/pipelines')">
           前往任务区
           <template #icon><ArrowRight :size="14" /></template>
         </n-button>
@@ -132,7 +132,7 @@ onMounted(load)
           </div>
         </div>
       </div>
-      <n-button size="small" type="warning" @click="openPendingApproval">
+      <n-button size="small" type="warning" icon-placement="right" @click="openPendingApproval">
         进入审批
         <template #icon><ArrowRight :size="13" /></template>
       </n-button>

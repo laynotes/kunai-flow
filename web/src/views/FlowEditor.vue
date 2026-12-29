@@ -6,12 +6,14 @@ import {
   ArrowLeft, Undo2, Redo2, Sun, Moon, Palette, Play, Save,
   PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen,
   ZoomIn, ZoomOut, Maximize2, HelpCircle, ChevronDown, ChevronRight,
-  Check, AlertTriangle, Plus, X, ArrowUp, ArrowDown, Copy
+  Check, AlertTriangle, Plus, X, ArrowUp, ArrowDown, Copy, GripVertical, RotateCcw
 } from 'lucide-vue-next'
 
+import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
 import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
 import { fromBackendSteps, newStep, toBackendSteps, type FlowStepModel } from '@/flowTypes'
 import { api, errMsg } from '@/api'
+import { branchOptionsFrom } from '@/branch'
 import { confirmDialog } from '@/confirm'
 import { createYamlEditor, type YamlEditorHandle } from '@/monaco'
 import { uiPrefs, toggleTheme, setStyle, UI_STYLE_OPTIONS, type UiStyle } from '@/store'
@@ -52,15 +54,15 @@ interface NodeMeta {
 }
 
 const NODE_META: Record<string, NodeMeta> = {
-  shell: { label: 'Shell 命令', group: '构建', color: '#2563eb', bg: '#eff6ff', border: '#bfdbfe', defaultCmd: 'bash build.sh' },
-  upload: { label: '上传产物', group: '构建', color: '#c2410c', bg: '#fff7ed', border: '#fed7aa', defaultCmd: 'dist/*' },
-  run_tests: { label: 'API 用例测试', group: '测试', color: '#059669', bg: '#ecfdf5', border: '#a7f3d0', defaultCmd: 'http://127.0.0.1:8080' },
-  ai_api_test: { label: 'AI 接口测试', group: '测试', color: '#7c3aed', bg: '#f5f3ff', border: '#ddd6fe', defaultCmd: 'openapi.yaml' },
-  ui_test: { label: 'UI 自动化', group: '测试', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd', defaultCmd: 'tests/e2e.spec.ts' },
-  deploy: { label: '部署脚本', group: '部署', color: '#d97706', bg: '#fffbeb', border: '#fde68a', defaultCmd: 'bash deploy.sh' },
-  health_check: { label: '健康检查', group: '部署', color: '#0d9488', bg: '#f0fdfa', border: '#99f6e4', defaultCmd: 'http://127.0.0.1:8080/healthz' },
-  remote_action: { label: '预授权动作', group: '部署', color: '#b45309', bg: '#fef3c7', border: '#fcd34d', defaultCmd: 'restart_service' },
-  approval: { label: '人工审批', group: '门禁', color: '#ea580c', bg: '#fff7ed', border: '#fdba74', defaultCmd: '等待负责人放行' },
+  shell: { label: 'Shell 命令', group: '构建', color: 'var(--kf-node-build)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'bash build.sh' },
+  upload: { label: '上传产物', group: '构建', color: 'var(--kf-node-build)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'dist/*' },
+  run_tests: { label: 'API 用例测试', group: '测试', color: 'var(--kf-node-test)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'http://127.0.0.1:8080' },
+  ai_api_test: { label: 'AI 接口测试', group: '测试', color: 'var(--kf-node-test)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'openapi.yaml' },
+  ui_test: { label: 'UI 自动化', group: '测试', color: 'var(--kf-node-test)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'tests/e2e.spec.ts' },
+  deploy: { label: '部署脚本', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'bash deploy.sh' },
+  health_check: { label: '健康检查', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'http://127.0.0.1:8080/healthz' },
+  remote_action: { label: '预授权动作', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'restart_service' },
+  approval: { label: '人工审批', group: '门禁', color: 'var(--kf-node-gate)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: '等待负责人放行' },
 }
 
 const PALETTE_GROUPS: Array<'构建' | '测试' | '部署' | '门禁'> = ['构建', '测试', '部署', '门禁']
@@ -84,19 +86,118 @@ const localProbe = ref<Record<string, string>>({})
 const editId = ref<string | null>(null)
 const mode = ref<'canvas' | 'yaml'>('canvas')
 const saving = ref(false)
-const dirty = ref(false)
-let suppressDirty = true
+const savedFingerprint = ref('')
+const readyForDirty = ref(false)
+
+function editableFingerprint(): string {
+  return JSON.stringify({
+    name: form.name,
+    project_id: form.project_id,
+    default_branch: form.default_branch,
+    trigger: form.trigger,
+    target: form.target,
+    target_server: form.target_server,
+    jdk: form.jdk,
+    maven: form.maven,
+    node: form.node,
+    rust: form.rust,
+    go: form.go,
+    customTc: form.customTc,
+    envRows: form.envRows,
+    artifacts: form.artifacts,
+    enabled: form.enabled,
+    repo_workflow_path: form.repo_workflow_path,
+    inputs: form.inputs,
+    jobs: jobs.value.map(j => ({
+      key: j.key,
+      name: j.name,
+      target: j.target,
+      target_server: j.target_server,
+      needs: j.needs,
+      toolchain: j.toolchain,
+      env: j.env,
+      artifacts: j.artifacts,
+      checkout: j.checkout,
+      steps: j.steps.map(({ position: _pos, ...rest }) => rest),
+    })),
+  })
+}
+
+function markCleanSnapshot() {
+  savedFingerprint.value = editableFingerprint()
+}
+
+const dirty = computed(() => readyForDirty.value && editableFingerprint() !== savedFingerprint.value)
 
 const paletteCollapsed = ref(false)
 const inspectorCollapsed = ref(false)
 const varTrayOpen = ref(false)
+const execCtrlOpen = ref(false)
 const canvasScale = ref(1)
 const canvasPaneRef = ref<HTMLElement | null>(null)
+const isPanning = ref(false)
+const spaceHeld = ref(false)
+let panStart = { x: 0, y: 0, sl: 0, st: 0 }
 const repoReadOnly = ref(true)
 const inspectorTab = ref<'global' | 'job' | 'step'>('step')
 const selectedJobId = ref<string>('')
 const selectedStepId = ref<string>('')
-const lastFocusedField = ref<'cmd' | 'if'>('cmd')
+const lastFocusedField = ref<'cmd' | 'if' | 'upload_local' | 'upload_remote'>('cmd')
+
+const inspectorContextLabel = computed(() => {
+  if (inspectorTab.value === 'global') return '工作流全局'
+  if (inspectorTab.value === 'job') return selectedJob.value ? selectedJob.value.name : '未选择分支'
+  if (selectedJob.value && selectedStep.value) return `${selectedJob.value.name} / ${selectedStep.value.name || '未命名步骤'}`
+  return '未选择步骤'
+})
+const execCtrlSummary = computed(() => {
+  const s = selectedStep.value
+  if (!s) return ''
+  const parts: string[] = []
+  if (isStepDisabled(s)) parts.push('已禁用')
+  else if (s.if_expr) parts.push('含 if')
+  if (s.timeout_secs) parts.push(`${s.timeout_secs}s`)
+  if (s.retries) parts.push(`重试 ${s.retries}`)
+  if (s.continue_on_error) parts.push('容错')
+  return parts.length ? parts.join(' · ') : '默认'
+})
+
+function onCanvasWheel(e: WheelEvent) {
+  if (!(e.ctrlKey || e.metaKey)) return
+  e.preventDefault()
+  zoomCanvas(e.deltaY < 0 ? 0.08 : -0.08)
+}
+function onCanvasPointerDown(e: MouseEvent) {
+  const pane = canvasPaneRef.value
+  if (!pane) return
+  if (e.button === 1 || (e.button === 0 && spaceHeld.value)) {
+    e.preventDefault()
+    isPanning.value = true
+    panStart = { x: e.clientX, y: e.clientY, sl: pane.scrollLeft, st: pane.scrollTop }
+    window.addEventListener('mousemove', onCanvasPanMove)
+    window.addEventListener('mouseup', onCanvasPanUp)
+  }
+}
+function onCanvasPanMove(e: MouseEvent) {
+  const pane = canvasPaneRef.value
+  if (!pane || !isPanning.value) return
+  pane.scrollLeft = panStart.sl - (e.clientX - panStart.x)
+  pane.scrollTop = panStart.st - (e.clientY - panStart.y)
+}
+function onCanvasPanUp() {
+  isPanning.value = false
+  window.removeEventListener('mousemove', onCanvasPanMove)
+  window.removeEventListener('mouseup', onCanvasPanUp)
+}
+function onSpaceKeyDown(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement | null)?.tagName
+  if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA' && !spaceHeld.value) {
+    spaceHeld.value = true
+  }
+}
+function onSpaceKeyUp(e: KeyboardEvent) {
+  if (e.code === 'Space') spaceHeld.value = false
+}
 
 const stepSupportsVars = computed(() =>
   !!selectedStep.value && ['shell', 'deploy', 'health_check', 'run_tests', 'ai_api_test', 'ui_test', 'upload'].includes(selectedStep.value.kind)
@@ -163,7 +264,7 @@ const inputTypeOptions = [
   { label: '布尔 (boolean)', value: 'boolean' },
   { label: '单选 (choice)', value: 'choice' },
 ]
-const inputsExprHint = '${{ inputs.KEY }}'
+const inputsExprHint = '${inputs.KEY}'
 const inputsCondHint = 'inputs.KEY'
 function inputChoiceOptions(inp: InputModel) {
   return inp.optionsText.split('\n').map(s => s.trim()).filter(Boolean).map(o => ({ label: o, value: o }))
@@ -286,8 +387,16 @@ function drawDagConnections() {
   if (!wrap) return
   const scale = canvasScale.value || 1
   const wrapRect = wrap.getBoundingClientRect()
-  svgSize.width = Math.max(wrap.scrollWidth, 600)
-  svgSize.height = Math.max(wrap.scrollHeight, 320)
+  const nodeEls = wrap.querySelectorAll('[data-dag-node]')
+  let maxRight = 0
+  let maxBottom = 0
+  nodeEls.forEach(el => {
+    const r = el.getBoundingClientRect()
+    maxRight = Math.max(maxRight, (r.right - wrapRect.left) / scale)
+    maxBottom = Math.max(maxBottom, (r.bottom - wrapRect.top) / scale)
+  })
+  svgSize.width = Math.max(wrap.scrollWidth, Math.ceil(maxRight + 80), 600)
+  svgSize.height = Math.max(wrap.scrollHeight, Math.ceil(maxBottom + 80), 320)
 
   const byKey = new Map(jobs.value.map(j => [j.key, j]))
   const activeKey = (inspectorTab.value === 'job' || inspectorTab.value === 'step') ? selectedJob.value?.key || null : null
@@ -346,17 +455,12 @@ function scheduleDrawDag() {
 }
 
 watch([jobs, selectedJobId, selectedStepId, inspectorTab, paletteCollapsed, mode], () => {
-  if (!suppressDirty) dirty.value = true
   scheduleDrawDag()
 }, { deep: true })
 
 watch([inspectorCollapsed, canvasScale], () => {
   scheduleDrawDag()
 })
-
-watch(form, () => {
-  if (!suppressDirty) dirty.value = true
-}, { deep: true })
 
 // 浮动 9 类节点插入浮层
 const picker = reactive({
@@ -380,23 +484,29 @@ const filteredPickerGroups = computed(() => {
   })).filter(g => g.items.length > 0)
 })
 
-function openInsertPicker(jobId: string, insertIndex: number, ev: MouseEvent) {
+function openInsertPickerAt(jobId: string, insertIndex: number, clientX: number, clientY: number) {
   if (isReadOnly.value) return
-  ev.stopPropagation()
-  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
+  closeCtx()
   const popW = 300
   const popH = 380
-  let left = rect.left + rect.width / 2 - popW / 2
-  let top = rect.bottom + 8
+  let left = clientX - popW / 2
+  let top = clientY + 8
   if (left + popW > window.innerWidth - 12) left = window.innerWidth - popW - 12
   if (left < 12) left = 12
-  if (top + popH > window.innerHeight - 12) top = Math.max(12, rect.top - popH - 8)
+  if (top + popH > window.innerHeight - 12) top = Math.max(12, clientY - popH - 8)
   picker.jobId = jobId
   picker.insertIndex = insertIndex
   picker.left = Math.round(left)
   picker.top = Math.round(top)
   picker.query = ''
   picker.open = true
+}
+
+function openInsertPicker(jobId: string, insertIndex: number, ev: MouseEvent) {
+  if (isReadOnly.value) return
+  ev.stopPropagation()
+  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
+  openInsertPickerAt(jobId, insertIndex, rect.left + rect.width / 2, rect.bottom)
 }
 
 function closeInsertPicker() {
@@ -429,14 +539,26 @@ function pickInsertKind(kind: string) {
   message.success(`已插入「${ns.name}」到 ${job.name} #${picker.insertIndex + 1}`)
 }
 
-// 左侧节点库拖拽 / 点击添加
+// 左侧节点库拖拽 / 步骤卡片拖拽重排与跨分支移动
 const draggingKind = ref<string | null>(null)
+const draggingStep = ref<{ fromJobId: string; stepId: string } | null>(null)
+const stepDropTarget = ref<{ jobId: string; index: number } | null>(null)
 const dragOverJobId = ref<string | null>(null)
+
+function clearStepDrag() {
+  draggingKind.value = null
+  draggingStep.value = null
+  stepDropTarget.value = null
+  dragOverJobId.value = null
+}
 
 function onPaletteDragStart(kind: string, ev: DragEvent) {
   if (isReadOnly.value) return
+  draggingStep.value = null
   draggingKind.value = kind
+  closeCtx()
   ev.dataTransfer?.setData('text/plain', kind)
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'copy'
 }
 
 function onPaletteClick(kind: string) {
@@ -452,22 +574,369 @@ function onPaletteClick(kind: string) {
   message.success(`已追加「${ns.name}」到 ${targetJob.name}`)
 }
 
-function onJobDrop(jobId: string, ev: DragEvent) {
-  ev.preventDefault()
-  dragOverJobId.value = null
-  if (isReadOnly.value) return
-  const kind = draggingKind.value || ev.dataTransfer?.getData('text/plain')
+function onStepDragStart(jobId: string, stepId: string, ev: DragEvent) {
+  if (isReadOnly.value) { ev.preventDefault(); return }
+  ev.stopPropagation()
   draggingKind.value = null
+  draggingStep.value = { fromJobId: jobId, stepId }
+  closeCtx()
+  ev.dataTransfer?.setData('application/x-kf-step', JSON.stringify({ fromJobId: jobId, stepId }))
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move'
+}
+
+function onStepDragOver(jobId: string, si: number, ev: DragEvent) {
+  if (isReadOnly.value || (!draggingStep.value && !draggingKind.value)) return
+  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect()
+  const after = ev.clientY > rect.top + rect.height / 2
+  dragOverJobId.value = jobId
+  stepDropTarget.value = { jobId, index: after ? si + 1 : si }
+}
+
+function readDraggedStep(ev: DragEvent): { fromJobId: string; stepId: string } | null {
+  if (draggingStep.value) return draggingStep.value
+  const raw = ev.dataTransfer?.getData('application/x-kf-step')
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed?.fromJobId && parsed?.stepId) return parsed
+  } catch { /* ignore */ }
+  return null
+}
+
+function applyStepDropAt(targetJobId: string, rawIndex: number, ev: DragEvent) {
+  if (isReadOnly.value) { clearStepDrag(); return }
+  const toJob = jobs.value.find(j => j.id === targetJobId)
+  if (!toJob) { clearStepDrag(); return }
+
+  const movedPayload = readDraggedStep(ev)
+  if (movedPayload) {
+    const fromJob = jobs.value.find(j => j.id === movedPayload.fromJobId)
+    const fromIdx = fromJob?.steps.findIndex(s => s.id === movedPayload.stepId) ?? -1
+    if (fromJob && fromIdx >= 0) {
+      let insertAt = rawIndex
+      if (fromJob.id === toJob.id) {
+        if (insertAt === fromIdx || insertAt === fromIdx + 1) { clearStepDrag(); return }
+        if (insertAt > fromIdx) insertAt -= 1
+      }
+      pushUndoSnapshot()
+      const [moved] = fromJob.steps.splice(fromIdx, 1)
+      toJob.steps.splice(Math.max(0, Math.min(insertAt, toJob.steps.length)), 0, moved)
+      selectedJobId.value = toJob.id
+      selectedStepId.value = moved.id
+      inspectorTab.value = 'step'
+      message.success(fromJob.id === toJob.id ? `已调整「${moved.name}」顺序` : `已移动「${moved.name}」到 ${toJob.name}`)
+    }
+    clearStepDrag()
+    return
+  }
+
+  const kind = draggingKind.value || ev.dataTransfer?.getData('text/plain')
+  clearStepDrag()
   if (!kind || !NODE_META[kind]) return
-  const job = jobs.value.find(j => j.id === jobId)
-  if (!job) return
   pushUndoSnapshot()
   const ns = createTypedStep(kind)
-  job.steps.push(ns)
-  selectedJobId.value = job.id
+  const insertAt = Math.max(0, Math.min(rawIndex, toJob.steps.length))
+  toJob.steps.splice(insertAt, 0, ns)
+  selectedJobId.value = toJob.id
   selectedStepId.value = ns.id
   inspectorTab.value = 'step'
-  message.success(`已拖入「${ns.name}」到 ${job.name}`)
+  message.success(`已拖入「${ns.name}」到 ${toJob.name}`)
+}
+
+function onStepDrop(jobId: string, ev: DragEvent) {
+  ev.preventDefault()
+  ev.stopPropagation()
+  const job = jobs.value.find(j => j.id === jobId)
+  const idx = stepDropTarget.value?.jobId === jobId ? stepDropTarget.value.index : (job?.steps.length || 0)
+  applyStepDropAt(jobId, idx, ev)
+}
+
+function onJobDrop(jobId: string, ev: DragEvent) {
+  ev.preventDefault()
+  const job = jobs.value.find(j => j.id === jobId)
+  const idx = stepDropTarget.value?.jobId === jobId ? stepDropTarget.value.index : (job?.steps.length || 0)
+  applyStepDropAt(jobId, idx, ev)
+}
+
+// 非破坏性节点自由拖动（仅视觉偏移，不影响 needs / YAML / dirty）
+const nodeOffsets = reactive<Record<string, { x: number; y: number }>>({})
+const draggingNodeKey = ref<string | null>(null)
+const hasCustomOffsets = computed(() =>
+  Object.values(nodeOffsets).some(o => o && (Math.abs(o.x) > 0.5 || Math.abs(o.y) > 0.5))
+)
+let suppressNextJobClick = false
+let activeNodeDragCleanup: (() => void) | null = null
+
+function offsetStorageKey() {
+  return 'kf_flow_offsets_' + (editId.value || 'draft')
+}
+function hasNodeOffset(key: string) {
+  const o = nodeOffsets[key]
+  return !!(o && (Math.abs(o.x) > 0.5 || Math.abs(o.y) > 0.5))
+}
+function nodeOffsetStyle(key: string) {
+  const o = nodeOffsets[key]
+  if (!o || (Math.abs(o.x) <= 0.5 && Math.abs(o.y) <= 0.5)) return undefined
+  return { transform: `translate(${Math.round(o.x)}px, ${Math.round(o.y)}px)` }
+}
+function saveNodeOffsets() {
+  try {
+    const clean: Record<string, { x: number; y: number }> = {}
+    for (const [k, v] of Object.entries(nodeOffsets)) {
+      if (v && (Math.abs(v.x) > 0.5 || Math.abs(v.y) > 0.5)) {
+        clean[k] = { x: Math.round(v.x), y: Math.round(v.y) }
+      }
+    }
+    if (Object.keys(clean).length) localStorage.setItem(offsetStorageKey(), JSON.stringify(clean))
+    else localStorage.removeItem(offsetStorageKey())
+  } catch { /* ignore */ }
+}
+function loadNodeOffsets() {
+  for (const k of Object.keys(nodeOffsets)) delete nodeOffsets[k]
+  try {
+    const raw = localStorage.getItem(offsetStorageKey())
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    const validJobKeys = new Set(jobs.value.map(j => j.key))
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (k !== '__start__' && k !== '__end__' && !validJobKeys.has(k)) continue
+      const o = v as { x?: number; y?: number }
+      if (typeof o?.x === 'number' && typeof o?.y === 'number') {
+        nodeOffsets[k] = { x: Math.round(o.x), y: Math.round(o.y) }
+      }
+    }
+  } catch { /* ignore */ }
+}
+function resetNodeOffset(key: string) {
+  delete nodeOffsets[key]
+  saveNodeOffsets()
+  scheduleDrawDag()
+}
+function resetAllNodeOffsets() {
+  for (const k of Object.keys(nodeOffsets)) delete nodeOffsets[k]
+  saveNodeOffsets()
+  scheduleDrawDag()
+  message.info('已复位全部节点位置')
+}
+function onNodeDragStart(key: string, ev: MouseEvent) {
+  if (ev.button !== 0 || spaceHeld.value) return
+  if ((ev.target as HTMLElement | null)?.closest('button, input, textarea, select, a')) return
+  const nodeEl = (ev.currentTarget as HTMLElement).closest('[data-dag-node]') as HTMLElement | null
+  const wrap = stageWrapRef.value
+  if (!nodeEl || !wrap) return
+  ev.preventDefault()
+
+  const scale = canvasScale.value || 1
+  const startClientX = ev.clientX
+  const startClientY = ev.clientY
+  const startOffX = nodeOffsets[key]?.x || 0
+  const startOffY = nodeOffsets[key]?.y || 0
+  const wrapRect = wrap.getBoundingClientRect()
+  const elRect = nodeEl.getBoundingClientRect()
+  const minX = startOffX - (elRect.left - wrapRect.left) / scale + 8
+  const minY = startOffY - (elRect.top - wrapRect.top) / scale + 8
+  let engaged = false
+
+  const onMove = (me: MouseEvent) => {
+    const dx = me.clientX - startClientX
+    const dy = me.clientY - startClientY
+    if (!engaged) {
+      if (Math.hypot(dx, dy) <= 4) return
+      engaged = true
+      draggingNodeKey.value = key
+      closeCtx()
+    }
+    const nx = Math.max(minX, startOffX + dx / scale)
+    const ny = Math.max(minY, startOffY + dy / scale)
+    nodeOffsets[key] = { x: Math.round(nx), y: Math.round(ny) }
+    scheduleDrawDag()
+  }
+  const cleanup = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    activeNodeDragCleanup = null
+  }
+  const onUp = () => {
+    cleanup()
+    if (engaged) {
+      suppressNextJobClick = true
+      setTimeout(() => { suppressNextJobClick = false }, 0)
+      draggingNodeKey.value = null
+      saveNodeOffsets()
+      scheduleDrawDag()
+    }
+  }
+  activeNodeDragCleanup?.()
+  activeNodeDragCleanup = cleanup
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+}
+
+// 自定义画布右键菜单
+const ctx = reactive<{
+  show: boolean
+  x: number
+  y: number
+  items: CtxItem[]
+  kind: 'step' | 'job' | 'canvas' | 'terminal'
+  jobId: string
+  stepIndex: number
+  stageIdx: number
+  nodeKey: string
+}>({ show: false, x: 0, y: 0, items: [], kind: 'canvas', jobId: '', stepIndex: -1, stageIdx: 0, nodeKey: '' })
+
+function closeCtx() {
+  ctx.show = false
+}
+
+function openStepCtx(job: JobModel, si: number, ev: MouseEvent) {
+  const step = job.steps[si]
+  if (!step) return
+  closeInsertPicker()
+  selectStep(job, step)
+  ctx.kind = 'step'
+  ctx.jobId = job.id
+  ctx.stepIndex = si
+  ctx.nodeKey = job.key
+  ctx.x = ev.clientX
+  ctx.y = ev.clientY
+  ctx.items = [
+    { key: 'step-edit', label: '编辑步骤属性' },
+    { divider: true },
+    { key: 'step-insert-before', label: '在上方插入步骤…', disabled: isReadOnly.value },
+    { key: 'step-insert-after', label: '在下方插入步骤…', disabled: isReadOnly.value },
+    { divider: true },
+    { key: 'step-up', label: '上移步骤', disabled: isReadOnly.value || si === 0 },
+    { key: 'step-down', label: '下移步骤', disabled: isReadOnly.value || si >= job.steps.length - 1 },
+    { key: 'step-dup', label: '复制步骤', disabled: isReadOnly.value },
+    { key: 'step-toggle', label: isStepDisabled(step) ? '启用此步骤' : '禁用此步骤', disabled: isReadOnly.value },
+    { divider: true },
+    { key: 'step-del', label: '删除步骤', danger: true, disabled: isReadOnly.value },
+  ]
+  ctx.show = true
+}
+
+function openJobCtx(job: JobModel, stageIdx: number, ev: MouseEvent) {
+  closeInsertPicker()
+  selectJob(job)
+  ctx.kind = 'job'
+  ctx.jobId = job.id
+  ctx.stageIdx = stageIdx
+  ctx.nodeKey = job.key
+  ctx.x = ev.clientX
+  ctx.y = ev.clientY
+  const items: CtxItem[] = [
+    { key: 'job-edit', label: '编辑分支配置' },
+    { key: 'job-append-step', label: '追加步骤…', disabled: isReadOnly.value },
+    { divider: true },
+    { key: 'job-add-parallel', label: '同阶段添加并行分支', disabled: isReadOnly.value },
+    { key: 'job-add-downstream', label: '添加下游依赖分支', disabled: isReadOnly.value },
+    { key: 'job-dup', label: '复制此分支', disabled: isReadOnly.value },
+  ]
+  if (hasNodeOffset(job.key)) {
+    items.push({ key: 'node-reset-pos', label: '重置此节点位置' })
+  }
+  items.push(
+    { divider: true },
+    { key: 'job-del', label: '删除此分支', danger: true, disabled: isReadOnly.value || jobs.value.length <= 1 },
+  )
+  ctx.items = items
+  ctx.show = true
+}
+
+function openTerminalCtx(nodeKey: '__start__' | '__end__', ev: MouseEvent) {
+  closeInsertPicker()
+  ctx.kind = 'terminal'
+  ctx.nodeKey = nodeKey
+  ctx.x = ev.clientX
+  ctx.y = ev.clientY
+  ctx.items = [
+    { key: 'node-reset-pos', label: '重置此节点位置', disabled: !hasNodeOffset(nodeKey) },
+    { key: 'canvas-reset-layout', label: '复位全部节点位置', disabled: !hasCustomOffsets.value },
+    { divider: true },
+    { key: 'canvas-fit', label: '适应画布宽度' },
+  ]
+  ctx.show = true
+}
+
+function openCanvasCtx(ev: MouseEvent) {
+  closeInsertPicker()
+  ctx.kind = 'canvas'
+  ctx.x = ev.clientX
+  ctx.y = ev.clientY
+  ctx.items = [
+    { key: 'canvas-add-job', label: '新建任务分支 (Job)', disabled: isReadOnly.value },
+    { key: 'canvas-global', label: '工作流全局配置' },
+    { divider: true },
+    { key: 'canvas-fit', label: '适应画布宽度' },
+    { key: 'canvas-zoom-100', label: '重置缩放 (100%)' },
+    { key: 'canvas-reset-layout', label: '复位全部节点位置', disabled: !hasCustomOffsets.value },
+    { divider: true },
+    { key: 'canvas-undo', label: '撤销', shortcut: '⌘Z', disabled: !undoStack.value.length },
+    { key: 'canvas-redo', label: '重做', shortcut: '⇧⌘Z', disabled: !redoStack.value.length },
+    { divider: true },
+    { key: 'canvas-dryrun', label: 'Dry Run 预检' },
+    { key: 'canvas-yaml', label: '切换 YAML 源码' },
+  ]
+  ctx.show = true
+}
+
+function onCtxSelect(key: string) {
+  const { jobId, stepIndex, stageIdx, nodeKey, x, y } = ctx
+  closeCtx()
+  const job = jobs.value.find(j => j.id === jobId)
+  if (key === 'step-edit') {
+    if (job && job.steps[stepIndex]) selectStep(job, job.steps[stepIndex])
+    inspectorCollapsed.value = false
+  } else if (key === 'step-insert-before' && job) {
+    openInsertPickerAt(job.id, stepIndex, x, y)
+  } else if (key === 'step-insert-after' && job) {
+    openInsertPickerAt(job.id, stepIndex + 1, x, y)
+  } else if (key === 'step-up' && job) {
+    moveStep(job, stepIndex, -1)
+  } else if (key === 'step-down' && job) {
+    moveStep(job, stepIndex, 1)
+  } else if (key === 'step-dup' && job) {
+    duplicateStep(job, stepIndex)
+  } else if (key === 'step-toggle' && job && job.steps[stepIndex]) {
+    toggleStepDisabled(job.steps[stepIndex])
+  } else if (key === 'step-del' && job) {
+    deleteStep(job, stepIndex)
+  } else if (key === 'job-edit' && job) {
+    selectJob(job)
+    inspectorCollapsed.value = false
+  } else if (key === 'job-append-step' && job) {
+    openInsertPickerAt(job.id, job.steps.length, x, y)
+  } else if (key === 'job-add-parallel') {
+    addParallelInStage(stageIdx)
+  } else if (key === 'job-add-downstream' && job) {
+    addDownstreamBranch(job)
+  } else if (key === 'job-dup' && job) {
+    duplicateJobBranch(job)
+  } else if (key === 'job-del' && job) {
+    deleteJobBranch(job)
+  } else if (key === 'node-reset-pos' && nodeKey) {
+    resetNodeOffset(nodeKey)
+  } else if (key === 'canvas-add-job') {
+    addJobBranch()
+  } else if (key === 'canvas-global') {
+    inspectorTab.value = 'global'
+    inspectorCollapsed.value = false
+  } else if (key === 'canvas-fit') {
+    fitCanvasToView(false)
+  } else if (key === 'canvas-zoom-100') {
+    canvasScale.value = 1
+  } else if (key === 'canvas-reset-layout') {
+    resetAllNodeOffsets()
+  } else if (key === 'canvas-undo') {
+    undoCanvas()
+  } else if (key === 'canvas-redo') {
+    redoCanvas()
+  } else if (key === 'canvas-dryrun') {
+    runDryRun()
+  } else if (key === 'canvas-yaml') {
+    switchMode('yaml')
+  }
 }
 
 // Job 分支管理
@@ -503,6 +972,25 @@ function addParallelInStage(stageIdx: number) {
   const col = stageLayout.value.stages[stageIdx] || []
   const sampleNeeds = col[0]?.needs ? [...col[0].needs] : []
   addJobBranch(sampleNeeds)
+}
+
+function addDownstreamBranch(job: JobModel) {
+  addJobBranch([job.key])
+}
+
+function duplicateJobBranch(job: JobModel) {
+  if (isReadOnly.value) return
+  pushUndoSnapshot()
+  const cloned: JobModel = JSON.parse(JSON.stringify(job))
+  cloned.id = uid('j')
+  cloned.key = uniqueJobKey(job.key)
+  cloned.name = `${job.name} 副本`
+  cloned.steps = cloned.steps.map(s => ({ ...s, id: newStep(s.kind).id }))
+  jobs.value.push(cloned)
+  selectedJobId.value = cloned.id
+  selectedStepId.value = cloned.steps[0]?.id || ''
+  inspectorTab.value = 'job'
+  message.success(`已复制分支「${cloned.name}」`)
 }
 
 async function deleteJobBranch(job: JobModel) {
@@ -541,6 +1029,11 @@ function onJobKeyBlur(job: JobModel, oldKey: string) {
     return
   }
   job.key = cleaned
+  if (nodeOffsets[oldKey]) {
+    nodeOffsets[cleaned] = nodeOffsets[oldKey]
+    delete nodeOffsets[oldKey]
+    saveNodeOffsets()
+  }
   for (const j of jobs.value) {
     if (j.needs?.includes(oldKey)) {
       j.needs = j.needs.map(nk => (nk === oldKey ? cleaned : nk))
@@ -550,6 +1043,7 @@ function onJobKeyBlur(job: JobModel, oldKey: string) {
 
 // 步骤操作：选择、上移、下移、复制、禁用、删除
 function selectJob(job: JobModel) {
+  if (suppressNextJobClick) return
   selectedJobId.value = job.id
   inspectorTab.value = 'job'
 }
@@ -630,17 +1124,17 @@ const inputVarChips = computed(() => {
   const keys = ['BRANCH', ...declared, 'ENV', 'TAG']
   return keys
     .filter((k, i) => keys.findIndex(x => x.toLowerCase() === k.toLowerCase()) === i)
-    .map(k => `\${{ inputs.${k} }}`)
+    .map(k => `\${inputs.${k}}`)
 })
 const envAndSecretChips = computed(() => {
   const fromForm = form.envRows
     .filter(r => r.key.trim())
-    .map(r => (r.source === 'cred' ? `\${{ secrets.${r.key.trim()} }}` : `\${{ env.${r.key.trim()} }}`))
+    .map(r => (r.source === 'cred' ? `\${secrets.${r.key.trim()}}` : `\${env.${r.key.trim()}}`))
   return Array.from(new Set(fromForm))
 })
 const upstreamVarChips = computed(() => {
   const needs = selectedJob.value?.needs || []
-  return needs.flatMap(nk => [`\${{ needs.${nk}.outputs.artifact }}`, `\${{ needs.${nk}.result }}`])
+  return needs.flatMap(nk => [`\${needs.${nk}.outputs.artifact}`, `\${needs.${nk}.result}`])
 })
 
 function insertVarToken(token: string) {
@@ -656,7 +1150,7 @@ function insertVarToken(token: string) {
     s.kind === 'shell' || s.kind === 'deploy' ? 'cmd'
       : s.kind === 'health_check' || s.kind === 'run_tests' || s.kind === 'ai_api_test' ? 'base_url'
         : s.kind === 'ui_test' ? 'script'
-          : s.kind === 'upload' ? 'local'
+          : s.kind === 'upload' ? (lastFocusedField.value === 'upload_remote' ? 'remote_dir' : 'local')
             : 'cmd'
   const cur = String((s as any)[field] || '')
   const sep = field === 'cmd' && cur && !cur.endsWith(' ') && !cur.endsWith('\n') ? ' ' : ''
@@ -831,7 +1325,6 @@ async function applyYaml(showTip = true): Promise<boolean> {
       selectedJobId.value = jobs.value[0]?.id || ''
       selectedStepId.value = jobs.value[0]?.steps[0]?.id || ''
       mode.value = 'canvas'
-      dirty.value = true
       scheduleDrawDag()
       if (showTip) message.success(`YAML 已应用到泳道画布（${jobs.value.length} 个任务分支）`)
       return true
@@ -871,7 +1364,6 @@ async function applyYaml(showTip = true): Promise<boolean> {
     selectedJobId.value = jobs.value[0].id
     selectedStepId.value = jobs.value[0].steps[0]?.id || ''
     mode.value = 'canvas'
-    dirty.value = true
     scheduleDrawDag()
     if (showTip) message.success(`YAML 已应用到画布（${mapped.length} 个步骤）`)
     return true
@@ -906,7 +1398,7 @@ async function loadRepoBranches() {
   if (!form.project_id) return
   try {
     const r = await api.get(`/projects/${form.project_id}/branches`)
-    branchOptions.value = (r.branches || []).map((b: string) => ({ label: b, value: b }))
+    branchOptions.value = branchOptionsFrom(r)
   } catch { branchOptions.value = [] }
 }
 
@@ -1014,7 +1506,7 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
     let id = editId.value
     if (id) await api.put(`/pipelines/${id}`, payload)
     else { const r = await api.post('/pipelines', payload); id = r.id; editId.value = id }
-    dirty.value = false
+    markCleanSnapshot()
     if (route.query.new || route.query.clone || route.query.id !== String(id)) {
       router.replace({ path: '/flow-editor', query: { id: String(id) } })
     }
@@ -1125,7 +1617,15 @@ function onKeydown(e: KeyboardEvent) {
     if (!['INPUT', 'TEXTAREA'].includes(tag)) { e.preventDefault(); redoCanvas() }
     return
   }
-  if (e.key === 'Escape' && picker.open) closeInsertPicker()
+  if (e.key === 'Escape') {
+    if (ctx.show) closeCtx()
+    if (picker.open) closeInsertPicker()
+  }
+}
+
+function onWindowResizeCloseCtx() {
+  closeCtx()
+  scheduleDrawDag()
 }
 
 function onBeforeUnload(e: BeforeUnloadEvent) {
@@ -1143,10 +1643,11 @@ onBeforeRouteLeave(async () => {
 })
 
 onMounted(async () => {
-  suppressDirty = true
+  readyForDirty.value = false
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
-  window.addEventListener('resize', scheduleDrawDag)
+  window.addEventListener('resize', onWindowResizeCloseCtx)
+  document.addEventListener('click', closeCtx)
 
   api.get('/targets').then(r => {
     localProbe.value = r.local_probe || {}
@@ -1198,6 +1699,7 @@ onMounted(async () => {
   }
 
   if (!branchOptions.value.length) loadRepoBranches().catch(() => {})
+  loadNodeOffsets()
   await nextTick()
   if (stageWrapRef.value) {
     resizeObs = new ResizeObserver(scheduleDrawDag)
@@ -1205,8 +1707,10 @@ onMounted(async () => {
   }
   fitCanvasToView(true)
   scheduleDrawDag()
-  dirty.value = false
-  suppressDirty = false
+  window.addEventListener('keydown', onSpaceKeyDown)
+  window.addEventListener('keyup', onSpaceKeyUp)
+  markCleanSnapshot()
+  readyForDirty.value = true
 })
 
 onBeforeUnmount(() => {
@@ -1215,8 +1719,13 @@ onBeforeUnmount(() => {
   resizeObs?.disconnect()
   if (rafId !== null) cancelAnimationFrame(rafId)
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('keydown', onSpaceKeyDown)
+  window.removeEventListener('keyup', onSpaceKeyUp)
+  activeNodeDragCleanup?.()
+  onCanvasPanUp()
   window.removeEventListener('beforeunload', onBeforeUnload)
-  window.removeEventListener('resize', scheduleDrawDag)
+  window.removeEventListener('resize', onWindowResizeCloseCtx)
+  document.removeEventListener('click', closeCtx)
 })
 </script>
 
@@ -1249,7 +1758,7 @@ onBeforeUnmount(() => {
       </div>
       <n-divider vertical />
       <n-button size="small" secondary @click="openRepoModal">仓库 YAML</n-button>
-      <n-button size="small" secondary @click="runDryRun">Dry Run</n-button>
+      <n-button size="small" secondary @click="runDryRun">预检</n-button>
       <n-button size="small" :loading="saving" title="保存 (Ctrl/Cmd+S)" @click="saveWorkflow(true)">
         <template #icon><Save :size="13.5" /></template>
         保存
@@ -1322,6 +1831,7 @@ onBeforeUnmount(() => {
                     :class="{ disabled: isReadOnly }"
                     :style="{ '--node-accent': meta.color }"
                     @dragstart="onPaletteDragStart(kind, $event)"
+                    @dragend="clearStepDrag()"
                     @click="onPaletteClick(kind)"
                   >
                     <span class="palette-dot" :style="{ background: meta.color }"></span>
@@ -1340,52 +1850,73 @@ onBeforeUnmount(() => {
           </template>
         </aside>
 
-        <!-- 中栏：按 needs 分列的多 Job 并行 DAG 泳道画布 -->
-        <main ref="canvasPaneRef" class="canvas-pane">
-          <div v-if="stageLayout.hasCycle" class="canvas-alerts">
-            <div class="cycle-pill">
-              <AlertTriangle :size="13" />
-              <span>检测到 Job 依赖闭环，请在右侧「当前分支」检查器中调整 needs</span>
-            </div>
-          </div>
-
-          <div
-            ref="stageWrapRef"
-            class="dag-stage-wrap"
-            :style="{ transform: `scale(${canvasScale})`, transformOrigin: 'top left' }"
+        <!-- 中栏：按 needs 分列的多 Job 并行 DAG 泳道画布（外层 shell 承载右下角缩放条） -->
+        <div class="canvas-shell">
+          <main
+            ref="canvasPaneRef"
+            class="canvas-pane"
+            :class="{ 'space-pan': spaceHeld, panning: isPanning }"
+            @wheel="onCanvasWheel"
+            @mousedown="onCanvasPointerDown"
+            @scroll="closeCtx"
+            @contextmenu.prevent="openCanvasCtx($event)"
           >
-            <!-- 实时 SVG 贝塞尔连线层 -->
-            <svg
-              class="dag-svg"
-              :width="svgSize.width"
-              :height="svgSize.height"
-              :viewBox="`0 0 ${svgSize.width} ${svgSize.height}`"
+            <div v-if="stageLayout.hasCycle" class="canvas-alerts">
+              <div class="cycle-pill">
+                <AlertTriangle :size="13" />
+                <span>检测到 Job 依赖闭环，请在右侧「当前分支」检查器中调整 needs</span>
+              </div>
+            </div>
+
+            <div
+              class="dag-scale-box"
+              :style="{ width: Math.ceil(svgSize.width * canvasScale) + 'px', height: Math.ceil(svgSize.height * canvasScale) + 'px' }"
             >
-              <defs>
-                <marker id="dag-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#94a3b8" />
-                </marker>
-                <marker id="dag-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb" />
-                </marker>
-              </defs>
-              <g v-for="e in dagEdges" :key="e.id">
-                <path v-if="e.active" :d="e.d" fill="none" stroke="rgba(37,99,235,0.16)" stroke-width="6" stroke-linecap="round" />
-                <path
-                  :d="e.d"
-                  fill="none"
-                  :stroke="e.active ? '#2563eb' : '#94a3b8'"
-                  :stroke-width="e.active ? 2.2 : 1.75"
-                  :class="{ 'dag-edge-active': e.active }"
-                  :marker-end="e.active ? 'url(#dag-arrow-active)' : 'url(#dag-arrow)'"
-                />
-              </g>
-            </svg>
+              <div
+                ref="stageWrapRef"
+                class="dag-stage-wrap"
+                :style="{ transform: `scale(${canvasScale})`, transformOrigin: 'top left' }"
+              >
+                <!-- 实时 SVG 贝塞尔连线层 -->
+                <svg
+                  class="dag-svg"
+                  :width="svgSize.width"
+                  :height="svgSize.height"
+                  :viewBox="`0 0 ${svgSize.width} ${svgSize.height}`"
+                >
+                  <defs>
+                    <marker id="dag-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1.5 L 10 5 L 0 8.5 z" style="fill: var(--kf-border-strong)" />
+                    </marker>
+                    <marker id="dag-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                      <path d="M 0 1.5 L 10 5 L 0 8.5 z" style="fill: var(--kf-primary)" />
+                    </marker>
+                  </defs>
+                  <g v-for="e in dagEdges" :key="e.id">
+                    <path v-if="e.active" :d="e.d" fill="none" style="stroke: var(--kf-primary-soft)" stroke-width="6" stroke-linecap="round" />
+                    <path
+                      :d="e.d"
+                      fill="none"
+                      :style="{ stroke: e.active ? 'var(--kf-primary)' : 'var(--kf-border-strong)' }"
+                      :stroke-width="e.active ? 2 : 1.5"
+                      :class="{ 'dag-edge-active': e.active }"
+                      :marker-end="e.active ? 'url(#dag-arrow-active)' : 'url(#dag-arrow)'"
+                    />
+                  </g>
+                </svg>
 
             <!-- 拓扑列布局 -->
             <div class="dag-row">
               <!-- 开始节点 -->
-              <div class="terminal-node start-node">
+              <div
+                data-dag-node
+                class="terminal-node start-node"
+                :class="{ 'is-dragging': draggingNodeKey === '__start__' }"
+                :style="nodeOffsetStyle('__start__')"
+                title="拖拽自由移动 · 右键快捷菜单"
+                @mousedown="onNodeDragStart('__start__', $event)"
+                @contextmenu.prevent.stop="openTerminalCtx('__start__', $event)"
+              >
                 <span>开始</span>
                 <span data-port-out="__start__" class="dag-port active port-right"></span>
               </div>
@@ -1405,21 +1936,26 @@ onBeforeUnmount(() => {
                 <div
                   v-for="job in colJobs"
                   :key="job.id"
+                  data-dag-node
                   class="job-lane"
                   :class="{
                     selected: selectedJobId === job.id,
                     ring: inspectorTab === 'job' && selectedJobId === job.id,
                     'drag-over': dragOverJobId === job.id,
+                    'is-dragging': draggingNodeKey === job.key,
                   }"
+                  :style="nodeOffsetStyle(job.key)"
                   @dragover.prevent="dragOverJobId = job.id"
                   @dragleave="dragOverJobId === job.id && (dragOverJobId = null)"
                   @drop="onJobDrop(job.id, $event)"
+                  @contextmenu.prevent.stop="openJobCtx(job, stageIdx, $event)"
                 >
                   <span :data-port-in="job.key" class="dag-port lane-port-in" :class="{ active: selectedJobId === job.id }"></span>
                   <span :data-port-out="job.key" class="dag-port lane-port-out" :class="{ active: selectedJobId === job.id }"></span>
 
                   <!-- 泳道头部 -->
-                  <div class="job-lane-hd" @click="selectJob(job)">
+                  <div class="job-lane-hd" title="按住拖拽自由移动（不影响流程依赖）" @mousedown="onNodeDragStart(job.key, $event)" @click="selectJob(job)">
+                    <GripVertical :size="13" class="lane-grip" />
                     <div class="job-lane-meta">
                       <div class="job-lane-title-row">
                         <b class="job-lane-name">{{ job.name }}</b>
@@ -1443,7 +1979,7 @@ onBeforeUnmount(() => {
                   <div class="job-lane-body">
                     <template v-for="(step, si) in job.steps" :key="step.id">
                       <div v-if="si > 0" class="step-edge">
-                        <div class="step-edge-line"></div>
+                        <div class="step-edge-line" :class="{ off: isStepDisabled(step) || isStepDisabled(job.steps[si - 1]) }"></div>
                         <button
                           v-if="!isReadOnly"
                           type="button"
@@ -1454,18 +1990,38 @@ onBeforeUnmount(() => {
                       </div>
 
                       <div
+                        class="step-row"
+                        :class="{ first: si === 0, last: si === job.steps.length - 1 }"
+                        :style="{ '--node-accent': NODE_META[step.kind]?.color || 'var(--kf-primary)' }"
+                      >
+                      <span
+                        class="step-rail-dot kf-num"
+                        :class="{ selected: inspectorTab === 'step' && selectedStepId === step.id, disabled: isStepDisabled(step) }"
+                        @click.stop="selectStep(job, step)"
+                      >{{ si + 1 }}</span>
+                      <div
                         class="step-card"
+                        :draggable="!isReadOnly"
                         :class="{
                           selected: inspectorTab === 'step' && selectedStepId === step.id,
                           disabled: isStepDisabled(step),
+                          'is-step-dragging': draggingStep?.stepId === step.id,
+                          'drop-before': stepDropTarget?.jobId === job.id && stepDropTarget?.index === si,
+                          'drop-after': stepDropTarget?.jobId === job.id && stepDropTarget?.index === si + 1 && si === job.steps.length - 1,
                         }"
                         @click.stop="selectStep(job, step)"
+                        @contextmenu.prevent.stop="openStepCtx(job, si, $event)"
+                        @dragstart="onStepDragStart(job.id, step.id, $event)"
+                        @dragover.prevent.stop="onStepDragOver(job.id, si, $event)"
+                        @drop.prevent.stop="onStepDrop(job.id, $event)"
+                        @dragend="clearStepDrag()"
                       >
                         <div
                           class="step-card-hd"
                           :class="{ disabled: isStepDisabled(step) }"
                           :style="{ '--node-accent': NODE_META[step.kind]?.color || 'var(--kf-primary)' }"
                         >
+                          <GripVertical v-if="!isReadOnly" :size="11.5" class="step-grip" />
                           <span class="step-kind-label">{{ NODE_META[step.kind]?.label || step.kind }}</span>
                           <div v-if="!isReadOnly" class="step-quick-actions" @click.stop>
                             <button v-if="si > 0" type="button" title="上移" @click="moveStep(job, si, -1)"><ArrowUp :size="11" /></button>
@@ -1476,7 +2032,7 @@ onBeforeUnmount(() => {
                             </button>
                             <button type="button" class="act-del" title="删除步骤" @click="deleteStep(job, si)"><X :size="11" /></button>
                           </div>
-                          <span v-else class="step-idx">#{{ si + 1 }}</span>
+
                         </div>
 
                         <div class="step-card-body">
@@ -1490,6 +2046,7 @@ onBeforeUnmount(() => {
                             <span v-if="step.continue_on_error" class="s-badge warn-badge">容错</span>
                           </div>
                         </div>
+                      </div>
                       </div>
                     </template>
 
@@ -1506,43 +2063,70 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- 结束节点 -->
-              <div class="terminal-node end-node">
+              <div
+                data-dag-node
+                class="terminal-node end-node"
+                :class="{ 'is-dragging': draggingNodeKey === '__end__' }"
+                :style="nodeOffsetStyle('__end__')"
+                title="拖拽自由移动 · 右键快捷菜单"
+                @mousedown="onNodeDragStart('__end__', $event)"
+                @contextmenu.prevent.stop="openTerminalCtx('__end__', $event)"
+              >
                 <span data-port-in="__end__" class="dag-port port-left"></span>
                 <span>结束</span>
               </div>
+              </div>
             </div>
-          </div>
+            </div>
+          </main>
 
-          <!-- 浮动缩放与提示工具栏 -->
+          <!-- 右下角缩放与提示工具栏（不遮挡画布中心） -->
           <div class="canvas-dock">
-            <button type="button" class="dock-btn" title="缩小" @click="zoomCanvas(-0.1)">
+            <button type="button" class="dock-btn" title="缩小 (Ctrl/Cmd + 滚轮)" @click="zoomCanvas(-0.1)">
               <ZoomOut :size="14" :stroke-width="1.8" />
             </button>
             <span class="dock-scale kf-num">{{ Math.round(canvasScale * 100) }}%</span>
-            <button type="button" class="dock-btn" title="放大" @click="zoomCanvas(0.1)">
+            <button type="button" class="dock-btn" title="放大 (Ctrl/Cmd + 滚轮)" @click="zoomCanvas(0.1)">
               <ZoomIn :size="14" :stroke-width="1.8" />
             </button>
             <span class="dock-sep" />
             <button type="button" class="dock-btn dock-fit" title="适应画布宽度" @click="fitCanvasToView(false)">
               <Maximize2 :size="13" :stroke-width="1.8" />
-              <span>适应画布</span>
+              <span>适应</span>
             </button>
+            <template v-if="hasCustomOffsets">
+              <span class="dock-sep" />
+              <button type="button" class="dock-btn dock-fit" title="复位全部节点位置" @click="resetAllNodeOffsets">
+                <RotateCcw :size="12.5" :stroke-width="1.8" />
+                <span>复位</span>
+              </button>
+            </template>
             <span class="dock-sep" />
-            <n-popover trigger="click" placement="top">
+            <n-popover trigger="click" placement="top-end">
               <template #trigger>
                 <button type="button" class="dock-btn" title="画布操作提示">
                   <HelpCircle :size="14" :stroke-width="1.8" />
                 </button>
               </template>
-              <div class="kf-muted" style="max-width:260px;line-height:1.5">
-                画布按 <code class="kf-mono">needs</code> 自动分列并绘制 DAG 连线；拖拽左侧节点或点击连线中的 <b>+</b> 可插入步骤；悬停步骤可复制、禁用或调序。
+              <div class="dock-help">
+                • <b>拖拽分支头部 / 起止节点</b> 可自由排版（不改动流程）<br />
+                • <b>拖拽步骤卡片</b> 可调序或跨分支移动<br />
+                • <b>右键画布、分支或步骤</b> 打开快捷菜单<br />
+                • <b>空格 + 拖拽</b> 或 <b>鼠标中键</b> 平移画布<br />
+                • <b>Ctrl/⌘ + 滚轮</b> 缩放视图
               </div>
             </n-popover>
           </div>
-        </main>
+        </div>
 
         <!-- 右栏：可折叠三段式检查器（工作流全局 | 当前分支 | 当前步骤） -->
         <aside v-show="!inspectorCollapsed" class="inspector-pane">
+          <div class="insp-ctx-bar">
+            <span class="insp-ctx-text" :title="inspectorContextLabel">{{ inspectorContextLabel }}</span>
+            <button type="button" class="insp-close-btn" title="收起属性面板" @click="inspectorCollapsed = true">
+              <X :size="14" />
+            </button>
+          </div>
           <div class="insp-tabs">
             <button type="button" :class="{ active: inspectorTab === 'global' }" @click="inspectorTab = 'global'">工作流全局</button>
             <button type="button" :class="{ active: inspectorTab === 'job' }" @click="inspectorTab = 'job'">当前分支</button>
@@ -1617,10 +2201,10 @@ onBeforeUnmount(() => {
                       <n-select v-model:value="selectedStep.server_id" :disabled="isReadOnly" size="small" filterable :options="uploadServerOptions" placeholder="选择 SFTP/FTP 服务器" />
                     </n-form-item>
                     <n-form-item label="本地文件（支持 glob）">
-                      <n-input v-model:value="selectedStep.local" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="dist/*" @focus="lastFocusedField = 'cmd'" />
+                      <n-input v-model:value="selectedStep.local" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="dist/*" @focus="lastFocusedField = 'upload_local'" />
                     </n-form-item>
                     <n-form-item label="远端目录（可空）">
-                      <n-input v-model:value="selectedStep.remote_dir" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="/var/www/releases" />
+                      <n-input v-model:value="selectedStep.remote_dir" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="/var/www/releases" @focus="lastFocusedField = 'upload_remote'" />
                     </n-form-item>
                   </template>
 
@@ -1633,7 +2217,7 @@ onBeforeUnmount(() => {
                         <span>变量快捷插入</span>
                         <span class="var-count kf-num">{{ inputVarChips.length + envAndSecretChips.length + upstreamVarChips.length }}</span>
                       </span>
-                      <span class="var-target-tip">目标: {{ lastFocusedField === 'if' ? 'if 条件' : '执行内容' }}</span>
+                      <span class="var-target-tip">目标: {{ lastFocusedField === 'if' ? 'if 条件' : lastFocusedField === 'upload_remote' ? '远端目录' : lastFocusedField === 'upload_local' ? '本地文件' : '执行内容' }}</span>
                     </button>
                     <div v-if="varTrayOpen" class="var-tray-body">
                       <div class="var-row">
@@ -1651,41 +2235,52 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <div class="sec-title">执行控制</div>
-                  <n-form-item label="条件表达式 if（留空总是执行）">
-                    <div style="width:100%">
-                      <n-input
-                        v-model:value="selectedStep.if_expr"
-                        :disabled="isReadOnly"
-                        size="small"
-                        class="kf-mono"
-                        placeholder="params.ENV == 'prod'"
-                        @focus="lastFocusedField = 'if'"
-                      />
-                      <div class="if-presets">
-                        <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = `params.ENV == 'prod'`">ENV=prod</n-button>
-                        <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = 'success()'">success()</n-button>
-                        <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = 'always()'">always()</n-button>
+                  <div class="adv-panel">
+                    <button type="button" class="adv-hd" @click="execCtrlOpen = !execCtrlOpen">
+                      <span class="adv-hd-title">
+                        <ChevronDown v-if="execCtrlOpen" :size="13" />
+                        <ChevronRight v-else :size="13" />
+                        <span>执行控制</span>
+                      </span>
+                      <span class="adv-summary kf-num">{{ execCtrlSummary }}</span>
+                    </button>
+                    <div v-if="execCtrlOpen" class="adv-body">
+                      <n-form-item label="条件表达式 if（留空总是执行）">
+                        <div style="width:100%">
+                          <n-input
+                            v-model:value="selectedStep.if_expr"
+                            :disabled="isReadOnly"
+                            size="small"
+                            class="kf-mono"
+                            placeholder="params.ENV == 'prod'"
+                            @focus="lastFocusedField = 'if'"
+                          />
+                          <div class="if-presets">
+                            <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = `params.ENV == 'prod'`">ENV=prod</n-button>
+                            <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = 'success()'">success()</n-button>
+                            <n-button size="tiny" dashed :disabled="isReadOnly" @click="selectedStep.if_expr = 'always()'">always()</n-button>
+                          </div>
+                        </div>
+                      </n-form-item>
+
+                      <div class="kf-flex">
+                        <n-form-item label="超时(秒)" style="flex:1">
+                          <n-input-number v-model:value="selectedStep.timeout_secs" :disabled="isReadOnly" size="small" :min="1" placeholder="600" style="width:100%" />
+                        </n-form-item>
+                        <n-form-item label="失败重试" style="flex:1">
+                          <n-input-number v-model:value="selectedStep.retries" :disabled="isReadOnly" size="small" :min="0" :max="10" style="width:100%" />
+                        </n-form-item>
+                      </div>
+
+                      <div class="switch-row">
+                        <span>失败继续（容错 continue-on-error）</span>
+                        <n-switch v-model:value="selectedStep.continue_on_error" :disabled="isReadOnly" size="small" />
+                      </div>
+                      <div class="switch-row">
+                        <span>禁用此步骤（运行时跳过）</span>
+                        <n-switch :value="isStepDisabled(selectedStep)" :disabled="isReadOnly" size="small" @update:value="() => selectedStep && toggleStepDisabled(selectedStep)" />
                       </div>
                     </div>
-                  </n-form-item>
-
-                  <div class="kf-flex">
-                    <n-form-item label="超时(秒)" style="flex:1">
-                      <n-input-number v-model:value="selectedStep.timeout_secs" :disabled="isReadOnly" size="small" :min="1" placeholder="600" style="width:100%" />
-                    </n-form-item>
-                    <n-form-item label="失败重试" style="flex:1">
-                      <n-input-number v-model:value="selectedStep.retries" :disabled="isReadOnly" size="small" :min="0" :max="10" style="width:100%" />
-                    </n-form-item>
-                  </div>
-
-                  <div class="switch-row">
-                    <span>失败继续（容错 continue-on-error）</span>
-                    <n-switch v-model:value="selectedStep.continue_on_error" :disabled="isReadOnly" size="small" />
-                  </div>
-                  <div class="switch-row">
-                    <span>禁用此步骤（运行时跳过）</span>
-                    <n-switch :value="isStepDisabled(selectedStep)" :disabled="isReadOnly" size="small" @update:value="() => selectedStep && toggleStepDisabled(selectedStep)" />
                   </div>
 
                   <div v-if="!isReadOnly" class="insp-step-actions">
@@ -1928,11 +2523,11 @@ onBeforeUnmount(() => {
             <n-alert :type="dryResult.ok ? 'success' : 'error'" :title="dryResult.ok ? '预检通过，可以执行' : '发现配置问题'" style="margin-bottom:12px" />
             <div v-if="dryResult.errors?.length" style="margin-bottom:12px">
               <div class="sec-title">错误</div>
-              <div v-for="(e, i) in dryResult.errors" :key="i" style="color:#dc2626;font-size:12px;margin-bottom:4px">• {{ e }}</div>
+              <div v-for="(e, i) in dryResult.errors" :key="i" style="color:var(--kf-danger-ink);font-size:12px;margin-bottom:4px">• {{ e }}</div>
             </div>
             <div v-if="dryResult.warnings?.length" style="margin-bottom:12px">
               <div class="sec-title">警告</div>
-              <div v-for="(w, i) in dryResult.warnings" :key="i" style="color:#d97706;font-size:12px;margin-bottom:4px">• {{ w }}</div>
+              <div v-for="(w, i) in dryResult.warnings" :key="i" style="color:var(--kf-warn-ink);font-size:12px;margin-bottom:4px">• {{ w }}</div>
             </div>
             <div v-if="dryResult.levels?.length">
               <div class="sec-title">拓扑执行分层</div>
@@ -1975,6 +2570,9 @@ onBeforeUnmount(() => {
       :default-branch="form.default_branch"
       @triggered="(r: any) => r.run_id ? router.push('/runs/' + r.run_id) : router.push('/builds?id=' + r.build_id)"
     />
+
+    <!-- 画布自定义右键菜单 -->
+    <KfContextMenu :show="ctx.show" :x="ctx.x" :y="ctx.y" :items="ctx.items" @select="onCtxSelect" />
   </div>
 </template>
 
@@ -2043,71 +2641,124 @@ onBeforeUnmount(() => {
 .palette-foot { padding: 9px; border-top: 1px solid var(--kf-border); }
 
 /* 中栏：并行 DAG 泳道画布 */
+.canvas-shell { flex: 1; position: relative; min-width: 0; overflow: hidden; display: flex; }
 .canvas-pane {
   flex: 1;
   overflow: auto;
-  padding: 18px 22px 68px;
+  padding: 20px 24px 68px;
   background-color: var(--kf-bg);
   background-image: radial-gradient(var(--kf-canvas-dot) 1px, transparent 1px);
   background-size: 20px 20px;
   position: relative;
 }
+.canvas-pane.space-pan { cursor: grab; user-select: none; }
+.canvas-pane.panning { cursor: grabbing; user-select: none; }
 .canvas-alerts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .cycle-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: var(--kf-radius-sm); background: var(--kf-danger-bg); border: 1px solid var(--kf-danger-border); color: var(--kf-danger-ink); font-size: 11.5px; font-weight: 600; }
 
-.dag-stage-wrap { position: relative; min-width: max-content; padding: 8px 20px 56px 4px; }
+.dag-scale-box { position: relative; }
+.dag-stage-wrap { position: relative; width: max-content; padding: 8px 20px 36px 4px; }
 .dag-svg { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 1; }
 .dag-edge-active { stroke-dasharray: 6 4; animation: dagFlow 1.2s linear infinite; }
 @keyframes dagFlow { to { stroke-dashoffset: -20; } }
 
-.dag-row { position: relative; z-index: 2; display: flex; align-items: flex-start; gap: 44px; }
+.dag-row { position: relative; z-index: 2; display: flex; align-items: flex-start; gap: 46px; }
 
-.terminal-node { margin-top: 76px; position: relative; padding: 7px 14px; border-radius: var(--kf-radius); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.start-node { background: var(--kf-primary); color: #fff; box-shadow: 0 2px 8px var(--kf-primary-soft); }
-.end-node { background: var(--kf-surface-soft); color: var(--kf-ink-2); border: 1px solid var(--kf-border-strong); }
+.terminal-node { margin-top: 74px; position: relative; padding: 7px 14px; border-radius: var(--kf-radius); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; cursor: grab; user-select: none; }
+.terminal-node.is-dragging { cursor: grabbing; z-index: 25; box-shadow: var(--kf-shadow-modal); transition: none !important; }
+.start-node { background: var(--kf-sider-logo-bg); color: var(--kf-sider-logo-ink); }
+.end-node { background: var(--kf-surface); color: var(--kf-ink-2); border: 1px solid var(--kf-border-strong); }
 
-.dag-port { width: 11px; height: 11px; border-radius: 50%; background: var(--kf-surface); border: 2px solid var(--kf-border-strong); position: absolute; z-index: 3; transition: border-color 0.15s, background-color 0.15s; }
-.dag-port.active { border-color: var(--kf-primary); background: var(--kf-primary-soft); }
-.port-right { right: -6px; top: 50%; transform: translateY(-50%); }
-.port-left { left: -6px; top: 50%; transform: translateY(-50%); }
-.lane-port-in { left: -6px; top: 26px; }
-.lane-port-out { right: -6px; top: 26px; }
+.dag-port { width: 8px; height: 8px; border-radius: 50%; background: var(--kf-surface); border: 1.5px solid var(--kf-border-strong); position: absolute; z-index: 3; transition: all 0.14s ease; }
+.dag-port.active, .job-lane:hover .dag-port { width: 10px; height: 10px; border-color: var(--kf-primary); background: var(--kf-primary-soft); }
+.port-right { right: -5px; top: 50%; transform: translateY(-50%); }
+.port-left { left: -5px; top: 50%; transform: translateY(-50%); }
+.lane-port-in { left: -5px; top: 24px; }
+.lane-port-out { right: -5px; top: 24px; }
 
 .stage-col { display: flex; flex-direction: column; gap: 16px; flex-shrink: 0; }
 .stage-col-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; }
-.stage-badge { font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 999px; background: var(--kf-surface-soft); color: var(--kf-ink-2); border: 1px solid var(--kf-border); }
+.stage-badge { font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 999px; background: var(--kf-surface); color: var(--kf-ink-2); border: 1px solid var(--kf-border); }
 .stage-badge.parallel { background: var(--kf-purple-bg); color: var(--kf-purple-ink); border-color: var(--kf-purple-border); }
-.stage-add-btn { border: none; background: transparent; color: var(--kf-primary); font-size: 11px; font-weight: 600; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
-.stage-add-btn:hover { background: var(--kf-primary-soft); }
+.stage-add-btn { border: none; background: transparent; color: var(--kf-muted); font-size: 11px; font-weight: 500; cursor: pointer; padding: 2px 6px; border-radius: 6px; transition: color 0.12s, background-color 0.12s; }
+.stage-add-btn:hover { color: var(--kf-primary); background: var(--kf-primary-soft); }
 
-/* Job 泳道容器 */
-.job-lane { position: relative; width: 268px; border-radius: var(--kf-radius); border: 1.5px dashed var(--kf-border-strong); background: var(--kf-surface); box-shadow: var(--kf-shadow); transition: border-color 0.15s, box-shadow 0.15s; }
-.job-lane.selected { border-style: solid; border-color: var(--kf-primary-border); }
-.job-lane.ring { border-style: solid; border-color: var(--kf-primary); box-shadow: 0 0 0 3px var(--kf-primary-soft); }
-.job-lane.drag-over { border-color: var(--kf-primary); background: var(--kf-primary-soft); }
+/* Job 泳道容器（Figma Frame 风格：柔和灰底 + 细实线，仅拖拽时变虚线） */
+.job-lane { position: relative; width: 266px; border-radius: var(--kf-radius); border: 1px solid var(--kf-border); background: var(--kf-surface-soft); box-shadow: var(--kf-shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
+.job-lane.selected { border-color: var(--kf-primary-border); }
+.job-lane.ring { border-color: var(--kf-primary); box-shadow: 0 0 0 3px var(--kf-primary-soft); }
+.job-lane.drag-over { border-style: dashed; border-color: var(--kf-primary); background: var(--kf-primary-soft); }
+.job-lane.is-dragging { z-index: 25; box-shadow: var(--kf-shadow-modal); transition: none !important; }
 
-.job-lane-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 9px 11px; border-bottom: 1px solid var(--kf-border); background: var(--kf-surface-soft); border-radius: calc(var(--kf-radius) - 1px) calc(var(--kf-radius) - 1px) 0 0; cursor: pointer; }
+.job-lane-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; padding: 9px 11px 8px; border-bottom: 1px solid var(--kf-border); background: transparent; border-radius: calc(var(--kf-radius) - 1px) calc(var(--kf-radius) - 1px) 0 0; cursor: grab; user-select: none; }
+.job-lane.is-dragging .job-lane-hd { cursor: grabbing; }
+.lane-grip { color: var(--kf-muted); opacity: 0.5; flex-shrink: 0; margin-top: 2px; transition: opacity 0.12s, color 0.12s; }
+.job-lane-hd:hover .lane-grip { opacity: 1; color: var(--kf-ink-2); }
 .job-lane-meta { min-width: 0; flex: 1; }
 .job-lane-title-row { display: flex; align-items: center; gap: 6px; }
 .job-lane-name { font-size: 13px; color: var(--kf-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-target-pill { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--kf-surface); border: 1px solid var(--kf-border); color: var(--kf-muted); font-family: 'JetBrains Mono', Menlo, monospace; }
 .job-lane-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; font-size: 10.5px; color: var(--kf-muted); }
-.needs-pill { background: var(--kf-info-bg); color: var(--kf-info-ink); border: 1px solid var(--kf-info-border); padding: 0 5px; border-radius: 4px; }
-.lane-del-btn { border: none; background: transparent; color: var(--kf-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
+.needs-pill { background: var(--kf-primary-soft); color: var(--kf-primary); border: 1px solid var(--kf-primary-border); padding: 0 5px; border-radius: 4px; }
+.lane-del-btn { border: none; background: transparent; color: var(--kf-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; opacity: 0.45; transition: opacity 0.12s, color 0.12s; }
+.job-lane:hover .lane-del-btn { opacity: 1; }
 .lane-del-btn:hover { color: var(--kf-danger-ink); background: var(--kf-danger-bg); }
 
-.job-lane-body { padding: 10px; display: flex; flex-direction: column; align-items: center; }
+.job-lane-body { padding: 9px; display: flex; flex-direction: column; align-items: stretch; }
 
-.step-edge { height: 24px; width: 100%; display: flex; align-items: center; justify-content: center; position: relative; }
-.step-edge-line { width: 2px; height: 100%; background: var(--kf-border-strong); }
-.edge-insert-btn { position: absolute; width: 18px; height: 18px; border-radius: 50%; border: none; background: var(--kf-primary); color: #fff; font-size: 12px; font-weight: 700; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px var(--kf-primary-soft); opacity: 0.3; transition: opacity 0.15s, transform 0.15s; }
+/* 时间线：左侧编号圆点 + 贯穿竖线，右侧步骤卡片 */
+.step-row { position: relative; display: flex; align-items: flex-start; gap: 8px; }
+.step-row::before {
+  content: '';
+  position: absolute;
+  left: 10px;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--kf-border-strong);
+}
+.step-row.first::before { top: 14px; }
+.step-row.last::before { bottom: calc(100% - 14px); }
+.step-row.first.last::before { display: none; }
+.step-rail-dot {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-top: 3px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  color: var(--node-accent, var(--kf-primary));
+  background: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 13%, var(--kf-surface));
+  border: 1.5px solid var(--node-accent, var(--kf-primary));
+  transition: background-color 0.14s, color 0.14s, box-shadow 0.14s;
+}
+.step-row:hover .step-rail-dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--node-accent, var(--kf-primary)) 16%, transparent); }
+.step-rail-dot.selected { color: #fff; background: var(--node-accent, var(--kf-primary)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--node-accent, var(--kf-primary)) 22%, transparent); }
+.step-rail-dot.disabled { color: var(--kf-muted); background: var(--kf-surface-soft); border: 1.5px dashed var(--kf-border-strong); }
+.step-row .step-card { flex: 1; min-width: 0; width: auto; }
+
+.step-edge { height: 18px; width: 100%; display: flex; align-items: center; position: relative; }
+.step-edge-line { position: absolute; left: 10px; top: 0; bottom: 0; width: 1.5px; background: var(--kf-border-strong); }
+.step-edge-line.off { background: repeating-linear-gradient(to bottom, var(--kf-border-strong) 0 3px, transparent 3px 6px); }
+.edge-insert-btn { position: absolute; left: calc(15px + 50% - 9px); width: 18px; height: 18px; border-radius: 50%; border: none; background: var(--kf-primary); color: var(--kf-on-primary); font-size: 12px; font-weight: 700; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity 0.14s, transform 0.14s; }
 .step-edge:hover .edge-insert-btn, .edge-insert-btn:focus { opacity: 1; transform: scale(1.1); }
 
-/* 步骤卡片 */
-.step-card { width: 100%; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); background: var(--kf-surface); overflow: hidden; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+/* 步骤卡片（白/深浮层压在柔和泳道底上） */
+.step-card { width: 100%; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); background: var(--kf-surface); overflow: hidden; cursor: pointer; transition: border-color 0.14s, box-shadow 0.14s; }
 .step-card:hover { border-color: var(--kf-primary-border); }
-.step-card.selected { border-color: var(--kf-primary); box-shadow: 0 0 0 3px var(--kf-primary-soft); }
-.step-card.disabled { opacity: 0.72; border-style: dashed; }
+.step-card.selected { border-color: var(--kf-primary); box-shadow: 0 0 0 2.5px var(--kf-primary-soft); }
+.step-card.disabled { opacity: 0.68; border-style: dashed; }
+.step-card.is-step-dragging { opacity: 0.42; }
+.step-card.drop-before { box-shadow: 0 -2px 0 0 var(--kf-primary), inset 0 1px 0 0 var(--kf-primary); }
+.step-card.drop-after { box-shadow: 0 2px 0 0 var(--kf-primary), inset 0 -1px 0 0 var(--kf-primary); }
+.step-grip { opacity: 0.55; flex-shrink: 0; cursor: grab; margin-right: -2px; }
 
 .step-card-hd {
   display: flex;
@@ -2117,16 +2768,16 @@ onBeforeUnmount(() => {
   padding: 5px 8px;
   font-size: 11px;
   font-weight: 600;
-  background: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 11%, var(--kf-surface));
+  background: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 13%, var(--kf-surface));
   color: var(--node-accent, var(--kf-primary));
-  border-bottom: 1px solid color-mix(in srgb, var(--node-accent, var(--kf-primary)) 18%, var(--kf-border));
+  border-bottom: 1px solid color-mix(in srgb, var(--node-accent, var(--kf-primary)) 22%, var(--kf-border));
 }
 .step-card-hd.disabled {
   background: var(--kf-surface-soft);
   color: var(--kf-muted);
   border-bottom-color: var(--kf-border);
 }
-.step-kind-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-kind-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-quick-actions {
   display: flex;
   align-items: center;
@@ -2157,21 +2808,20 @@ onBeforeUnmount(() => {
 .if-badge { background: var(--kf-purple-bg); color: var(--kf-purple-ink); border-color: var(--kf-purple-border); font-family: 'JetBrains Mono', Menlo, monospace; }
 .warn-badge { background: var(--kf-warn-bg); color: var(--kf-warn-ink); border-color: var(--kf-warn-border); }
 
-.lane-empty { padding: 18px 8px; font-size: 12px; color: var(--kf-muted); text-align: center; }
-.append-step-btn { margin-top: 9px; width: 100%; padding: 6px 10px; border-radius: var(--kf-radius-sm); border: 1px dashed var(--kf-border-strong); background: transparent; color: var(--kf-muted); font-size: 12px; cursor: pointer; transition: all 0.15s; }
-.append-step-btn:hover { border-color: var(--kf-primary); color: var(--kf-primary); background: var(--kf-primary-soft); }
+.lane-empty { padding: 16px 8px; font-size: 12px; color: var(--kf-muted); text-align: center; }
+.append-step-btn { margin-top: 8px; width: 100%; padding: 6px 10px; border-radius: var(--kf-radius-sm); border: 1px solid transparent; background: transparent; color: var(--kf-muted); font-size: 12px; font-weight: 500; cursor: pointer; transition: all 0.14s; }
+.append-step-btn:hover { border-color: var(--kf-border); color: var(--kf-primary); background: var(--kf-surface); }
 
-/* 浮动缩放工具条 */
+/* 右下角浮动缩放工具条 */
 .canvas-dock {
-  position: fixed;
-  bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
+  position: absolute;
+  bottom: 14px;
+  right: 16px;
   z-index: 30;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
+  gap: 3px;
+  padding: 3px 6px;
   border-radius: 999px;
   background: var(--kf-surface);
   border: 1px solid var(--kf-border-strong);
@@ -2194,16 +2844,27 @@ onBeforeUnmount(() => {
   transition: background-color 0.12s, color 0.12s;
 }
 .dock-btn:hover { background: var(--kf-surface-soft); color: var(--kf-primary); }
-.dock-fit { padding: 0 9px; font-weight: 500; }
-.dock-scale { font-size: 11.5px; min-width: 38px; text-align: center; color: var(--kf-ink-2); font-weight: 500; }
+.dock-fit { padding: 0 8px; font-weight: 500; }
+.dock-scale { font-size: 11.5px; min-width: 36px; text-align: center; color: var(--kf-ink-2); font-weight: 500; }
 .dock-sep { width: 1px; height: 14px; background: var(--kf-border); margin: 0 2px; }
 
 /* 右栏：三段式检查器 */
-.inspector-pane { width: 312px; background: var(--kf-surface); border-left: 1px solid var(--kf-border); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
-.insp-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 8px; background: var(--kf-surface-soft); border-bottom: 1px solid var(--kf-border); }
-.insp-tabs button { border: 1px solid transparent; background: transparent; padding: 6px 4px; border-radius: var(--kf-radius-sm); font-size: 12px; font-weight: 500; color: var(--kf-muted); cursor: pointer; transition: all 0.15s; }
-.insp-tabs button.active { background: var(--kf-surface); color: var(--kf-primary); border-color: var(--kf-border); box-shadow: var(--kf-shadow-sm); font-weight: 600; }
+.inspector-pane { width: 308px; background: var(--kf-surface); border-left: 1px solid var(--kf-border); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+.insp-ctx-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--kf-border); background: var(--kf-surface); font-size: 11.5px; }
+.insp-ctx-text { color: var(--kf-ink-2); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insp-close-btn { border: none; background: transparent; color: var(--kf-muted); cursor: pointer; width: 22px; height: 22px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.insp-close-btn:hover { background: var(--kf-surface-soft); color: var(--kf-ink); }
+.insp-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 6px 8px; background: var(--kf-surface-soft); border-bottom: 1px solid var(--kf-border); }
+.insp-tabs button { border: 1px solid transparent; background: transparent; padding: 5px 4px; border-radius: var(--kf-radius-sm); font-size: 12px; font-weight: 500; color: var(--kf-muted); cursor: pointer; transition: all 0.15s; }
+.insp-tabs button.active { background: var(--kf-surface); color: var(--kf-primary); border-color: var(--kf-border); font-weight: 600; }
 .insp-scroll { flex: 1; overflow-y: auto; padding: 14px; }
+
+.adv-panel { margin-top: 8px; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); background: var(--kf-surface-soft); overflow: hidden; }
+.adv-hd { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: none; background: transparent; cursor: pointer; color: var(--kf-ink-2); font-size: 12px; font-weight: 600; }
+.adv-hd:hover { background: var(--kf-surface-hover); }
+.adv-hd-title { display: inline-flex; align-items: center; gap: 5px; }
+.adv-summary { font-size: 11px; font-weight: 400; color: var(--kf-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adv-body { padding: 10px; border-top: 1px solid var(--kf-border); background: var(--kf-surface); }
 
 .sec-title { font-size: 12px; font-weight: 600; color: var(--kf-ink); margin: 14px 0 8px; padding-top: 10px; border-top: 1px solid var(--kf-border); display: flex; justify-content: space-between; align-items: center; }
 

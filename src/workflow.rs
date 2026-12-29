@@ -175,6 +175,8 @@ fn matrix_sub_str(s: &str, vars: &[(String, String)]) -> String {
     for (k, v) in vars {
         out = out.replace(&format!("${{{{ matrix.{k} }}}}"), v);
         out = out.replace(&format!("${{{{matrix.{k}}}}}"), v);
+        out = out.replace(&format!("${{ matrix.{k} }}"), v);
+        out = out.replace(&format!("${{matrix.{k}}}"), v);
     }
     out
 }

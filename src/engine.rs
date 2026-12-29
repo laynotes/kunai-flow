@@ -76,10 +76,20 @@ impl BCtx {
     fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
 
     fn substitute(&self, s: &str) -> String {
-        // 先展开 GitHub 风格表达式：${{ inputs.X }} / ${{ params.X }} / ${{ env.X }}（其中 inputs.BRANCH 取构建分支）
+        // 展开平台变量：${inputs.X} / ${params.X} / ${env.X} / ${secrets.X}（兼容 ${{ ... }}；inputs.BRANCH 取构建分支）
         let mut out = expand_expressions(s, &self.params, &self.env, &self.branch);
         for (k, v) in &self.params {
             out = out.replace(&format!("${{{k}}}"), &shell_quote(v));
+            out = out.replace(&format!("{{{{{k}}}}}"), v);
+        }
+        out
+    }
+
+    // 非 shell 字段（如上传远端目录）用：展开变量但不做 shell 引号转义
+    fn substitute_plain(&self, s: &str) -> String {
+        let mut out = expand_expressions(s, &self.params, &self.env, &self.branch);
+        for (k, v) in &self.params {
+            out = out.replace(&format!("${{{k}}}"), v);
             out = out.replace(&format!("{{{{{k}}}}}"), v);
         }
         out
@@ -173,9 +183,12 @@ fn is_env_key(k: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 解析 `${{ ... }}` 内的单个表达式（inputs.X / params.X / env.X / vars.X），未声明返回 None（保持原文）
-fn resolve_expr(inner: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> Option<String> {
-    let e = inner.trim();
+fn resolve_base_expr(e: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> Option<String> {
+    if e.eq_ignore_ascii_case("branch") {
+        if let Some(v) = params.get(e).or_else(|| env.get(e)) { return Some(v.clone()); }
+        if !branch.is_empty() { return Some(branch.to_string()); }
+        return None;
+    }
     let (ns, key) = e.split_once('.')?;
     let key = key.trim();
     let key = key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(key);
@@ -194,19 +207,136 @@ fn resolve_expr(inner: &str, params: &BTreeMap<String, String>, env: &BTreeMap<S
     }
 }
 
-/// 展开命令里的 ${{ inputs.X }} / ${{ params.X }} / ${{ env.X }} / ${{ secrets.X }} 表达式
-/// 未命中的表达式按 GitHub Actions 语义展开为空串（避免 `${{ ... }}` 留给 shell 触发 bad substitution）
+fn glob_match(pat: &[char], text: &[char]) -> bool {
+    let (mut p, mut t, mut star, mut mark) = (0usize, 0usize, None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == text[t]) { p += 1; t += 1; }
+        else if p < pat.len() && pat[p] == '*' { star = Some(p); p += 1; mark = t; }
+        else if let Some(si) = star { p = si + 1; mark += 1; t = mark; }
+        else { return false; }
+    }
+    while p < pat.len() && pat[p] == '*' { p += 1; }
+    p == pat.len()
+}
+
+fn strip_prefix_glob(s: &str, pat: &str, longest: bool) -> String {
+    let cs: Vec<char> = s.chars().collect();
+    let pc: Vec<char> = pat.chars().collect();
+    let mut ks: Vec<usize> = (0..=cs.len()).collect();
+    if longest { ks.reverse(); }
+    for k in ks {
+        if glob_match(&pc, &cs[..k]) { return cs[k..].iter().collect(); }
+    }
+    s.to_string()
+}
+
+fn strip_suffix_glob(s: &str, pat: &str, longest: bool) -> String {
+    let cs: Vec<char> = s.chars().collect();
+    let pc: Vec<char> = pat.chars().collect();
+    let mut ks: Vec<usize> = (0..=cs.len()).collect();
+    if longest { ks.reverse(); }
+    for k in ks {
+        if glob_match(&pc, &cs[cs.len() - k..]) { return cs[..cs.len() - k].iter().collect(); }
+    }
+    s.to_string()
+}
+
+// 支持 ${变量#前缀} / ## / %后缀 / %% / 替换 / 子串 等 bash 风格字符串处理
+fn apply_string_op(val: &str, op: &str) -> Option<String> {
+    if let Some(rest) = op.strip_prefix("##") { return Some(strip_prefix_glob(val, rest, true)); }
+    if let Some(rest) = op.strip_prefix('#') { return Some(strip_prefix_glob(val, rest, false)); }
+    if let Some(rest) = op.strip_prefix("%%") { return Some(strip_suffix_glob(val, rest, true)); }
+    if let Some(rest) = op.strip_prefix('%') { return Some(strip_suffix_glob(val, rest, false)); }
+    if let Some(rest) = op.strip_prefix("//") {
+        let (pat, rep) = rest.split_once('/').unwrap_or((rest, ""));
+        return Some(val.replace(pat, rep));
+    }
+    if let Some(rest) = op.strip_prefix('/') {
+        let (pat, rep) = rest.split_once('/').unwrap_or((rest, ""));
+        return Some(val.replacen(pat, rep, 1));
+    }
+    if let Some(rest) = op.strip_prefix(':') {
+        let mut parts = rest.splitn(2, ':');
+        let off: usize = parts.next()?.trim().parse().ok()?;
+        let cs: Vec<char> = val.chars().collect();
+        let start = off.min(cs.len());
+        let end = match parts.next() {
+            Some(t) => (start + t.trim().parse::<usize>().ok()?).min(cs.len()),
+            None => cs.len(),
+        };
+        return Some(cs[start..end].iter().collect());
+    }
+    None
+}
+
+/// 解析 `${ ... }` / `${{ ... }}` 内的单个表达式（inputs.X / params.X / env.X / secrets.X / vars.X / branch），未声明返回 None
+fn resolve_expr(inner: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> Option<String> {
+    let e = inner.trim();
+    if let Some(i) = e.find(|c: char| matches!(c, '#' | '%' | '/' | ':')) {
+        let base = e[..i].trim();
+        let op = &e[i..];
+        let val = resolve_base_expr(base, params, env, branch)?;
+        return apply_string_op(&val, op);
+    }
+    resolve_base_expr(e, params, env, branch)
+}
+
+fn is_platform_expr(inner: &str) -> bool {
+    let e = inner.trim();
+    if e.find(|c: char| matches!(c, '#' | '%' | '/' | ':')).is_some() { return false; }
+    if e.eq_ignore_ascii_case("branch") { return true; }
+    matches!(e.split_once('.').map(|(ns, _)| ns.trim()), Some("inputs" | "params" | "env" | "secrets" | "vars"))
+}
+
+/// 找出字符串里未定义（会被展开为空）的平台变量，用于给出拼写提示
+fn undefined_platform_vars(s: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> Vec<String> {
+    let mut miss = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        let after = &rest[i + 2..];
+        let (inner, next, double) = if let Some(r) = after.strip_prefix('{') {
+            match r.find("}}") { Some(j) => (&r[..j], &r[j + 2..], true), None => break }
+        } else {
+            match after.find('}') { Some(j) => (&after[..j], &after[j + 1..], false), None => break }
+        };
+        if resolve_expr(inner, params, env, branch).is_none() && (double || is_platform_expr(inner)) {
+            miss.push(format!("${{{}}}", inner.trim()));
+        }
+        rest = next;
+    }
+    miss
+}
+
+/// 展开命令里的 ${inputs.X} / ${params.X} / ${env.X} / ${secrets.X} / ${branch} 表达式，同时兼容旧的 ${{ ... }}
+/// 单花括号里不认识的内容（如 ${branch#origin/}、${productType}、${HOME}）原样留给 shell；
+/// 双花括号里未命中的表达式按 GitHub Actions 语义展开为空串（避免留给 shell 触发 bad substitution）
 fn expand_expressions(s: &str, params: &BTreeMap<String, String>, env: &BTreeMap<String, String>, branch: &str) -> String {
-    if !s.contains("${{") { return s.to_string(); }
+    if !s.contains("${") { return s.to_string(); }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find("${{") {
+    while let Some(i) = rest.find("${") {
         out.push_str(&rest[..i]);
-        let after = &rest[i + 3..];
-        if let Some(j) = after.find("}}") {
+        let after = &rest[i + 2..];
+        if let Some(inner_rest) = after.strip_prefix('{') {
+            if let Some(j) = inner_rest.find("}}") {
+                let inner = &inner_rest[..j];
+                if let Some(v) = resolve_expr(inner, params, env, branch) { out.push_str(&v); }
+                rest = &inner_rest[j + 2..];
+            } else {
+                out.push_str(&rest[i..]);
+                return out;
+            }
+        } else if let Some(j) = after.find('}') {
             let inner = &after[..j];
-            if let Some(v) = resolve_expr(inner, params, env, branch) { out.push_str(&v); }
-            rest = &after[j + 2..];
+            if let Some(v) = resolve_expr(inner, params, env, branch) {
+                out.push_str(&v);
+                rest = &after[j + 1..];
+            } else if is_platform_expr(inner) {
+                rest = &after[j + 1..];
+            } else {
+                out.push_str("${");
+                rest = after;
+            }
         } else {
             out.push_str(&rest[i..]);
             return out;
@@ -694,11 +824,18 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         } else { env.insert(k.clone(), v.clone()); }
     }
 
+    let build_branch = { let b = get_s("branch"); if b.is_empty() { get_s("default_branch") } else { b } };
+    // 暴露给 shell（含远端/SSH/Docker），让 `${branch#origin/}` 等 bash 字符串截断可直接用；不覆盖用户同名变量
+    if !build_branch.is_empty() {
+        env.entry("branch".into()).or_insert_with(|| build_branch.clone());
+        env.entry("BRANCH".into()).or_insert_with(|| build_branch.clone());
+    }
+
     let start_seq: i64 = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM build_log WHERE build_id = $1").bind(&build_id).fetch_one(&state.db).await.map(|r| db::col_i64(&r, "max_seq")).unwrap_or(0);
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: build_id.clone(), seq: Arc::new(AtomicI64::new(start_seq)), secrets: Arc::new(secrets),
         workdir: get_s("workdir"), local_workdir: get_s("workdir"), env, params: params.clone(),
-        branch: { let b = get_s("branch"); if b.is_empty() { get_s("default_branch") } else { b } },
+        branch: build_branch,
         cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
         step_name: String::new(),
     };
@@ -1099,7 +1236,14 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
                 let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
                 ctx.log("stdout", &format!("  - {} ({:.1} KiB)", f, size as f64 / 1024.0)).await;
             }
-            let (code, output) = crate::upload::upload_files(&ctx.state, &ctx.tenant_id, &sid, &files, step.remote_dir.as_deref()).await?;
+            if let Some(raw) = step.remote_dir.as_deref() {
+                let missing = undefined_platform_vars(raw, &ctx.params, &ctx.env, &ctx.branch);
+                if !missing.is_empty() {
+                    ctx.log("stderr", &format!("警告: 远端目录中的变量未定义，已展开为空: {}（请检查变量名拼写）", missing.join(", "))).await;
+                }
+            }
+            let remote_dir = step.remote_dir.as_deref().map(|v| ctx.substitute_plain(v));
+            let (code, output) = crate::upload::upload_files(&ctx.state, &ctx.tenant_id, &sid, &files, remote_dir.as_deref()).await?;
             for l in output.lines() { ctx.log("stdout", l).await; }
             ctx.log("stdout", &format!("上传结束: {}（exit={}）", if code == 0 { "成功" } else { "失败" }, code)).await;
             Ok(code as i32)
@@ -1624,6 +1768,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn undefined_platform_vars_reports_typos() {
+        let params = BTreeMap::new();
+        let env = BTreeMap::new();
+        assert_eq!(undefined_platform_vars("/a/${inputs.BRANC}/${inputs.BRANCH}/${HOME}", &params, &env, "main"), vec!["${inputs.BRANC}".to_string()]);
+    }
+
+    #[test]
     fn expand_expressions_inputs_env_secrets_and_branch() {
         let mut params = BTreeMap::new();
         params.insert("ENV".into(), "prod".to_string());
@@ -1637,6 +1788,18 @@ mod tests {
         );
         assert_eq!(out, "echo prod v1 bar s3cr3t main ");
         assert!(!out.contains("${{"));
+        let out = expand_expressions(
+            "echo ${inputs.ENV} ${env.FOO} ${secrets.TOKEN} ${inputs.BRANCH} ${branch} ${branch#origin/} ${productType} ${unknown.X}",
+            &params, &env, "origin/main",
+        );
+        assert_eq!(out, "echo prod bar s3cr3t origin/main origin/main main ${productType} ${unknown.X}");
+        let out = expand_expressions("echo ${inputs.BRANCH#origin/}", &params, &env, "v3.20.36");
+        assert_eq!(out, "echo v3.20.36");
+        let out = expand_expressions(
+            "echo ${inputs.BRANCH#origin/} ${inputs.BRANCH##*/} ${inputs.BRANCH%/*} ${inputs.BRANCH/ori/ORI} ${inputs.BRANCH:0:3}",
+            &params, &env, "origin/v3.20.36",
+        );
+        assert_eq!(out, "echo v3.20.36 v3.20.36 origin ORIgin/v3.20.36 ori");
     }
 
     #[test]

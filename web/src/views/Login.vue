@@ -5,6 +5,7 @@ import { useMessage } from 'naive-ui'
 import { ShieldCheck } from 'lucide-vue-next'
 import { api, errMsg } from '@/api'
 import { setSessionFromUser } from '@/store'
+import BrandLogo from '@/components/BrandLogo.vue'
 
 const router = useRouter()
 const message = useMessage()
@@ -32,10 +33,7 @@ async function submit() {
     <div class="login-card">
       <div class="login-brand">
         <span class="login-logo">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-            <path d="M4 12c2.5-4.5 6.2-6 10-4.2L20 5l-2.2 5.4c1.2 1.8 1 4.2-.8 5.8-2.8 2.5-8.5 2.4-13-4.2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-            <circle cx="14.5" cy="11.5" r="1.4" fill="currentColor" />
-          </svg>
+          <BrandLogo :size="24" />
         </span>
         <div>
           <h1 class="login-title">鲲流 <span class="login-en">KunAIFlow</span></h1>
@@ -119,13 +117,13 @@ html.kf-dark .login-card {
   width: 42px;
   height: 42px;
   border-radius: 11px;
-  background: var(--kf-primary);
-  color: #fff;
+  background: var(--kf-sider-logo-bg);
+  color: var(--kf-sider-logo-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  box-shadow: 0 6px 18px var(--kf-primary-soft);
+  box-shadow: var(--kf-shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 .login-title {
   margin: 0;

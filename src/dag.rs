@@ -86,7 +86,9 @@ enum Expr {
 
 pub fn normalize_condition(raw: &str) -> String {
     let t = raw.trim();
-    if let Some(inner) = t.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) { inner.trim().to_string() } else { t.to_string() }
+    if let Some(inner) = t.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) { inner.trim().to_string() }
+    else if let Some(inner) = t.strip_prefix("${").and_then(|s| s.strip_suffix('}')) { inner.trim().to_string() }
+    else { t.to_string() }
 }
 
 pub fn validate_condition(raw: &str) -> Result<(), String> { parse_condition(raw).map(|_| ()) }
@@ -303,6 +305,7 @@ mod tests {
         p.insert("ENV".into(), "prod".to_string());
         assert!(eval_condition("inputs.ENV == 'prod'", &p, "main", false).unwrap());
         assert!(eval_condition("${{ inputs.ENV != 'test' }}", &p, "main", false).unwrap());
+        assert!(eval_condition("${params.ENV == 'prod'}", &p, "main", false).unwrap());
         assert!(eval_condition("inputs.BRANCH == 'main'", &p, "main", false).unwrap());
         assert!(!eval_condition("inputs.ENV == 'test'", &p, "main", false).unwrap());
     }

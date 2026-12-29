@@ -64,6 +64,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE pipeline ADD COLUMN IF NOT EXISTS repo_workflow_path VARCHAR(255) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS resolved_steps_json TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE project ADD COLUMN IF NOT EXISTS git_cred_id VARCHAR(36) NOT NULL DEFAULT ''",
+        "ALTER TABLE project ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS pipeline_name_snap VARCHAR(255) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS project_name_snap VARCHAR(255) NOT NULL DEFAULT ''",
         "ALTER TABLE build ADD COLUMN IF NOT EXISTS target_kind_snap VARCHAR(16) NOT NULL DEFAULT ''",

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { api, errMsg } from '@/api'
+import { branchOptionsFrom } from '@/branch'
 
 type InputSpec = {
   key: string
@@ -44,7 +45,7 @@ const schemaInputs = ref<InputSpec[]>([])
 const schemaEnv = ref<Record<string, string>>({})
 const inputValues = ref<Record<string, string>>({})
 const loadingSchema = ref(false)
-const envExprHint = '${{ env.KEY }}'
+const envExprHint = '${env.KEY}'
 
 const envEntries = computed(() => Object.entries(schemaEnv.value || {}))
 function envDisplay(v: string) {
@@ -98,9 +99,9 @@ async function loadBranches() {
   loadingBranches.value = true
   try {
     const r = await api.get(`/projects/${props.projectId}/branches`)
-    const list: string[] = r.branches || []
-    if (list.length) {
-      runBranchOpts.value = list.map(b => ({ label: b, value: b }))
+    const opts = branchOptionsFrom(r)
+    if (opts.length) {
+      runBranchOpts.value = opts
     }
   } catch {
     /* fallback to manual input */
@@ -301,12 +302,12 @@ async function doRun() {
 <style scoped>
 .run-env-preview { width: 100%; }
 .run-env-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-.run-env-chip { font-size: 11px; background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 4px; padding: 1px 6px; color: #475569; }
+.run-env-chip { font-size: 11px; background: var(--kf-surface-soft); border: 1px solid var(--kf-border); border-radius: 4px; padding: 1px 6px; color: var(--kf-ink-2); }
 .run-inputs { width: 100%; }
 .run-input-row { margin-bottom: 10px; }
-.run-input-label { font-size: 12px; color: #334155; margin-bottom: 4px; display: flex; align-items: center; gap: 4px; }
-.run-input-key { font-size: 10px; color: #94a3b8; }
-.run-req { color: #ef4444; }
-.run-input-help { font-size: 11px; color: #94a3b8; margin-top: 3px; }
-.run-bool-val { font-size: 11px; color: #64748b; margin-left: 6px; }
+.run-input-label { font-size: 12px; color: var(--kf-ink-2); margin-bottom: 4px; display: flex; align-items: center; gap: 4px; }
+.run-input-key { font-size: 10px; color: var(--kf-muted); }
+.run-req { color: var(--kf-danger-ink); }
+.run-input-help { font-size: 11px; color: var(--kf-muted); margin-top: 3px; }
+.run-bool-val { font-size: 11px; color: var(--kf-muted); margin-left: 6px; }
 </style>
