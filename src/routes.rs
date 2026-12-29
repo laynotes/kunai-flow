@@ -7,7 +7,6 @@ use axum::{
     Json, Router,
 };
 use futures::Stream;
-use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -104,8 +103,6 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn healthz() -> Json<Value> { Json(json!({ "status": "ok" })) }
-
-fn audit_ok(auth: &Auth) -> String { auth.actor() }
 
 // ─────────────── 认证 / 租户 / 成员 ───────────────
 
@@ -694,7 +691,7 @@ async fn project_branches(State(s): State<Arc<AppState>>, auth: Auth, Path(id): 
 
 #[derive(Deserialize)]
 struct GitBranchesReq { repo_url: String, token: Option<String> }
-async fn git_remote_branches(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<GitBranchesReq>) -> ApiResult<Json<Value>> {
+async fn git_remote_branches(State(s): State<Arc<AppState>>, _auth: Auth, Json(req): Json<GitBranchesReq>) -> ApiResult<Json<Value>> {
     let _ = &s;
     let url = req.repo_url.trim().to_string();
     if url.is_empty() || url.starts_with('-') || url.len() > 512 { return Err(AppError::bad("请填写合法的仓库地址")); }
@@ -1594,8 +1591,8 @@ async fn spa_fallback(State(s): State<Arc<AppState>>, uri: axum::http::Uri) -> R
 // ─────────────── DAG Dry Run 预检 / 审批节点 / 仓库工作流文件 ───────────────
 
 #[derive(Deserialize)]
-struct DryRunReq { steps: Option<Value>, yaml: Option<String>, target: Option<String>, toolchain: Option<Value>, repo_url: Option<String> }
-async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<DryRunReq>) -> ApiResult<Json<Value>> {
+struct DryRunReq { steps: Option<Value>, yaml: Option<String>, target: Option<String>, toolchain: Option<Value> }
+async fn workflow_dry_run(State(s): State<Arc<AppState>>, _auth: Auth, Json(req): Json<DryRunReq>) -> ApiResult<Json<Value>> {
     let steps_val = if let Some(y) = req.yaml.as_deref().filter(|s| !s.trim().is_empty()) {
         crate::workflow::yaml_to_spec(y).map_err(AppError::bad)?.get("steps").cloned().unwrap_or(json!([]))
     } else { req.steps.unwrap_or(json!([])) };

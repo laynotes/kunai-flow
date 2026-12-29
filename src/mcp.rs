@@ -22,7 +22,6 @@ pub struct McpServerInfo {
     pub name: String,
     pub host: String,
     pub port: i64,
-    pub actions: Vec<(String, String)>, // (actionId, name)
 }
 
 impl McpClient {
@@ -116,12 +115,7 @@ impl McpClient {
             let name = s.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let host = s.get("host").or_else(|| s.get("ip")).and_then(|x| x.as_str()).unwrap_or("").to_string();
             let port = s.get("port").and_then(|x| x.as_i64()).unwrap_or(22);
-            let actions = s.get("actions").and_then(|a| a.as_array()).map(|list| list.iter().filter_map(|a| {
-                let aid = a.get("id")?.as_str()?.to_string();
-                let aname = a.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                Some((aid, aname))
-            }).collect()).unwrap_or_default();
-            Some(McpServerInfo { id, name, host, port, actions })
+            Some(McpServerInfo { id, name, host, port })
         }).collect())
     }
 

@@ -7,7 +7,6 @@ pub fn node_id(step: &Step, idx: usize) -> String {
 
 #[derive(Debug)]
 pub struct GraphInfo {
-    pub ids: Vec<String>,
     pub preds: Vec<Vec<usize>>,
     pub topo_order: Vec<usize>,
 }
@@ -68,7 +67,7 @@ pub fn validate_graph(steps: &[Step]) -> Result<GraphInfo, String> {
         let cycle_names: Vec<&str> = (0..steps.len()).filter(|i| !topo.contains(i)).map(|i| steps[i].name.as_str()).collect();
         return Err(format!("工作流存在环形依赖（闭环连线），涉及节点：{}", cycle_names.join("、 ")));
     }
-    Ok(GraphInfo { ids, preds, topo_order: topo })
+    Ok(GraphInfo { preds, topo_order: topo })
 }
 
 // ───────── 轻量条件表达式解析与求值（支持 params.X / branch / success() / failed() / always()，==, !=, &&, ||, !, 括号）─────────
@@ -93,7 +92,7 @@ pub fn normalize_condition(raw: &str) -> String {
 
 pub fn validate_condition(raw: &str) -> Result<(), String> { parse_condition(raw).map(|_| ()) }
 
-pub fn parse_condition(raw: &str) -> Result<Expr, String> {
+fn parse_condition(raw: &str) -> Result<Expr, String> {
     let s = normalize_condition(raw);
     if s.trim().is_empty() { return Ok(Expr::Bool(true)); }
     let tokens = tokenize(&s)?;
@@ -241,7 +240,7 @@ fn val_of(e: &Expr, params: &BTreeMap<String, String>, branch: &str, upstream_fa
 fn eval_ast(e: &Expr, params: &BTreeMap<String, String>, branch: &str, upstream_failed: bool) -> Result<bool, String> {
     match e {
         Expr::Bool(b) => Ok(*b),
-        Expr::Var(n) => Ok(val_of(e, params, branch, upstream_failed) == "true"),
+        Expr::Var(_) => Ok(val_of(e, params, branch, upstream_failed) == "true"),
         Expr::Call(c) => Ok(match c.as_str() { "success" => !upstream_failed, "failed" => upstream_failed, _ => true }),
         Expr::Not(x) => Ok(!eval_ast(x, params, branch, upstream_failed)?),
         Expr::And(a, b) => Ok(eval_ast(a, params, branch, upstream_failed)? && eval_ast(b, params, branch, upstream_failed)?),

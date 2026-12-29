@@ -4,8 +4,6 @@ use tokio::process::Command;
 use crate::{crypto, db, state::AppState};
 
 pub struct ServerConn {
-    pub id: String,
-    pub name: String,
     pub host: String,
     pub port: i64,
     pub username: String,
@@ -14,14 +12,14 @@ pub struct ServerConn {
 }
 
 pub async fn load_server(state: &Arc<AppState>, tenant_id: &str, id: &str) -> Result<ServerConn, String> {
-    let row = sqlx::query("SELECT name, protocol, host, port, username, password_ciphertext, remote_dir FROM server WHERE id = $1 AND tenant_id = $2")
+    let row = sqlx::query("SELECT protocol, host, port, username, password_ciphertext, remote_dir FROM server WHERE id = $1 AND tenant_id = $2")
         .bind(id).bind(tenant_id).fetch_optional(&state.db).await.map_err(|e| e.to_string())?
         .ok_or_else(|| "服务器不存在或不属于当前团队".to_string())?;
     let protocol = db::col_str(&row, "protocol");
     if protocol != "sftp" && protocol != "ssh" { return Err(format!("服务器协议 {protocol} 不支持 SSH 执行")); }
     let password = crypto::open(&state.key, &db::col_str(&row, "password_ciphertext")).map_err(|_| "服务器密码解密失败".to_string())?;
     Ok(ServerConn {
-        id: id.to_string(), name: db::col_str(&row, "name"), host: db::col_str(&row, "host"),
+        host: db::col_str(&row, "host"),
         port: db::col_i64(&row, "port"), username: db::col_str(&row, "username"), password,
         remote_dir: db::col_str(&row, "remote_dir"),
     })

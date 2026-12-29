@@ -777,26 +777,6 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
     if errs.is_empty() { Ok(()) } else { Err(errs.join("；")) }
 }
 
-pub fn build_waves(steps: &[Step], start_index: usize) -> Vec<Vec<(usize, Step)>> {
-    let mut waves: Vec<Vec<(usize, Step)>> = Vec::new();
-    let mut i = start_index.min(steps.len());
-    while i < steps.len() {
-        let g = steps[i].group.clone().unwrap_or_default();
-        if g.trim().is_empty() {
-            waves.push(vec![(i, steps[i].clone())]);
-            i += 1;
-        } else {
-            let mut wave = Vec::new();
-            while i < steps.len() && steps[i].group.clone().unwrap_or_default() == g {
-                wave.push((i, steps[i].clone()));
-                i += 1;
-            }
-            waves.push(wave);
-        }
-    }
-    waves
-}
-
 pub fn spawn_build(state: Arc<AppState>, build_id: String) {
     tokio::spawn(async move {
         if let Err(e) = run_build(state.clone(), build_id.clone()).await {
@@ -1230,8 +1210,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
                 let mut ctx = ctx.clone();
                 ctx.step_name = pipeline_steps[i].name.clone();
                 let stp = pipeline_steps[i].clone();
-                let br = get_s("branch");
-                async move { (i, run_with_policy(&ctx, &stp, i, &br).await) }
+                async move { (i, run_with_policy(&ctx, &stp, i).await) }
             })).await;
 
             for (i, (st, dur, code, err_msg)) in outcomes {
@@ -1345,7 +1324,7 @@ async fn persist_steps_state(state: &AppState, build_id: &str, sm: &BTreeMap<usi
     let _ = sqlx::query("UPDATE build SET steps_state = $1 WHERE id = $2").bind(serde_json::to_string(&arr).unwrap_or_default()).bind(build_id).execute(&state.db).await;
 }
 
-async fn run_with_policy(ctx: &BCtx, step: &Step, idx: usize, branch: &str) -> (String, i64, i64, String) {
+async fn run_with_policy(ctx: &BCtx, step: &Step, idx: usize) -> (String, i64, i64, String) {
     let t0 = Instant::now();
     if step.kind == "approval" {
         let approvers = step.approvers.clone().unwrap_or_default();
@@ -1943,7 +1922,7 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
 
     sqlx::query("UPDATE deployment SET status = $1, error = NULL WHERE id = $2").bind("running").bind(&dep_id).execute(&state.db).await.ok();
 
-    let mut ctx = BCtx {
+    let ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
         secret_keys: Arc::new(Default::default()),
         workdir: workdir.clone(), local_workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),

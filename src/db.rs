@@ -3,7 +3,6 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::Row;
 
 use crate::crypto;
-use crate::error::ApiResult;
 
 pub fn now_ts() -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()

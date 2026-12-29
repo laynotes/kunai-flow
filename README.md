@@ -1,156 +1,178 @@
 # KunAIFlow（鲲流）
 
-> AI + 自动化打包 + 发布 + 测试 + 监控一体化平台
+> 轻量一体化 CI/CD、跨平台探针执行与 AI 测试交付平台
 
-创建日期：2026-12-27 · 状态：产品设想 / MVP 范围已定，尚未开工
-
----
-
-## 1. 定位与家族关系
-
-KunAIFlow 属于 Kun 系列，与 [KunAIProxy](../KunAIProxy) 天然互通：
-
-- **KunAIProxy** = AI 流量入口（网关、模型与插件管理、日志与计费）
-- **KunAIFlow** = AI 交付流水线（构建、测试、发布、监控）
-
-KunAIFlow 可直接调用 KunAIProxy 获取模型能力，用于 AI 测试用例生成、失败归因与修复建议。
-
-**命名与占用核查（2026-12-27）**：
-
-| 渠道 | 结果 |
-|---|---|
-| GitHub 仓库 / 组织名 | `kunai-flow`、`kunaiflow` 均未占用；`kunai` 已占用 |
-| crates.io | `kunai-flow`、`kunaiflow` 不存在 |
-| npm / PyPI / Docker Hub | 未占用 |
-| 域名 | `kunai-flow.com`、`kunaiflow.com`、`kunai-flow.io`、`kunaiflow.io` 注册局 whois 均显示未注册 |
-| `.dev` 域名 / 商标 | 未核实 |
-
-工程命名建议：`kunai-flow`（组织/CLI）、`kunai-flow` crate、`KUNAIFLOW_*` 环境变量、`~/.kunai-flow/`。
+KunAIFlow 属于 Kun 系列：
+- **KunAIProxy**：AI 流量入口（网关、模型管理、日志与计费），为 KunAIFlow 提供测试生成等模型能力。
+- **KunTerminal**：提供 MCP 远端执行与 SSH 通道能力。
+- **KunAIFlow**：聚焦构建、编排、跨平台探针执行、发布、测试与审计。
 
 ---
 
-## 2. 核心判断
+## 核心能力
 
-**不兼容 Jenkins / Jenkinsfile / Groovy。** Jenkins 真正需要的能力是：流水线定义、触发、执行器、日志与构建历史、凭据、制品。自研轻量调度器即可，不必迁就 Jenkins 的插件生态与节点协议。
-
-AI 的定位是**生成可复现的测试资产 + 失败归因**，不是每次构建临时让模型"猜怎么测"。AI 产出必须落库为确定性用例文件，人可审、可复跑。
-
-默认技术栈（可换）：Go 单二进制控制面 + 独立 Runner 容器 + React Web + PostgreSQL + 本地/对象存储存日志与制品。
+- **可视化 DAG 与 YAML 双向编排**
+  - 画布编辑器（Vue Flow）支持多 Job、`needs` 依赖分层、`matrix` 矩阵展开、条件表达式与 YAML 双向同步
+  - 支持串行/并行步骤类型：`shell`、`upload`、`deploy`、`remote_action`、`ai_api_test`、`run_tests`、`api_test`、`health_check`、`ui_test`、`approval`
+  - 支持手动参数触发、Cron 定时调度、Git Webhook（HMAC-SHA256 / GitLab Token）以及人工审批门禁
+- **变量表达式与参数传递**
+  - 统一支持 `${inputs.KEY}`、`${params.KEY}`、`${env.KEY}`、`${secrets.KEY}`、`${vars.KEY}`、`${branch}`（兼容旧写法 `${{ ... }}`）
+  - 支持 bash 风格前缀/后缀截断、替换与子串切片（如 `${inputs.BRANCH#origin/}`、`${inputs.BRANCH##*/}`、`${inputs.BRANCH/old/new}`、`${inputs.BRANCH:0:3}`）
+- **多执行目标**
+  - 本机 Executor、Docker Executor、SSH 远端执行、SFTP/FTP 上传（远端目录不存在时自动逐级创建）
+  - `KunTerminal MCP` 远端动作（`remote_action`）
+  - 独立跨平台反向探针 **`kunai-agent`**（WebSocket 出站长连接，无需开放入站端口或 SSH 账号）
+- **多版本工具链管理**
+  - 支持 Java、Node、Maven、Rust、Go 多版本自动探测与自定义路径管理
+  - 可按流水线或分支指定版本，运行前做 preflight 校验并注入 `PATH` / `JAVA_HOME`
+- **构建观测与日志体验**
+  - SSE 实时日志流推送、构建详情抽屉拆分 **「执行状态」 / 「执行日志」** 双 Tab
+  - 日志按准备阶段 → 各步骤节点 → 收尾阶段以竖向时间线展示（默认仅展开首节点），支持关键字搜索自动展开、展开/折叠全部与一键复制
+  - 每次执行自动打印脱敏后的 `[上下文]`（触发参数 / 环境变量）与 `[执行命令]`
+  - 支持取消构建、全部重跑、从失败步骤重跑、制品 SHA-256 归档与鉴权下载
+- **AI 测试与发布回滚**
+  - OpenAPI 自动生成确定性 API 用例并落库（可审、可复跑），支持 Playwright UI 测试与健康探测
+  - 支持多环境部署与一键回滚
+- **安全与协作**
+  - 多租户隔离、RBAC（`admin` / `member` / `viewer`）、AES-256-GCM 凭据加密（只写不回显、日志自动脱敏）
+  - 全量操作审计落库、CSV 导出与 Webhook 告警通知
 
 ---
 
-## 3. 架构
+## 架构与目录结构
 
+```text
+Git / Webhook / Cron / Manual
+          │
+          ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │       kunai-flow (Rust axum + PostgreSQL + Vue 3)        │
+  │  API / DAG 调度 / SSE 日志 / 制品归档 / 审批 / 审计      │
+  └──┬──────────┬──────────┬──────────┬──────────────────────┘
+     │          │          │          │  WebSocket (反向出站)
+     ▼          ▼          ▼          ▼
+   本机      Docker     SSH/SFTP   kunai-agent (Linux/Win/macOS)
+                        /FTP/MCP   ├── Shell / 工具链多版本切换
+                                   └── 受控插件 (JSON-RPC / 脚本)
 ```
-Git/Webhook ──▶ Control Plane (API / 调度 / 状态机 / SSE 日志)
-                      │  下发任务              ▲ 上报日志、状态、测试结果
-                      ▼                        │
-                   Runner (Docker 隔离执行 shell 步骤)
-                      │
-        ┌─────────────┼──────────────┬──────────────┐
-     构建打包      AI 生成/执行测试    部署脚本      健康探测 + 指标接入
-     产物入库       (OpenAPI→API用例)  (测试环境)    (状态写回)
-```
 
-- **控制面单进程**：任务编排、构建状态机、Webhook 签名校验、实时日志推送。
-- **Runner 独立**：可跑在开发机或 CI 机，拉任务、容器隔离执行、只回传结果，不持有凭据明文。
-- **AI 层**：接 LLM 网关 + Playwright / HTTP 执行器；生成物落库为可复现用例。
-
----
-
-## 4. 数据模型（核心表）
-
-| 表 | 关键字段 |
+| 路径 | 说明 |
 |---|---|
-| `project` | id, name, repo_url, default_branch |
-| `pipeline` | id, project_id, trigger(webhook/manual), steps_json, env_id |
-| `credential` | id, project_id, type, **加密密文**（只写不回显） |
-| `build` | id, pipeline_id, commit_sha, status, trigger_by, started/finished_at |
-| `build_log` | build_id, seq, ts, stream(stdout/stderr), line |
-| `artifact` | id, build_id, name, path, size, sha256 |
-| `test_run` / `test_result` | kind(api/ui), status, duration_ms, error, ai_generated, evidence_path |
-| `environment` | id, project_id, name, type(test/staging/prod), config_json |
-| `deployment` | id, build_id, environment_id, status, rollback_of |
-| `metric` | ts, service, name, value, labels（或直连 Prometheus） |
+| `src/` | 服务端控制面（Rust `axum` + `sqlx` PostgreSQL + `tokio`） |
+| `web/` | 前端控制台（Vue 3 + TypeScript + Vite + Naive UI + Vue Flow + Monaco） |
+| `crates/kunai-agent-proto/` | 服务端与探针共享协议定义（消息体、安全模式、工具链与插件描述） |
+| `crates/kunai-agent/` | 轻量独立跨平台探针可执行程序（`start` / `probe` / `init-plugin`） |
+| `scripts/build-agent.sh` | 本地交叉编译五平台探针脚本（需 `zig` + `cargo-zigbuild`） |
+| `.github/workflows/release.yml` | GitHub Actions 原生多平台构建与 Release 发布工作流 |
 
 ---
 
-## 5. MVP 最小闭环（P0）
+## 快速开始
 
-唯一一条端到端链路：
+### 方式一：下载预编译 Release（推荐）
 
-**Git push → Webhook → 拉代码 → 构建打包 → AI 按 OpenAPI 生成并执行 API 测试 → 部署到测试环境 → 健康检查 → UI 看实时日志 / 测试报告 / 部署状态，失败一键回滚**
+前往 [GitHub Releases](https://github.com/laynotes/kunai-flow/releases) 下载对应平台产物：
+- 服务端：`kunai-flow-<tag>-<platform>.tar.gz`（Windows 为 `.zip`），解压后自带可执行文件与 `web/dist/`
+- 探针：`kunai-agent-<platform>`（Windows 为 `.exe`），单文件即可运行
 
-约束：单 Runner、单环境、步骤串行、日志同步流。
-
-### MVP 明确不做
-
-Jenkinsfile/Groovy 兼容 · K8s Operator · 多租户 RBAC · 分布式弹性 Agent · AI 自动生成并自愈 UI 用例 · 灰度/金丝雀 · 自建监控栈（先接 Prometheus）· 制品仓库（先存文件 + sha256）
-
----
-
-## 6. 分阶段路线图
-
-| 阶段 | 内容 |
-|---|---|
-| **P0 MVP** | 上述单链路；流水线 CRUD、手动/Webhook 触发、构建历史与日志、制品、API 测试、部署 + 回滚、健康探测 |
-| **P1** | 参数化构建、凭据与环境变量管理、失败重跑、**UI 自动化**（Playwright 脚本 + 截图/录屏证据）、告警推送（Webhook/邮件） |
-| **P2** | 多环境发布策略（蓝绿/灰度）、监控指标面板与告警规则、**AI 失败归因**（日志聚类 + 根因/修复建议） |
-| **P3** | 需求 → 测试用例 → 修复建议闭环、多 Runner 并发、审计与权限体系 |
-
----
-
-## 7. 必须守住的边界
-
-- **安全**：Webhook 签名校验、凭据加密且绝不回显、Runner 容器隔离；不把宿主机 Docker socket 暴露给不可信构建。
-- **AI 不可信**：生成物先落库为可复现用例，不因 AI 判断自动发布；AI 只提建议，不直接改生产。
-- **监控别重造**：MVP 只做部署后健康探测 + 已有 Prometheus/Grafana 接入视图。
-
----
-
-## 8. 下一步
-
-1. 将 P0 细化为可执行规格：API 列表、步骤 DSL、状态机、数据库 DDL、Runner 协议。
-2. 起 P0 骨架代码，跑通第一条链路（新目录，不改动 KunAIProxy）。
-
----
-
-## 9. 一期 + 二期实现说明（当前进度）
-
-技术栈：**Vue 3 + TS + Naive UI**（`web/`） + **Rust axum**（`src/`） + **PostgreSQL**（`sqlx` 原生 PgPool）。独立进程运行，不改动 KunAIProxy / KunTerminal 本地 GUI。
-
-已实现并验证：
-- 登录、角色 RBAC（admin / member / viewer）、多租户隔离与切换、成员管理、全量审计落库与 CSV 导出
-- 项目与流水线 CRUD（串行步骤 DSL：shell / deploy / remote_action / ai_api_test / run_tests / health_check / ui_test）
-- 本机 Executor（子进程流式日志 + SSE 实时推送）、Docker Executor（无 docker 时明确失败）、MCP Executor（stdio JSON-RPC 客户端，未接入时明确报错不伪造结果）
-- 环境插件 preflight：JDK 8/11/17/21、Node 22/24、Maven 3.9（兼容 3.8），版本不符直接拦截
-- 参数化构建、手动/Webhook（HMAC-SHA256 / GitLab Token 校验）触发、取消、全部重跑 / 从失败步骤重跑
-- AI OpenAPI 用例生成（调 KunAIProxy，结果落库可审可复跑）+ 确定性 HTTP 执行器 + Playwright UI 测试入口
-- 制品归档 sha256 与鉴权下载、AES-256-GCM 凭据加密（只写不回显、日志自动脱敏）、审批门禁、一键回滚、Webhook 告警投递
-
-### 启动
+准备好 PostgreSQL 后启动服务端：
 
 ```bash
-# 1. 构建前端（Rust 后端会从 web/dist 直接托管页面）
-cd web && npm install && npm run build && cd ..
-
-# 2. 编译并启动后端（默认 http://127.0.0.1:8090）
-cargo build
-./target/debug/kunai-flow
+export DATABASE_URL='postgres://postgres:密码@127.0.0.1:5432/kunaiflow'
+export KUNAIFLOW_ADDR='0.0.0.0:8090'
+export KUNAIFLOW_WEB_DIR='./web/dist'
+./kunai-flow
 ```
 
-默认账号：`admin` / `kunaiflow123`（首次启动种子，可用环境变量 `KUNAIFLOW_ADMIN_PASSWORD` 覆盖，登录后可修改密码）。
+### 方式二：从源码编译运行
 
-### 环境变量（数据库、MCP 后续接入时改这里即可）
+前置依赖：Node.js 22+、Rust stable、PostgreSQL。
+
+```bash
+# 1. 构建前端（后端默认托管 web/dist）
+cd web && npm ci && npm run build && cd ..
+
+# 2. 编译服务端（与探针）
+cargo build --release -p kunai-flow -p kunai-agent
+
+# 3. 启动控制面（默认监听 http://127.0.0.1:8090）
+DATABASE_URL='postgres://postgres:密码@127.0.0.1:5432/kunaiflow' ./target/release/kunai-flow
+```
+
+默认管理员账号：`admin` / `kunaiflow123`（首次启动自动播种，可通过环境变量 `KUNAIFLOW_ADMIN_PASSWORD` 覆盖，登录后可修改密码）。
+
+---
+
+## 环境变量说明
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `DATABASE_URL` | `postgres://postgres@127.0.0.1:5432/kunaiflow` | PostgreSQL 连接串；走 SSH/KunTerminal 隧道时填 `postgres://kun:密码@127.0.0.1:5432/kunaiflow` |
-| `KUNAIFLOW_DATA_DIR` | `~/.kunai-flow` | 本地库文件、加密密钥、工作区、制品与证据目录 |
-| `KUNAIFLOW_ADDR` | `127.0.0.1:8090` | 监听地址 |
-| `KUNTERMINAL_MCP_BIN` | `/Applications/KunTerminal.app/Contents/MacOS/KunTerminal` | MCP stdio 程序路径；设为空/不存在路径时远端任务明确报错，不连接本机桌面端 |
-| `KUNTERMINAL_MCP_ARGS` | `["--mcp-stdio"]` | JSON 数组格式参数 |
+| `DATABASE_URL` | `postgres://postgres@127.0.0.1:5432/kunaiflow` | PostgreSQL 连接串 |
+| `KUNAIFLOW_ADDR` | `127.0.0.1:8090` | HTTP / WebSocket 监听地址 |
+| `KUNAIFLOW_DATA_DIR` | `~/.kunai-flow` | 加密密钥、构建工作区、制品与测试证据目录 |
+| `KUNAIFLOW_WEB_DIR` | `web/dist` | 前端静态资源目录 |
+| `KUNAIFLOW_PUBLIC_URL` | 空 | 控制面外部访问地址（用于生成探针接入命令等） |
+| `KUNAIFLOW_MAX_CONCURRENT_BUILDS` | `4` | 最大并发构建数 |
+| `KUNAIFLOW_ADMIN_PASSWORD` | `kunaiflow123` | 首次启动初始化 `admin` 账号密码 |
 | `KUNAIPROXY_URL` | `http://127.0.0.1:18888` | KunAIProxy 网关地址 |
-| `KUNAIPROXY_API_KEY` | 空 | 虚拟 API Key（支持写 `cred:<凭据ID>` 引用库内加密凭据） |
-| `KUNAIPROXY_MODEL` | 空 | 模型名；留空自动取 `/v1/models` 第一个模型 |
-| `KUNAIFLOW_MAX_CONCURRENT_BUILDS` | `4` | 并发构建上限 |
+| `KUNAIPROXY_API_KEY` | 空 | 模型网关 API Key（支持 `cred:<凭据ID>` 引用库内加密凭据） |
+| `KUNAIPROXY_MODEL` | 空 | 模型名称（留空自动取 `/v1/models` 首个模型） |
+| `KUNTERMINAL_MCP_BIN` | macOS 默认桌面路径 / `KunTerminal` | MCP stdio 程序路径（不存在时远端任务明确报错） |
+| `KUNTERMINAL_MCP_ARGS` | `["--mcp-stdio"]` | JSON 数组格式启动参数 |
+
+---
+
+## 跨平台探针（`kunai-agent`）与插件机制
+
+适用于无 SSH 账号、内网隔离机或 Windows 构建机：由目标机主动发起 WebSocket 出站长连接至控制面 `/api/agent/ws`。
+
+### 常用命令
+
+```bash
+# 首次接入并启动（在「服务器与探针 → 探针节点」生成接入 Token）
+./kunai-agent start \
+  --server http://192.168.1.10:8090 \
+  --enroll-token <ENROLL_TOKEN> \
+  --name build-mac-01 \
+  --labels macos,arm64 \
+  --security-mode full
+
+# 查看本机探测到的系统信息、Shell、多版本工具链与已加载插件（JSON）
+./kunai-agent probe --plugins-dir ./plugins
+
+# 一键生成受控插件骨架（含 plugin.json 与入口脚本 SHA-256）
+./kunai-agent init-plugin my-deploy --dir ./plugins
+```
+
+### 安全模式与插件校验
+
+- `full`：允许执行 Shell 命令与受控插件动作。
+- `plugin_only`：**由目标机本地 `agent.toml` 锁定**，彻底拒绝任意 Shell 执行，仅允许调用本地插件目录中的白名单动作。
+- 开启 `--verify-plugin-sha256` 后，启动与重探时强校验插件入口脚本 SHA-256，防止本地脚本被篡改。
+- 插件同时支持 stdio JSON-RPC 2.0 与普通脚本（通过 `KF_ACTION`、`KF_PARAM_*` 环境变量传参）。
+
+### 本地五平台探针交叉编译
+
+安装 `zig` 与 `cargo-zigbuild` 后可直接运行：
+
+```bash
+./scripts/build-agent.sh
+```
+
+产物输出至 `dist/agent/` 并自动生成 `SHA256SUMS.txt`。
+
+---
+
+## 多平台打包与发布（GitHub Actions）
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 采用**原生编译**（不使用交叉编译），在推送 `v*` 标签时自动构建并发布 GitHub Release（也支持 `workflow_dispatch` 手动触发）：
+
+| 平台 | Runner | 服务端产物 | 探针产物 |
+|---|---|---|---|
+| `linux-amd64` | `ubuntu-22.04` | `kunai-flow-<tag>-linux-amd64.tar.gz` | `kunai-agent-linux-amd64` |
+| `linux-arm64` | `ubuntu-22.04-arm` | `kunai-flow-<tag>-linux-arm64.tar.gz` | `kunai-agent-linux-arm64` |
+| `windows-amd64` | `windows-latest` | `kunai-flow-<tag>-windows-amd64.zip` | `kunai-agent-windows-amd64.exe` |
+| `darwin-arm64` | `macos-latest` | `kunai-flow-<tag>-darwin-arm64.tar.gz` | `kunai-agent-darwin-arm64` |
+| `darwin-amd64` | `macos-15-intel` | `kunai-flow-<tag>-darwin-amd64.tar.gz` | `kunai-agent-darwin-amd64` |
+
+所有平台构建完成后会自动汇总生成 `SHA256SUMS.txt` 并上传至对应 Tag 的 Release 页面。

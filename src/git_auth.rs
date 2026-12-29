@@ -1,12 +1,10 @@
 use std::{collections::BTreeMap, path::PathBuf};
-use tokio::process::Command;
 
 use crate::{db, engine, state::AppState};
 
 pub struct GitAskPass {
     pub dir: PathBuf,
     pub env: BTreeMap<String, String>,
-    pub secret: String,
 }
 
 impl Drop for GitAskPass {
@@ -40,7 +38,7 @@ pub fn make_askpass(token: &str) -> Result<GitAskPass, String> {
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     env.insert("KF_GIT_USER".into(), username_for_token(token));
     env.insert("KF_GIT_TOKEN".into(), token.to_string());
-    Ok(GitAskPass { dir, env, secret: token.to_string() })
+    Ok(GitAskPass { dir, env })
 }
 
 pub fn plain_git_env() -> BTreeMap<String, String> {

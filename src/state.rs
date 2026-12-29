@@ -15,11 +15,3 @@ pub struct AppState {
     pub sem: Semaphore,
     pub agents: Arc<crate::agent::AgentHub>,
 }
-
-impl AppState {
-    pub fn is_cancelled(&self, build_id: &str) -> bool {
-        self.cancel.try_lock().ok()
-            .and_then(|m| m.get(build_id).map(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
-            .unwrap_or(false)
-    }
-}
