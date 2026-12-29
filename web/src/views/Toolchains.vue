@@ -13,6 +13,7 @@ const message = useMessage()
 const dialog = useDialog()
 const activeTab = ref('java')
 const loading = ref(false)
+const metaLoaded = ref(false)
 const installs = ref<any[]>([])
 const customTypes = ref<any[]>([])
 const creds = ref<any[]>([])
@@ -92,17 +93,24 @@ let autoSelected = false
 async function load() {
   loading.value = true
   try {
-    const [t, ct, c, p, sv] = await Promise.all([api.get('/targets'), api.get('/toolchain-types'), api.get('/credentials'), api.get('/projects'), api.get('/servers')])
-    installs.value = t.local_toolchains || []
+    // Fast metadata loads immediately so SSH servers appear without waiting on slow /targets probe
+    const [ct, c, p, sv] = await Promise.all([
+      api.get('/toolchain-types').catch(() => []),
+      api.get('/credentials').catch(() => []),
+      api.get('/projects').catch(() => []),
+      api.get('/servers').catch(() => [])
+    ])
     customTypes.value = ct || []
-    creds.value = c; projects.value = p; servers.value = sv || []
-    // 服务器探测结果按需获取：清空缓存，等用户点对应服务器时再探测
+    creds.value = c || []; projects.value = p || []; servers.value = sv || []
+    metaLoaded.value = true
     serverInstalls.value = {}
     serverProbeError.value = {}
     if (selectedTarget.value !== 'local' && !sshServers.value.some((s: any) => s.id === selectedTarget.value)) selectedTarget.value = 'local'
+    if (selectedServer.value) probeServer(selectedServer.value)
+
+    const t = await api.get('/targets')
+    installs.value = t.local_toolchains || []
     if (!autoSelected) { autoSelected = true; autoPickDefaults() }
-    // 当前正停留在某台服务器上时，重新加载后按需重新探测它（不影响未选中的服务器）
-    if (selectedServer.value) await probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) } finally { loading.value = false }
 }
 async function refreshProbe() { await load() }
@@ -210,7 +218,7 @@ onMounted(load)
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">环境插件</h1><div class="kf-sub">本机工具链多版本 · 自定义插件类型与目录 · 按语言环境生成流水线</div></div>
+      <div><h1 class="kf-title">环境插件</h1></div>
       <div class="kf-flex">
         <n-button size="small" :loading="loading" @click="refreshProbe">刷新探测</n-button>
         <n-button size="small" type="primary" @click="createWithStack(stackPresets[activeTab])">按当前环境新建流水线</n-button>
@@ -224,7 +232,7 @@ onMounted(load)
           <div class="env-item" :class="{ active: selectedTarget === 'local' }" @click="selectLocal">
             <span class="dot ok"></span>
             <span class="env-name">本机</span>
-            <span class="mini">{{ installs.length }} 个版本</span>
+            <span class="mini kf-num">{{ installs.length }} 个版本</span>
           </div>
           <div class="env-group">服务器</div>
           <div v-for="srv in sshServers" :key="srv.id" class="env-item" :class="{ active: selectedTarget === srv.id }" @click="selectServer(srv)">
@@ -232,13 +240,13 @@ onMounted(load)
             <span class="env-name">{{ srv.name }}</span>
             <span class="mini">{{ srv.protocol.toUpperCase() }}</span>
           </div>
-          <div v-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH 服务器</div>
+          <div v-if="!metaLoaded" class="kf-muted" style="padding:8px 10px;font-size:12px">加载中…</div>
+          <div v-else-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH 服务器</div>
         </div>
       </aside>
       <section class="env-detail">
         <n-card v-if="selectedTarget === 'local'" size="small" style="margin-bottom:14px">
           <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
-          <template #header-extra><n-button size="tiny" text type="primary" @click="refreshProbe">重新探测</n-button></template>
           <div class="tc-grid">
             <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
               <div class="tc-label">
@@ -270,7 +278,7 @@ onMounted(load)
           <template #header><div class="kf-flex"><b>{{ selectedServer.name }}</b><span class="kf-muted kf-mono">{{ selectedServer.host }}:{{ selectedServer.port }}</span></div></template>
           <template #header-extra><n-button size="tiny" text type="primary" :loading="serverProbeLoading[selectedServer.id]" @click="probeServer(selectedServer)">重新探测</n-button></template>
           <div v-if="serverProbeLoading[selectedServer.id] && !serverInstalls[selectedServer.id]" class="kf-muted">探测中…</div>
-          <div v-else-if="serverProbeError[selectedServer.id]" class="kf-muted" style="color:#dc2626">{{ serverProbeError[selectedServer.id] }}</div>
+          <div v-else-if="serverProbeError[selectedServer.id]" class="kf-muted" style="color:var(--kf-danger-ink)">{{ serverProbeError[selectedServer.id] }}</div>
           <div v-else class="tc-grid">
             <div v-for="t in allToolMeta" :key="t.key" class="tc-row">
               <div class="tc-label"><b>{{ t.label }}</b><span class="kf-muted">{{ t.key }}</span></div>
@@ -356,7 +364,7 @@ onMounted(load)
               </n-card>
             </n-gi>
           </n-grid>
-          <n-card size="small" style="margin-top:16px;background:#f8fafc">
+          <n-card size="small" embedded style="margin-top:14px">
             <div>
               <b>生成的流水线默认参数</b>
               <div class="kf-muted" style="margin-top:4px">构建命令：<code class="kf-mono">{{ s.buildCmd }}</code> · 制品路径：<code class="kf-mono">{{ s.artifacts }}</code></div>
@@ -419,28 +427,28 @@ onMounted(load)
 
 <style scoped>
 .tc-grid { display: flex; flex-direction: column; }
-.tc-row { display: grid; grid-template-columns: 150px 1fr auto; gap: 10px; align-items: flex-start; padding: 9px 0; border-bottom: 1px dashed #eef2f7; }
+.tc-row { display: grid; grid-template-columns: 150px 1fr auto; gap: 10px; align-items: flex-start; padding: 9px 0; border-bottom: 1px dashed var(--kf-border); }
 .tc-row:last-child { border-bottom: none; }
-.tc-label { display: flex; flex-direction: column; gap: 2px; }
+.tc-label { display: flex; flex-direction: column; gap: 2px; color: var(--kf-ink); }
 .tc-label .kf-muted { font-size: 11px; }
 .tc-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .tc-item { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.tc-path { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.tc-path { font-size: 11px; color: var(--kf-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .tc-add-form { display: flex; gap: 6px; align-items: center; }
-.srv-block { padding: 8px 0; border-top: 1px dashed #eef2f7; }
+.srv-block { padding: 8px 0; border-top: 1px dashed var(--kf-border); }
 .srv-block:first-of-type { border-top: none; }
 .env-layout { display: flex; gap: 14px; align-items: stretch; }
-.env-side { width: 220px; flex: 0 0 220px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; min-height: 360px; }
-.env-side-hd { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 2px; }
+.env-side { width: 220px; flex: 0 0 220px; background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: var(--kf-radius); overflow: hidden; display: flex; flex-direction: column; min-height: 360px; box-shadow: var(--kf-shadow-sm); }
+.env-side-hd { padding: 10px 12px; border-bottom: 1px solid var(--kf-border); display: flex; flex-direction: column; gap: 2px; color: var(--kf-ink); }
 .env-side-list { padding: 8px; flex: 1; overflow: auto; }
-.env-item { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 7px; cursor: pointer; font-size: 13px; }
-.env-item:hover { background: #f1f5f9; }
-.env-item.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+.env-item { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: var(--kf-radius-sm); cursor: pointer; font-size: 13px; color: var(--kf-ink-2); transition: background-color .12s, color .12s; }
+.env-item:hover { background: var(--kf-surface-soft); color: var(--kf-ink); }
+.env-item.active { background: var(--kf-primary-soft); color: var(--kf-primary); font-weight: 600; }
 .env-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.env-group { font-size: 11px; color: #64748b; padding: 8px 9px 4px; }
-.mini { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #f1f5f9; color: #64748b; font-weight: 500; }
-.dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #cbd5e1; }
-.dot.ok { background: #16a34a; } .dot.bad { background: #dc2626; } .dot.wait { background: #f59e0b; }
+.env-group { font-size: 11px; color: var(--kf-muted); padding: 8px 9px 4px; }
+.mini { font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--kf-surface-soft); color: var(--kf-muted); font-weight: 500; border: 1px solid var(--kf-border); }
+.dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--kf-border-strong); }
+.dot.ok { background: #16a34a; } .dot.bad { background: #ef4444; } .dot.wait { background: #f59e0b; }
 .env-detail { flex: 1; min-width: 0; }
 @media (max-width: 1000px) { .env-layout { flex-direction: column; } .env-side { width: 100%; flex-basis: auto; } }
 </style>

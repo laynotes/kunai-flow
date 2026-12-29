@@ -1,10 +1,45 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
-import type { MenuOption } from 'naive-ui'
+import type { DropdownOption, MenuOption } from 'naive-ui'
+import {
+  LayoutDashboard,
+  FolderKanban,
+  Hammer,
+  Rocket,
+  FlaskConical,
+  Clock,
+  Server,
+  Blocks,
+  Users,
+  ShieldCheck,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Sun,
+  Moon,
+  Palette,
+  AlertCircle,
+  KeyRound,
+  LogOut,
+  SlidersHorizontal,
+  ChevronDown,
+  Check,
+  UserRound
+} from 'lucide-vue-next'
 import { api, errMsg } from './api'
-import { session, setSessionFromUser, clearSession, uiPrefs, toggleTheme, toggleDensity } from './store'
+import {
+  session,
+  setSessionFromUser,
+  clearSession,
+  uiPrefs,
+  toggleTheme,
+  toggleDensity,
+  setStyle,
+  UI_STYLE_OPTIONS,
+  type UiStyle
+} from './store'
 import CommandPalette from './components/CommandPalette.vue'
 import RunWorkflowModal from './components/RunWorkflowModal.vue'
 
@@ -83,26 +118,45 @@ async function logout() {
   router.push('/login')
 }
 
-const ic = (s: string) => () => h('span', { style: 'font-size:16px' }, s)
+const iconRender = (comp: Component) => () => h(comp, { size: 16, strokeWidth: 1.8 })
+
 const groupedMenuOptions: MenuOption[] = [
   { type: 'group', label: '工作台', key: 'g1', children: [
-    { label: '概览', key: '/dashboard', icon: ic('📊') },
-    { label: '任务区', key: '/pipelines', icon: ic('🗂') },
-    { label: '构建记录', key: '/builds', icon: ic('🔨') }
+    { label: '概览', key: '/dashboard', icon: iconRender(LayoutDashboard) },
+    { label: '任务区', key: '/pipelines', icon: iconRender(FolderKanban) },
+    { label: '构建记录', key: '/builds', icon: iconRender(Hammer) }
   ] },
   { type: 'group', label: '发布与质量', key: 'g2', children: [
-    { label: '部署与回滚', key: '/deployments', icon: ic('🚀') },
-    { label: 'AI 测试报告', key: '/tests', icon: ic('🧪') },
-    { label: '调度中心', key: '/scheduler', icon: ic('⏰') }
+    { label: '部署与回滚', key: '/deployments', icon: iconRender(Rocket) },
+    { label: 'AI 测试报告', key: '/tests', icon: iconRender(FlaskConical) },
+    { label: '调度中心', key: '/scheduler', icon: iconRender(Clock) }
   ] },
   { type: 'group', label: '基础设施', key: 'g3', children: [
-    { label: '服务器管理', key: '/servers', icon: ic('🖥') },
-    { label: '环境插件', key: '/toolchains', icon: ic('🧩') },
-    { label: '团队与权限', key: '/team', icon: ic('👥') },
-    { label: '审计与告警', key: '/audit', icon: ic('🛡') }
+    { label: '服务器管理', key: '/servers', icon: iconRender(Server) },
+    { label: '环境插件', key: '/toolchains', icon: iconRender(Blocks) },
+    { label: '团队与权限', key: '/team', icon: iconRender(Users) },
+    { label: '审计与告警', key: '/audit', icon: iconRender(ShieldCheck) }
   ] }
 ]
-// 收起时把分组拍平成顶层菜单项：naive-ui 只对 level 0 的 collapsed item 显示 hover tooltip（显示菜单名）
+
+const GROUP_MAP: Record<string, string> = {
+  '/dashboard': '工作台',
+  '/pipelines': '工作台',
+  '/builds': '工作台',
+  '/deployments': '发布与质量',
+  '/tests': '发布与质量',
+  '/scheduler': '发布与质量',
+  '/servers': '基础设施',
+  '/toolchains': '基础设施',
+  '/team': '基础设施',
+  '/audit': '基础设施'
+}
+const currentGroup = computed(() => {
+  if (route.path.startsWith('/runs/')) return '工作台'
+  return GROUP_MAP[route.path] || ''
+})
+
+// 收起时把分组拍平成顶层菜单项：naive-ui 只对 level 0 的 collapsed item 显示 hover tooltip
 const menuOptions = computed<MenuOption[]>(() => {
   if (!siderCollapsed.value) return groupedMenuOptions
   const flat: MenuOption[] = []
@@ -112,6 +166,61 @@ const menuOptions = computed<MenuOption[]>(() => {
   })
   return flat
 })
+
+const currentStyleOption = computed(() => UI_STYLE_OPTIONS.find(o => o.key === uiPrefs.style) || UI_STYLE_OPTIONS[0])
+const styleDropdownOptions = computed<DropdownOption[]>(() =>
+  UI_STYLE_OPTIONS.map(opt => ({
+    key: opt.key,
+    label: () => h('div', { class: 'style-opt' }, [
+      h('span', { class: 'style-swatch', style: { background: opt.sider, borderColor: 'rgba(148,163,184,0.35)' } }, [
+        h('span', { class: 'style-swatch-dot', style: { background: opt.primary } })
+      ]),
+      h('div', { class: 'style-opt-meta' }, [
+        h('div', { class: 'style-opt-title' }, opt.label),
+        h('div', { class: 'style-opt-desc' }, opt.desc)
+      ]),
+      uiPrefs.style === opt.key ? h(Check, { size: 14, strokeWidth: 2.4, style: { color: 'var(--kf-primary)', flexShrink: 0 } }) : null
+    ])
+  }))
+)
+function onSelectStyle(k: string) {
+  setStyle(k as UiStyle)
+  const hit = UI_STYLE_OPTIONS.find(o => o.key === k)
+  if (hit) message.success(`已切换为「${hit.label}」风格`)
+}
+
+const userMenuOptions = computed<DropdownOption[]>(() => [
+  {
+    key: 'role-info',
+    disabled: true,
+    icon: () => h(UserRound, { size: 14, strokeWidth: 1.8 }),
+    label: `${session.username || 'user'} · 角色 ${session.role || '—'}`
+  },
+  { type: 'divider', key: 'd1' },
+  {
+    key: 'density',
+    icon: () => h(SlidersHorizontal, { size: 14, strokeWidth: 1.8 }),
+    label: `信息密度：${uiPrefs.density === 'compact' ? '紧凑（点击切舒适）' : '舒适（点击切紧凑）'}`
+  },
+  {
+    key: 'pw',
+    icon: () => h(KeyRound, { size: 14, strokeWidth: 1.8 }),
+    label: '修改密码'
+  },
+  { type: 'divider', key: 'd2' },
+  {
+    key: 'out',
+    icon: () => h(LogOut, { size: 14, strokeWidth: 1.8 }),
+    label: '退出登录'
+  }
+])
+function onUserMenu(k: string) {
+  if (k === 'density') {
+    toggleDensity()
+    message.info(`已切换为${uiPrefs.density === 'compact' ? '紧凑' : '舒适'}信息密度`)
+  } else if (k === 'pw') showPw.value = true
+  else if (k === 'out') logout()
+}
 </script>
 
 <template>
@@ -125,15 +234,23 @@ const menuOptions = computed<MenuOption[]>(() => {
           :collapsed-width="64"
           :width="216"
           :native-scrollbar="false"
-          style="background:#0f172a;height:100vh"
-          content-style="background:#0f172a;display:flex;flex-direction:column;height:100%"
+          class="kf-sider"
+          content-style="display:flex;flex-direction:column;height:100%;background:var(--kf-sider-bg)"
         >
-          <div class="kf-brand" :class="{ collapsed: siderCollapsed }">
-            <span class="kf-brand-name">{{ siderCollapsed ? '鲲' : '鲲流' }}</span>
-            <span v-if="!siderCollapsed" class="kf-brand-en">KunAIFlow</span>
+          <div class="kf-brand" :class="{ collapsed: siderCollapsed }" @click="router.push('/dashboard')">
+            <span class="kf-brand-logo" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <path d="M4 12c2.5-4.5 6.2-6 10-4.2L20 5l-2.2 5.4c1.2 1.8 1 4.2-.8 5.8-2.8 2.5-8.5 2.4-13-4.2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+                <circle cx="14.5" cy="11.5" r="1.4" fill="currentColor" />
+              </svg>
+            </span>
+            <template v-if="!siderCollapsed">
+              <span class="kf-brand-name">鲲流</span>
+              <span class="kf-brand-en">KunAIFlow</span>
+            </template>
           </div>
           <n-menu
-            class="kf-dark-menu"
+            class="kf-nav-menu"
             :class="{ 'kf-menu-collapsed': siderCollapsed }"
             :collapsed="siderCollapsed"
             :collapsed-width="64"
@@ -141,50 +258,98 @@ const menuOptions = computed<MenuOption[]>(() => {
             :options="menuOptions"
             :on-update:value="(k: string) => router.push(k)"
           />
-          <div class="kf-sider-foot" :style="siderCollapsed ? 'padding:14px 0' : ''">{{ siderCollapsed ? 'KF' : 'KunAIProxy · KunAIFlow' }}</div>
+          <div class="kf-sider-foot" :class="{ collapsed: siderCollapsed }">
+            <span v-if="!siderCollapsed">KunAIProxy · KunAIFlow</span>
+            <span v-else class="kf-mono">KF</span>
+          </div>
         </n-layout-sider>
         <n-layout>
           <n-layout-header class="kf-header">
-            <div class="kf-flex">
-              <n-button size="tiny" quaternary @click="siderCollapsed = !siderCollapsed" :title="siderCollapsed ? '展开主导航' : '折叠主导航'">
-                {{ siderCollapsed ? '☰ 展开' : '◧ 收起' }}
-              </n-button>
-              <span style="font-weight:600;font-size:15px">{{ route.name }}</span>
-              <n-tag size="small" :bordered="false" type="info">实时数据</n-tag>
-              <n-tag
+            <div class="kf-header-left">
+              <button
+                type="button"
+                class="kf-icon-btn"
+                :title="siderCollapsed ? '展开主导航' : '收起主导航'"
+                :aria-label="siderCollapsed ? '展开主导航' : '折叠主导航'"
+                @click="siderCollapsed = !siderCollapsed"
+              >
+                <PanelLeftOpen v-if="siderCollapsed" :size="16" :stroke-width="1.8" />
+                <PanelLeftClose v-else :size="16" :stroke-width="1.8" />
+              </button>
+              <div class="kf-breadcrumb">
+                <template v-if="currentGroup">
+                  <span class="kf-bc-group">{{ currentGroup }}</span>
+                  <span class="kf-bc-sep">/</span>
+                </template>
+                <span class="kf-bc-page">{{ route.name }}</span>
+              </div>
+              <button
                 v-if="pendingCount"
-                size="small"
-                type="warning"
-                style="cursor:pointer"
+                type="button"
+                class="kf-approval-pill"
                 @click="router.push('/builds')"
               >
-                ⏸ {{ pendingCount }} 个待审批 →
-              </n-tag>
+                <AlertCircle :size="13" :stroke-width="2" />
+                <span>{{ pendingCount }} 个待审批</span>
+              </button>
             </div>
-            <div class="kf-flex">
-              <n-button size="small" secondary @click="showCmd = true" title="全局命令面板 (⌘K / Ctrl+K)">
-                🔍 全局命令 <span class="kf-mono" style="margin-left:6px;opacity:.65;font-size:11px">⌘K</span>
-              </n-button>
-              <n-button size="small" quaternary @click="toggleDensity" title="切换信息密度（舒适 / 紧凑）">
-                {{ uiPrefs.density === 'compact' ? '紧凑' : '舒适' }}
-              </n-button>
-              <n-button size="small" quaternary @click="toggleTheme" title="切换暗色 / 亮色模式">
-                {{ uiPrefs.theme === 'dark' ? '☀ 亮色' : '☾ 暗色' }}
-              </n-button>
-              <span class="kf-muted">团队</span>
-              <n-select :value="session.tenantId" :options="tenantOptions" size="small" style="width:140px" @update:value="onSwitchTenant" />
-              <n-dropdown trigger="click" :options="[
-                { label: '修改密码', key: 'pw' }, { label: '退出登录', key: 'out' }
-              ]" @select="(k: string) => k === 'pw' ? showPw = true : logout()">
-                <div class="kf-flex" style="gap:8px;cursor:pointer">
-                  <n-avatar round :size="28" style="background:#2563eb">{{ (session.username || 'U')[0].toUpperCase() }}</n-avatar>
-                  <span style="font-size:13px">{{ session.username }}</span>
-                  <n-tag size="small" :bordered="false" type="success">{{ session.role }}</n-tag>
-                </div>
+
+            <div class="kf-header-right">
+              <button
+                type="button"
+                class="kf-cmd-trigger"
+                title="全局命令面板 (⌘K / Ctrl+K)"
+                @click="showCmd = true"
+              >
+                <Search :size="14" :stroke-width="1.8" />
+                <span class="kf-cmd-text">搜索工作流或命令</span>
+                <kbd class="kf-kbd">⌘K</kbd>
+              </button>
+
+              <n-dropdown
+                trigger="click"
+                placement="bottom-end"
+                :options="styleDropdownOptions"
+                @select="onSelectStyle"
+              >
+                <button type="button" class="kf-style-btn" title="切换界面风格">
+                  <Palette :size="14" :stroke-width="1.8" />
+                  <span>{{ currentStyleOption.label }}</span>
+                  <ChevronDown :size="12" :stroke-width="2" style="opacity:0.6" />
+                </button>
+              </n-dropdown>
+
+              <button
+                type="button"
+                class="kf-icon-btn"
+                :title="uiPrefs.theme === 'dark' ? '切换亮色模式' : '切换暗色模式'"
+                aria-label="切换暗色 / 亮色模式"
+                @click="toggleTheme"
+              >
+                <Sun v-if="uiPrefs.theme === 'dark'" :size="16" :stroke-width="1.8" />
+                <Moon v-else :size="16" :stroke-width="1.8" />
+              </button>
+
+              <n-select
+                :value="session.tenantId"
+                :options="tenantOptions"
+                size="small"
+                class="kf-tenant-select"
+                @update:value="onSwitchTenant"
+              />
+
+              <n-dropdown trigger="click" placement="bottom-end" :options="userMenuOptions" @select="onUserMenu">
+                <button type="button" class="kf-user-btn">
+                  <span class="kf-avatar">{{ (session.username || 'U')[0].toUpperCase() }}</span>
+                  <span class="kf-username">{{ session.username }}</span>
+                  <ChevronDown :size="12" :stroke-width="2" style="opacity:0.55" />
+                </button>
               </n-dropdown>
             </div>
           </n-layout-header>
-          <n-layout-content content-style="background:var(--kf-bg)"><router-view /></n-layout-content>
+          <n-layout-content content-style="background:var(--kf-bg);min-height:calc(100vh - var(--kf-header-h))">
+            <router-view />
+          </n-layout-content>
         </n-layout>
       </template>
       <router-view v-else />
@@ -212,7 +377,8 @@ const menuOptions = computed<MenuOption[]>(() => {
           <n-form-item label="新密码"><n-input v-model:value="newPw" type="password" show-password-on="click" placeholder="至少 8 位" /></n-form-item>
         </n-form>
         <template #footer><div class="kf-flex" style="justify-content:flex-end">
-          <n-button size="small" @click="showPw = false">取消</n-button><n-button size="small" type="primary" @click="changePw">保存</n-button>
+          <n-button size="small" @click="showPw = false">取消</n-button>
+          <n-button size="small" type="primary" @click="changePw">保存</n-button>
         </div></template>
       </n-card>
     </n-modal>
@@ -221,29 +387,301 @@ const menuOptions = computed<MenuOption[]>(() => {
 
 <style scoped>
 .kf-root { height: 100vh; }
-.kf-brand { height:58px; display:flex; align-items:center; gap:10px; padding:0 20px; border-bottom:1px solid #1e293b; }
-.kf-brand.collapsed { justify-content:center; padding:0; }
-.kf-brand-name { font-size:19px; font-weight:700; color:#fff; letter-spacing:1px; }
-.kf-brand-en { font-size:11px; color:#64748b; letter-spacing:.4px; }
-.kf-sider-foot { margin-top:auto; padding:14px 20px; font-size:11px; color:#64748b; border-top:1px solid #1e293b; text-align:center; }
-.kf-header { position:sticky; top:0; z-index:20; flex-shrink:0; height:58px; background:var(--kf-surface); border-bottom:1px solid var(--kf-border); display:flex; align-items:center; justify-content:space-between; padding:0 22px; }
-.kf-dark-menu :deep(.n-menu-item-content),
-.kf-dark-menu :deep(.n-menu-item-content-header) { color: #94a3b8; }
-.kf-dark-menu :deep(.n-menu-item-content:hover) { background: #1e293b; }
-.kf-dark-menu :deep(.n-menu-item-content:hover),
-.kf-dark-menu :deep(.n-menu-item-content:hover .n-menu-item-content-header),
-.kf-dark-menu :deep(.n-menu-item-content--selected),
-.kf-dark-menu :deep(.n-menu-item-content--selected .n-menu-item-content-header) { color: #fff !important; }
-.kf-dark-menu :deep(.n-menu-item-content--selected) { background: #2563eb; }
-.kf-dark-menu :deep(.n-menu-item-group-title) { color: #64748b; font-size: 11px; white-space: nowrap; }
+
+.kf-sider {
+  background: var(--kf-sider-bg) !important;
+  border-right: 1px solid var(--kf-sider-border);
+  height: 100vh;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.kf-brand {
+  height: var(--kf-header-h);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--kf-sider-border);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.kf-brand.collapsed { justify-content: center; padding: 0; }
+.kf-brand-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--kf-sider-active-ink);
+  letter-spacing: 0.4px;
+}
+html[data-style="linear"] .kf-brand-name,
+html[data-style="gitlab"] .kf-brand-name { color: var(--kf-ink); }
+.kf-brand-en {
+  font-size: 11px;
+  color: var(--kf-sider-muted);
+  font-weight: 500;
+}
+
+.kf-sider-foot {
+  margin-top: auto;
+  padding: 12px 16px;
+  font-size: 11px;
+  color: var(--kf-sider-muted);
+  border-top: 1px solid var(--kf-sider-border);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.kf-sider-foot.collapsed { padding: 12px 0; }
+
+.kf-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  flex-shrink: 0;
+  height: var(--kf-header-h);
+  background: var(--kf-surface);
+  border-bottom: 1px solid var(--kf-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+}
+.kf-header-left, .kf-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.kf-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--kf-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kf-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  flex-shrink: 0;
+}
+.kf-icon-btn:hover {
+  background: var(--kf-surface-soft);
+  color: var(--kf-ink);
+  border-color: var(--kf-border);
+}
+
+.kf-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+.kf-bc-group { color: var(--kf-muted); font-weight: 400; }
+.kf-bc-sep { color: var(--kf-border-strong); font-size: 12px; }
+.kf-bc-page { color: var(--kf-ink); font-weight: 600; }
+
+.kf-approval-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--kf-warn-border);
+  background: var(--kf-warn-bg);
+  color: var(--kf-warn-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  margin-left: 4px;
+  transition: filter 0.14s ease;
+}
+.kf-approval-pill:hover { filter: brightness(0.96); }
+
+.kf-cmd-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--kf-radius-sm);
+  border: 1px solid var(--kf-border);
+  background: var(--kf-surface-soft);
+  color: var(--kf-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+  white-space: nowrap;
+}
+.kf-cmd-trigger:hover {
+  border-color: var(--kf-border-strong);
+  color: var(--kf-ink);
+}
+.kf-cmd-text { margin-right: 12px; }
+.kf-kbd {
+  font-family: 'JetBrains Mono', 'SF Mono', Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--kf-border);
+  background: var(--kf-surface);
+  color: var(--kf-muted);
+}
+
+.kf-style-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--kf-radius-sm);
+  border: 1px solid var(--kf-border);
+  background: var(--kf-surface);
+  color: var(--kf-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.kf-style-btn:hover {
+  border-color: var(--kf-primary-border);
+  background: var(--kf-surface-soft);
+}
+
+.kf-tenant-select { width: 124px; }
+
+.kf-user-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 8px 0 4px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kf-ink);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.kf-user-btn:hover {
+  background: var(--kf-surface-soft);
+  border-color: var(--kf-border);
+}
+.kf-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--kf-primary);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.kf-username { font-size: 12.5px; font-weight: 500; white-space: nowrap; }
+
+/* Navigation menu purely via CSS tokens */
+.kf-nav-menu { padding-top: 6px; }
+.kf-nav-menu :deep(.n-menu-item-group-title) {
+  color: var(--kf-sider-muted) !important;
+  font-size: 11px !important;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  height: 28px !important;
+  line-height: 28px !important;
+  padding-left: 18px !important;
+  margin-top: 6px;
+}
+.kf-nav-menu :deep(.n-menu-item) {
+  height: 34px !important;
+  margin-top: 1px !important;
+}
+.kf-nav-menu :deep(.n-menu-item-content) {
+  margin: 0 8px;
+  padding: 0 10px !important;
+  border-radius: var(--kf-radius-sm);
+  height: 34px !important;
+  line-height: 34px !important;
+  color: var(--kf-sider-ink) !important;
+  position: relative;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.kf-nav-menu :deep(.n-menu-item-content::before) {
+  display: none !important;
+}
+.kf-nav-menu :deep(.n-menu-item-content__icon),
+.kf-nav-menu :deep(.n-menu-item-content-header) {
+  color: var(--kf-sider-ink) !important;
+  font-size: 13px;
+}
+.kf-nav-menu :deep(.n-menu-item-content:hover) {
+  background: var(--kf-sider-hover) !important;
+}
+.kf-nav-menu :deep(.n-menu-item-content--selected) {
+  background: var(--kf-sider-active-bg) !important;
+  font-weight: 600;
+}
+.kf-nav-menu :deep(.n-menu-item-content--selected::after) {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 99px;
+  background: var(--kf-sider-indicator);
+}
+.kf-nav-menu :deep(.n-menu-item-content--selected .n-menu-item-content__icon),
+.kf-nav-menu :deep(.n-menu-item-content--selected .n-menu-item-content-header) {
+  color: var(--kf-sider-active-ink) !important;
+}
+
 .kf-menu-collapsed :deep(.n-menu-item-content) {
-  padding-left: 0 !important;
-  padding-right: 0 !important;
+  margin: 0 10px !important;
+  padding: 0 !important;
   display: flex !important;
   align-items: center;
   justify-content: center;
 }
 .kf-menu-collapsed :deep(.n-menu-item-content__icon) { margin-right: 0 !important; }
 .kf-menu-collapsed :deep(.n-menu-item-content-header) { display: none !important; }
-.kf-menu-collapsed :deep(.n-menu-divider) { background-color: #1e293b; margin: 6px 14px; }
+.kf-menu-collapsed :deep(.n-menu-divider) {
+  background-color: var(--kf-sider-border);
+  margin: 6px 14px;
+}
+</style>
+
+<style>
+.style-opt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 2px;
+  min-width: 210px;
+}
+.style-swatch {
+  width: 28px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.style-swatch-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.style-opt-meta { flex: 1; min-width: 0; }
+.style-opt-title { font-size: 12.5px; font-weight: 600; color: var(--kf-ink); line-height: 1.3; }
+.style-opt-desc { font-size: 11px; color: var(--kf-muted); line-height: 1.3; }
 </style>

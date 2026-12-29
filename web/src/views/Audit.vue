@@ -105,7 +105,7 @@ onMounted(() => { loadAudit(); loadRules() })
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">审计与告警</h1><div class="kf-sub">全量操作留痕（登录、触发、审批、回滚、凭据） · Webhook 实时告警</div></div>
+      <div><h1 class="kf-title">审计与告警</h1></div>
       <div class="kf-flex">
         <n-button size="small" @click="openRuleModal()">新增告警规则</n-button>
         <a v-if="session.role === 'admin'" :href="`/api/audit/export?token=${tokenQuery()}`"><n-button size="small">导出审计 CSV</n-button></a>

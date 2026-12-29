@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
+import { Clock, Play, ListChecks } from 'lucide-vue-next'
 import KfTable from '@/components/KfTable.vue'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
@@ -263,18 +264,39 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">调度中心</h1><div class="kf-sub">Cron 定时调度（流水线 / Shell 脚本） · 并行与串行执行 · 脚本触发与外部 crontab 集成</div></div>
+      <div><h1 class="kf-title">调度中心</h1></div>
       <div class="kf-flex">
-        <n-button @click="router.push('/pipelines')">去工作流配置</n-button>
-        <n-button type="primary" @click="tab = 'jobs'; openNewJob()">新建定时任务</n-button>
+        <n-button size="small" @click="router.push('/pipelines')">去工作流配置</n-button>
+        <n-button size="small" type="primary" @click="tab = 'jobs'; openNewJob()">新建定时任务</n-button>
       </div>
     </div>
 
-    <n-grid :cols="3" :x-gap="14" style="margin-bottom:16px">
-      <n-gi><n-card size="small"><n-statistic label="已启用的定时任务" :value="activeJobsCount" /><template #footer><span class="kf-muted">后台调度器每 15 秒巡检触发</span></template></n-card></n-gi>
-      <n-gi><n-card size="small"><n-statistic label="正在执行 / 排队的调度" :value="runningRunsCount" /><template #footer><span class="kf-muted">构建并行度由全局并发池统一调度（默认 4）</span></template></n-card></n-gi>
-      <n-gi><n-card size="small"><n-statistic label="累计调度执行记录" :value="runs.length" /><template #footer><span class="kf-muted">脚本任务超时保护 120 秒</span></template></n-card></n-gi>
-    </n-grid>
+    <div class="kf-kpi-grid">
+      <div class="kf-kpi-card">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">已启用的定时任务</span>
+          <span class="kf-kpi-icon"><Clock :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <div class="kf-kpi-val">{{ activeJobsCount }}</div>
+        <div class="kf-kpi-foot">后台调度器每 15 秒巡检触发</div>
+      </div>
+      <div class="kf-kpi-card">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">正在执行 / 排队</span>
+          <span class="kf-kpi-icon warn"><Play :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <div class="kf-kpi-val">{{ runningRunsCount }}</div>
+        <div class="kf-kpi-foot">全局并发池统一调度（默认 4）</div>
+      </div>
+      <div class="kf-kpi-card">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">累计调度记录</span>
+          <span class="kf-kpi-icon success"><ListChecks :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <div class="kf-kpi-val">{{ runs.length }}</div>
+        <div class="kf-kpi-foot">脚本任务超时保护 120 秒</div>
+      </div>
+    </div>
 
     <n-card size="small">
       <n-tabs v-model:value="tab" type="line" animated>
@@ -370,7 +392,7 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
                   <n-input v-model:value="tokenName" size="small" placeholder="令牌用途说明" style="flex:1" />
                   <n-button size="small" type="primary" @click="makeToken">生成新令牌</n-button>
                 </div>
-                <div v-if="createdToken" class="kf-muted" style="margin-bottom:10px;color:#16a34a">本次生成的明文令牌（只显示这一次）：</div>
+                <div v-if="createdToken" class="kf-muted" style="margin-bottom:10px;color:var(--kf-success-ink)">本次生成的明文令牌（只显示这一次）：</div>
                 <pre v-if="createdToken" class="kf-log" style="margin-bottom:10px;user-select:all">{{ createdToken }}</pre>
                 <KfTable :columns="tokenCols" :data="tokens">
                   <template #cell-created_at="{ row }">{{ toLocal(row.created_at) }}</template>

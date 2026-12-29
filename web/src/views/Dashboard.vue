@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import {
+  Workflow, CheckCircle2, AlertTriangle, Clock, Plus, ArrowRight, AlertCircle
+} from 'lucide-vue-next'
 import KfTable from '@/components/KfTable.vue'
 import { api } from '@/api'
 import { toLocal, timeAgo } from '@/time'
@@ -16,6 +19,7 @@ const schedules = ref<any[]>([])
 
 const myApprovalCount = computed(() => pendingApprovals.value.filter((p: any) => p.can_approve).length)
 const failedBuildsCount = computed(() => builds.value.filter((b: any) => b.status === 'failed').length)
+const runningBuildsCount = computed(() => builds.value.filter((b: any) => b.status === 'running').length)
 const activePipelinesCount = computed(() => pipelines.value.filter((p: any) => p.enabled !== false).length)
 
 const statusType: Record<string, 'success' | 'error' | 'info' | 'primary' | 'warning'> = {
@@ -41,10 +45,10 @@ const actionQueue = computed(() => {
 })
 
 const columns = [
-  { title: '构建', key: 'id', width: 120 },
+  { title: '构建', key: 'id', width: 110 },
   { title: '项目', key: 'project_name', width: 150 },
   { title: '工作流', key: 'pipeline_name' },
-  { title: '执行位置', key: 'targetLabel', width: 140 },
+  { title: '执行位置', key: 'targetLabel', width: 120 },
   { title: '分支', key: 'branch', width: 110 },
   { title: '状态', key: 'status', width: 90 },
   { title: '开始时间', key: 'started_at', width: 170 }
@@ -53,7 +57,7 @@ const columns = [
 const rows = computed(() => builds.value.slice(0, 12).map(b => {
   const pl = pipelines.value.find(p => p.id === b.pipeline_id)
   const tk = pl?.target_kind || b.target_kind || ''
-  const targetLabel = tk === 'local' ? '本机' : tk === 'docker' ? 'Docker 容器' : tk === 'ssh' ? 'SSH 服务器' : tk === 'remote' ? `异机 · ${pl?.target_server || ''}` : '—'
+  const targetLabel = tk === 'local' ? '本机' : tk === 'docker' ? 'Docker' : tk === 'ssh' ? 'SSH 服务器' : tk === 'remote' ? `异机 · ${pl?.target_server || ''}` : '—'
   return {
     ...b,
     pipeline_name: b.pipeline_name || pl?.name || '已删除工作流',
@@ -99,97 +103,118 @@ onMounted(load)
     <div class="kf-head">
       <div>
         <h1 class="kf-title">交付概览</h1>
-        <div class="kf-sub">待办审批 · 异常与活跃运行队列 · 近期定时预告与最新部署</div>
       </div>
       <div class="kf-flex">
-        <n-button @click="router.push('/flow-editor?new=1')">新建工作流</n-button>
-        <n-button type="primary" @click="router.push('/pipelines')">前往任务区</n-button>
+        <n-button size="small" @click="router.push('/flow-editor?new=1')">
+          <template #icon><Plus :size="14" /></template>
+          新建工作流
+        </n-button>
+        <n-button size="small" type="primary" @click="router.push('/pipelines')">
+          前往任务区
+          <template #icon><ArrowRight :size="14" /></template>
+        </n-button>
       </div>
     </div>
 
     <!-- 待处理生产审批横幅 -->
     <div v-if="pendingApprovals.length" class="approval-banner">
-      <div>
-        <div class="approval-title">
-          待处理的人工审批（{{ pendingApprovals.length }}）
-          <n-tag v-if="myApprovalCount" size="tiny" type="warning" :bordered="false">其中 {{ myApprovalCount }} 条需你放行</n-tag>
-        </div>
-        <div class="approval-sub">
-          {{ pendingApprovals[0].pipeline_name || pendingApprovals[0].workflow_name || '生产发布流水线' }}
-          （#{{ String(pendingApprovals[0].run_id || pendingApprovals[0].build_id || '').slice(0, 8) }}）正在等待人工审批确认
+      <div class="approval-left">
+        <span class="approval-icon"><AlertCircle :size="17" :stroke-width="2" /></span>
+        <div>
+          <div class="approval-title">
+            <span>待处理人工审批（{{ pendingApprovals.length }}）</span>
+            <n-tag v-if="myApprovalCount" size="tiny" type="warning" :bordered="false">其中 {{ myApprovalCount }} 条需你放行</n-tag>
+          </div>
+          <div class="approval-sub">
+            {{ pendingApprovals[0].pipeline_name || pendingApprovals[0].workflow_name || '生产发布流水线' }}
+            <span class="kf-mono">#{{ String(pendingApprovals[0].run_id || pendingApprovals[0].build_id || '').slice(0, 8) }}</span>
+            正在等待审批确认
+          </div>
         </div>
       </div>
-      <n-button size="small" type="warning" @click="openPendingApproval">进入链路审批 →</n-button>
+      <n-button size="small" type="warning" @click="openPendingApproval">
+        进入审批
+        <template #icon><ArrowRight :size="13" /></template>
+      </n-button>
     </div>
 
     <!-- 3 项核心指标卡 -->
-    <n-grid :cols="3" :x-gap="14" style="margin-bottom:16px">
-      <n-gi>
-        <n-card size="small">
-          <n-statistic label="活跃工作流" :value="activePipelinesCount" />
-          <template #footer><span class="kf-muted">共 {{ pipelines.length }} 条已配置工作流</span></template>
-        </n-card>
-      </n-gi>
-      <n-gi>
-        <n-card size="small">
-          <template v-if="passRate !== null">
-            <n-statistic label="AI 接口用例通过率" :value="passRate" suffix="%" />
-            <div style="margin-top:8px"><n-progress type="line" :percentage="passRate" :show-indicator="false" status="success" /></div>
-          </template>
-          <template v-else>
-            <div class="kf-muted" style="font-size:13px">AI 接口用例通过率</div>
-            <div style="font-size:24px;font-weight:600;margin:4px 0;color:#94a3b8">—</div>
-            <div class="kf-muted">暂无测试批次</div>
-          </template>
-        </n-card>
-      </n-gi>
-      <n-gi>
-        <n-card size="small">
-          <n-statistic label="待排查失败运行" :value="failedBuildsCount" :value-style="failedBuildsCount ? { color: '#e11d48' } : undefined" />
-          <template #footer><span class="kf-muted">累计 {{ builds.length }} 次构建 · 运行中 {{ builds.filter(b => b.status === 'running').length }}</span></template>
-        </n-card>
-      </n-gi>
-    </n-grid>
+    <div class="kf-kpi-grid">
+      <div class="kf-kpi-card clickable" @click="router.push('/pipelines')">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">活跃工作流</span>
+          <span class="kf-kpi-icon"><Workflow :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <div class="kf-kpi-val">{{ activePipelinesCount }}</div>
+        <div class="kf-kpi-foot">共 {{ pipelines.length }} 条已配置工作流</div>
+      </div>
 
-    <!-- 行动队列 + 近期定时与部署 -->
-    <n-grid :cols="2" :x-gap="14" style="margin-bottom:16px">
-      <n-gi>
-        <n-card size="small">
-          <template #header>
-            <div class="kf-flex" style="justify-content:space-between;width:100%">
-              <b>异常与活跃运行（行动队列）</b>
-              <n-button size="tiny" text type="primary" @click="router.push('/builds')">全部运行 →</n-button>
+      <div class="kf-kpi-card clickable" @click="router.push('/tests')">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">AI 接口用例通过率</span>
+          <span class="kf-kpi-icon success"><CheckCircle2 :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <template v-if="passRate !== null">
+          <div class="kf-kpi-val success">{{ passRate }}%</div>
+          <n-progress type="line" :percentage="passRate" :show-indicator="false" status="success" :height="5" />
+        </template>
+        <template v-else>
+          <div class="kf-kpi-val muted">—</div>
+          <div class="kf-kpi-foot">暂无测试批次</div>
+        </template>
+      </div>
+
+      <div class="kf-kpi-card clickable" @click="router.push('/builds')">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">待排查失败运行</span>
+          <span class="kf-kpi-icon" :class="failedBuildsCount ? 'danger' : 'success'">
+            <AlertTriangle :size="15" :stroke-width="1.9" />
+          </span>
+        </div>
+        <div class="kf-kpi-val" :class="failedBuildsCount ? 'danger' : ''">{{ failedBuildsCount }}</div>
+        <div class="kf-kpi-foot">累计 {{ builds.length }} 次构建 · 运行中 {{ runningBuildsCount }}</div>
+      </div>
+    </div>
+
+    <!-- 等高双栏：行动队列 + 近期定时与部署 -->
+    <div class="dash-mid-grid">
+      <n-card size="small" class="dash-card">
+        <template #header>
+          <div class="card-hd">
+            <b>行动队列（异常与活跃运行）</b>
+            <n-button size="tiny" text type="primary" @click="router.push('/builds')">全部运行 →</n-button>
+          </div>
+        </template>
+        <div v-if="actionQueue.length" class="queue-list">
+          <div v-for="item in actionQueue" :key="item.id" class="queue-row" @click="openQueueItem(item)">
+            <div class="queue-main">
+              <n-tag size="tiny" :bordered="false" :type="statusType[item.status] || 'info'">{{ statusText[item.status] || item.status }}</n-tag>
+              <span class="queue-name">{{ item.pipeline_name || item.name || '工作流运行' }}</span>
+              <span class="kf-muted kf-mono" style="font-size:11px">#{{ String(item.id).slice(0, 8) }}</span>
             </div>
-          </template>
-          <div v-if="actionQueue.length" class="queue-list">
-            <div v-for="item in actionQueue" :key="item.id" class="queue-row" @click="openQueueItem(item)">
-              <div class="kf-flex" style="min-width:0;flex:1">
-                <n-tag size="small" :bordered="false" :type="statusType[item.status] || 'info'">{{ statusText[item.status] || item.status }}</n-tag>
-                <span class="queue-name">{{ item.pipeline_name || item.name || '工作流运行' }}</span>
-                <span class="kf-muted kf-mono" style="font-size:11px">#{{ String(item.id).slice(0, 8) }}</span>
-              </div>
-              <n-button size="tiny" text type="primary">查看 →</n-button>
+            <span class="queue-action">查看 <ArrowRight :size="12" /></span>
+          </div>
+        </div>
+        <n-empty v-else description="暂无运行记录" size="small" class="kf-empty-compact" />
+      </n-card>
+
+      <n-card size="small" class="dash-card">
+        <template #header>
+          <div class="card-hd">
+            <b>近期定时 & 最新部署</b>
+            <div class="kf-flex" style="gap:10px">
+              <n-button size="tiny" text type="primary" @click="router.push('/scheduler')">调度中心</n-button>
+              <n-button size="tiny" text type="primary" @click="router.push('/deployments')">部署矩阵 →</n-button>
             </div>
           </div>
-          <n-empty v-else description="暂无运行记录" size="small" />
-        </n-card>
-      </n-gi>
-
-      <n-gi>
-        <n-card size="small">
-          <template #header>
-            <div class="kf-flex" style="justify-content:space-between;width:100%">
-              <b>近期定时预告 & 最新部署</b>
-              <div class="kf-flex">
-                <n-button size="tiny" text type="primary" @click="router.push('/scheduler')">调度中心</n-button>
-                <n-button size="tiny" text type="primary" @click="router.push('/deployments')">部署矩阵 →</n-button>
-              </div>
-            </div>
-          </template>
-
+        </template>
+        <div class="dash-right-body">
           <div v-if="schedules.length" class="sched-strip">
             <div v-for="sc in schedules.slice(0, 2)" :key="sc.id" class="sched-item">
-              <span class="sched-name">⏱ {{ sc.name || sc.pipeline_name }}</span>
+              <span class="sched-name">
+                <Clock :size="13" style="color:var(--kf-muted)" />
+                {{ sc.name || sc.pipeline_name }}
+              </span>
               <span class="kf-mono kf-muted" style="font-size:11px">{{ sc.cron || sc.cron_expr }}</span>
             </div>
           </div>
@@ -197,10 +222,10 @@ onMounted(load)
           <div v-if="deployments.length" class="dep-list">
             <div v-for="d in deployments.slice(0, 4)" :key="d.id" class="dep-row">
               <div>
-                <b>{{ d.project_name }}</b> · <span class="kf-mono" style="color:#2563eb">{{ d.env_name }}</span>
+                <b>{{ d.project_name }}</b> · <span class="kf-mono" style="color:var(--kf-primary)">{{ d.env_name }}</span>
                 <div class="kf-muted" style="font-size:11px">{{ d.version || String(d.id).slice(0, 8) }} · {{ toLocal(d.at) }}</div>
               </div>
-              <div class="kf-flex">
+              <div class="kf-flex" style="gap:4px">
                 <n-tag size="tiny" :bordered="false" :type="d.status === 'succeeded' ? 'success' : d.status === 'failed' ? 'error' : 'info'">
                   {{ d.strategy || statusText[d.status] || d.status }}
                 </n-tag>
@@ -208,26 +233,32 @@ onMounted(load)
               </div>
             </div>
           </div>
-          <n-empty v-else description="暂无部署记录" size="small" />
-        </n-card>
-      </n-gi>
-    </n-grid>
+          <div v-else class="dash-empty-fill">
+            <n-empty description="暂无部署记录" size="small">
+              <template #extra>
+                <n-button size="tiny" secondary @click="router.push('/deployments')">前往配置环境</n-button>
+              </template>
+            </n-empty>
+          </div>
+        </div>
+      </n-card>
+    </div>
 
     <!-- 最近构建记录表 -->
     <n-card size="small">
       <template #header>
-        <div class="kf-flex" style="justify-content:space-between;width:100%">
-          <div class="kf-flex"><b>最近构建</b><n-tag size="small" :bordered="false" type="success">实时执行</n-tag></div>
+        <div class="card-hd">
+          <b>最近构建</b>
           <n-button size="tiny" text type="primary" @click="router.push('/builds')">查看全部 →</n-button>
         </div>
       </template>
       <KfTable :columns="columns" :data="rows" clickable @row-click="(r: any) => openQueueItem(r)">
-        <template #cell-id="{ row }"><span class="kf-mono">{{ String(row.id).slice(0, 8) }}…</span></template>
+        <template #cell-id="{ row }"><span class="kf-mono">{{ String(row.id).slice(0, 8) }}</span></template>
         <template #cell-status="{ row }">
-          <n-tag size="small" :bordered="false" :type="statusType[row.status] || 'info'">{{ statusText[row.status] || row.status }}</n-tag>
+          <n-tag size="tiny" :bordered="false" :type="statusType[row.status] || 'info'">{{ statusText[row.status] || row.status }}</n-tag>
         </template>
         <template #cell-started_at="{ row }">
-          <span :title="timeAgo(row.started_at)">{{ toLocal(row.started_at) }}</span>
+          <span :title="timeAgo(row.started_at)" class="kf-num">{{ toLocal(row.started_at) }}</span>
         </template>
       </KfTable>
     </n-card>
@@ -235,20 +266,112 @@ onMounted(load)
 </template>
 
 <style scoped>
-.approval-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-radius: 12px; background: #fffbeb; border: 1px solid #fcd34d; margin-bottom: 16px; }
-.approval-title { font-size: 14px; font-weight: 700; color: #92400e; display: flex; align-items: center; gap: 8px; }
-.approval-sub { font-size: 12px; color: #b45309; margin-top: 3px; }
+.approval-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 15px;
+  border-radius: var(--kf-radius);
+  background: var(--kf-warn-bg);
+  border: 1px solid var(--kf-warn-border);
+  margin-bottom: 14px;
+}
+.approval-left { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.approval-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--kf-warn-ink) 12%, transparent);
+  color: var(--kf-warn-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.approval-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--kf-warn-ink);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.approval-sub { font-size: 12px; color: var(--kf-ink-2); margin-top: 2px; }
+
+.dash-mid-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+  align-items: stretch;
+}
+@media (max-width: 1000px) {
+  .dash-mid-grid { grid-template-columns: 1fr; }
+}
+.dash-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.dash-card :deep(.n-card__content) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.dash-right-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.dash-empty-fill {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px 0;
+}
+.card-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
 .queue-list { display: flex; flex-direction: column; }
-.queue-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--kf-border, #f1f5f9); cursor: pointer; }
+.queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 6px;
+  border-radius: var(--kf-radius-sm);
+  border-bottom: 1px dashed var(--kf-border);
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
 .queue-row:last-child { border-bottom: none; }
-.queue-row:hover { background: var(--kf-surface-soft, #f8fafc); }
-.queue-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sched-strip { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--kf-border, #e2e8f0); }
+.queue-row:hover { background: var(--kf-surface-soft); }
+.queue-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.queue-name { font-size: 13px; font-weight: 500; color: var(--kf-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-action { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; color: var(--kf-primary); flex-shrink: 0; }
+
+.sched-strip { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--kf-border); }
 .sched-item { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
-.sched-name { font-weight: 500; }
+.sched-name { font-weight: 500; color: var(--kf-ink); display: inline-flex; align-items: center; gap: 6px; }
 .dep-list { display: flex; flex-direction: column; gap: 8px; }
-.dep-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--kf-surface-soft, #f8fafc); border: 1px solid var(--kf-border, #e2e8f0); font-size: 12px; }
-:global(html.kf-dark) .approval-banner { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
-:global(html.kf-dark) .approval-title { color: #fcd34d; }
-:global(html.kf-dark) .approval-sub { color: #fde68a; }
+.dep-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--kf-radius-sm);
+  background: var(--kf-surface-soft);
+  border: 1px solid var(--kf-border);
+  font-size: 12px;
+}
 </style>

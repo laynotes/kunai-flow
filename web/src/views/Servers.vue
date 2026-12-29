@@ -70,7 +70,6 @@ onMounted(load)
     <div class="kf-head">
       <div>
         <h1 class="kf-title">服务器管理</h1>
-        <div class="kf-sub">维护 SSH / SFTP / FTP 服务器（密码 AES-256-GCM 加密不回显）· 可用于工作流「上传产物」节点与「指定服务器打包」执行位置</div>
       </div>
       <div class="kf-flex" style="gap:8px">
         <n-button size="small" :loading="loading" @click="load">刷新</n-button>

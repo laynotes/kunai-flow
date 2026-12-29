@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
-import { useDialog, useMessage } from 'naive-ui'
+import { useDialog, useMessage, type DropdownOption } from 'naive-ui'
+import {
+  ArrowLeft, Undo2, Redo2, Sun, Moon, Palette, Play, Save,
+  PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen,
+  ZoomIn, ZoomOut, Maximize2, HelpCircle, ChevronDown, ChevronRight,
+  Check, AlertTriangle, Plus, X, ArrowUp, ArrowDown, Copy
+} from 'lucide-vue-next'
 
 import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
 import { fromBackendSteps, newStep, toBackendSteps, type FlowStepModel } from '@/flowTypes'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
 import { createYamlEditor, type YamlEditorHandle } from '@/monaco'
-import { uiPrefs, toggleTheme, toggleDensity } from '@/store'
+import { uiPrefs, toggleTheme, setStyle, UI_STYLE_OPTIONS, type UiStyle } from '@/store'
 
 interface JobModel {
   id: string
@@ -82,12 +88,52 @@ const dirty = ref(false)
 let suppressDirty = true
 
 const paletteCollapsed = ref(false)
-const hintVisible = ref(true)
+const inspectorCollapsed = ref(false)
+const varTrayOpen = ref(false)
+const canvasScale = ref(1)
+const canvasPaneRef = ref<HTMLElement | null>(null)
 const repoReadOnly = ref(true)
 const inspectorTab = ref<'global' | 'job' | 'step'>('step')
 const selectedJobId = ref<string>('')
 const selectedStepId = ref<string>('')
 const lastFocusedField = ref<'cmd' | 'if'>('cmd')
+
+const stepSupportsVars = computed(() =>
+  !!selectedStep.value && ['shell', 'deploy', 'health_check', 'run_tests', 'ai_api_test', 'ui_test', 'upload'].includes(selectedStep.value.kind)
+)
+
+const styleDropdownOptions = computed<DropdownOption[]>(() =>
+  UI_STYLE_OPTIONS.map(opt => ({
+    key: opt.key,
+    label: () => h('div', { class: 'style-opt' }, [
+      h('span', { class: 'style-swatch', style: { background: opt.sider, borderColor: 'rgba(148,163,184,0.35)' } }, [
+        h('span', { class: 'style-swatch-dot', style: { background: opt.primary } })
+      ]),
+      h('div', { class: 'style-opt-meta' }, [
+        h('div', { class: 'style-opt-title' }, opt.label),
+        h('div', { class: 'style-opt-desc' }, opt.desc)
+      ]),
+      uiPrefs.style === opt.key ? h(Check, { size: 14, strokeWidth: 2.4, style: { color: 'var(--kf-primary)', flexShrink: 0 } }) : null
+    ])
+  }))
+)
+function onSelectStyle(k: string) {
+  setStyle(k as UiStyle)
+}
+function zoomCanvas(delta: number) {
+  const next = Math.round((canvasScale.value + delta) * 100) / 100
+  canvasScale.value = Math.max(0.55, Math.min(1.3, next))
+}
+function fitCanvasToView(onlyIfOverflow = false) {
+  const pane = canvasPaneRef.value
+  const wrap = stageWrapRef.value
+  if (!pane || !wrap) return
+  const availW = Math.max(300, pane.clientWidth - 40)
+  const naturalW = Math.max(wrap.scrollWidth, 1)
+  if (onlyIfOverflow && naturalW <= availW) return
+  const fit = Math.floor((availW / naturalW) * 100) / 100
+  canvasScale.value = Math.max(0.65, Math.min(1, fit))
+}
 
 // 工作流全局表单
 const form = reactive({
@@ -238,9 +284,10 @@ let rafId: number | null = null
 function drawDagConnections() {
   const wrap = stageWrapRef.value
   if (!wrap) return
+  const scale = canvasScale.value || 1
   const wrapRect = wrap.getBoundingClientRect()
-  svgSize.width = Math.max(wrap.scrollWidth, Math.ceil(wrapRect.width), 600)
-  svgSize.height = Math.max(wrap.scrollHeight, Math.ceil(wrapRect.height), 320)
+  svgSize.width = Math.max(wrap.scrollWidth, 600)
+  svgSize.height = Math.max(wrap.scrollHeight, 320)
 
   const byKey = new Map(jobs.value.map(j => [j.key, j]))
   const activeKey = (inspectorTab.value === 'job' || inspectorTab.value === 'step') ? selectedJob.value?.key || null : null
@@ -272,8 +319,8 @@ function drawDagConnections() {
     if (!el) return null
     const r = el.getBoundingClientRect()
     return {
-      x: r.left - wrapRect.left + r.width / 2,
-      y: r.top - wrapRect.top + r.height / 2,
+      x: (r.left - wrapRect.left + r.width / 2) / scale,
+      y: (r.top - wrapRect.top + r.height / 2) / scale,
     }
   }
 
@@ -302,6 +349,10 @@ watch([jobs, selectedJobId, selectedStepId, inspectorTab, paletteCollapsed, mode
   if (!suppressDirty) dirty.value = true
   scheduleDrawDag()
 }, { deep: true })
+
+watch([inspectorCollapsed, canvasScale], () => {
+  scheduleDrawDag()
+})
 
 watch(form, () => {
   if (!suppressDirty) dirty.value = true
@@ -1152,6 +1203,7 @@ onMounted(async () => {
     resizeObs = new ResizeObserver(scheduleDrawDag)
     resizeObs.observe(stageWrapRef.value)
   }
+  fitCanvasToView(true)
   scheduleDrawDag()
   dirty.value = false
   suppressDirty = false
@@ -1172,7 +1224,9 @@ onBeforeUnmount(() => {
   <div class="studio">
     <!-- 顶部工作台工具栏 -->
     <div class="studio-bar">
-      <n-button size="small" quaternary @click="router.push('/pipelines')">← 返回</n-button>
+      <button type="button" class="tb-icon-btn" title="返回任务区" @click="router.push('/pipelines')">
+        <ArrowLeft :size="16" :stroke-width="1.8" />
+      </button>
       <n-input v-model:value="form.name" size="small" class="wf-title-input" placeholder="输入工作流名称" />
       <n-tag size="small" :bordered="false" type="info">{{ projectName }}</n-tag>
       <n-tag v-if="dirty" size="tiny" type="warning" :bordered="false">未保存</n-tag>
@@ -1180,30 +1234,57 @@ onBeforeUnmount(() => {
 
       <n-divider vertical />
       <n-radio-group :value="mode" size="small" @update:value="(v: 'canvas' | 'yaml') => switchMode(v)">
-        <n-radio-button value="canvas">多 Job 泳道画布</n-radio-button>
+        <n-radio-button value="canvas">画布编排</n-radio-button>
         <n-radio-button value="yaml">YAML 源码</n-radio-button>
       </n-radio-group>
 
       <div class="spacer"></div>
-      <n-button size="small" quaternary @click="toggleDensity" title="切换信息密度">
-        {{ uiPrefs.density === 'compact' ? '紧凑' : '舒适' }}
+      <div class="tb-group">
+        <button type="button" class="tb-icon-btn" :disabled="!undoStack.length" title="撤销 (Ctrl/Cmd+Z)" @click="undoCanvas">
+          <Undo2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="tb-icon-btn" :disabled="!redoStack.length" title="重做 (Ctrl/Cmd+Y)" @click="redoCanvas">
+          <Redo2 :size="15" :stroke-width="1.8" />
+        </button>
+      </div>
+      <n-divider vertical />
+      <n-button size="small" secondary @click="openRepoModal">仓库 YAML</n-button>
+      <n-button size="small" secondary @click="runDryRun">Dry Run</n-button>
+      <n-button size="small" :loading="saving" title="保存 (Ctrl/Cmd+S)" @click="saveWorkflow(true)">
+        <template #icon><Save :size="13.5" /></template>
+        保存
       </n-button>
-      <n-button size="small" quaternary @click="toggleTheme" title="切换暗色/亮色模式">
-        {{ uiPrefs.theme === 'dark' ? '☀️' : '🌙' }}
+      <n-button size="small" type="primary" :loading="saving" @click="saveAndOpenRun">
+        <template #icon><Play :size="13" /></template>
+        保存并试跑
       </n-button>
       <n-divider vertical />
-      <n-button size="small" :disabled="!undoStack.length" @click="undoCanvas" title="Ctrl/Cmd + Z">↩ 撤销</n-button>
-      <n-button size="small" :disabled="!redoStack.length" @click="redoCanvas" title="Ctrl/Cmd + Y">↪ 重做</n-button>
-      <n-button size="small" @click="openRepoModal">仓库 YAML 驱动</n-button>
-      <n-button size="small" @click="runDryRun">Dry Run 预检</n-button>
-      <n-button size="small" :loading="saving" @click="saveWorkflow(true)" title="Ctrl/Cmd + S">保存</n-button>
-      <n-button size="small" type="primary" :loading="saving" @click="saveAndOpenRun">▶ 保存并试跑</n-button>
+      <n-dropdown trigger="click" placement="bottom-end" :options="styleDropdownOptions" @select="onSelectStyle">
+        <button type="button" class="tb-icon-btn" title="切换界面风格">
+          <Palette :size="15" :stroke-width="1.8" />
+        </button>
+      </n-dropdown>
+      <button type="button" class="tb-icon-btn" :title="uiPrefs.theme === 'dark' ? '切换亮色模式' : '切换暗色模式'" @click="toggleTheme">
+        <Sun v-if="uiPrefs.theme === 'dark'" :size="15" :stroke-width="1.8" />
+        <Moon v-else :size="15" :stroke-width="1.8" />
+      </button>
+      <button
+        v-if="mode === 'canvas'"
+        type="button"
+        class="tb-icon-btn"
+        :title="inspectorCollapsed ? '展开属性面板' : '收起属性面板'"
+        @click="inspectorCollapsed = !inspectorCollapsed"
+      >
+        <PanelRightOpen v-if="inspectorCollapsed" :size="15" :stroke-width="1.8" />
+        <PanelRightClose v-else :size="15" :stroke-width="1.8" />
+      </button>
     </div>
 
     <!-- 仓库 YAML 驱动冲突提示栏 -->
     <div v-if="form.repo_workflow_path.trim()" class="repo-banner">
       <div class="repo-banner-text">
-        <b>⚠ 仓库 YAML 驱动中</b>
+        <AlertTriangle :size="14" :stroke-width="2" />
+        <b>仓库 YAML 驱动中</b>
         <span>当前绑定 <code class="kf-mono">{{ form.repo_workflow_path }}</code>，触发时将优先读取仓库最新文件。</span>
       </div>
       <div class="kf-flex">
@@ -1222,10 +1303,11 @@ onBeforeUnmount(() => {
         <!-- 左栏：可折叠 9 类节点库 -->
         <aside class="palette-pane" :class="{ collapsed: paletteCollapsed }">
           <div class="palette-hd">
-            <span v-if="!paletteCollapsed" class="palette-title">节点库（9 类可拖拽）</span>
-            <n-button size="tiny" quaternary @click="paletteCollapsed = !paletteCollapsed" :title="paletteCollapsed ? '展开节点库' : '折叠节点库'">
-              {{ paletteCollapsed ? '»' : '«' }}
-            </n-button>
+            <span v-if="!paletteCollapsed" class="palette-title">节点库</span>
+            <button type="button" class="tb-icon-btn" @click="paletteCollapsed = !paletteCollapsed" :title="paletteCollapsed ? '展开节点库' : '折叠节点库'">
+              <PanelLeftOpen v-if="paletteCollapsed" :size="14" :stroke-width="1.8" />
+              <PanelLeftClose v-else :size="14" :stroke-width="1.8" />
+            </button>
           </div>
           <template v-if="!paletteCollapsed">
             <div class="palette-scroll">
@@ -1238,38 +1320,40 @@ onBeforeUnmount(() => {
                     :draggable="!isReadOnly"
                     class="palette-item"
                     :class="{ disabled: isReadOnly }"
-                    :style="{ background: meta.bg, borderColor: meta.border, color: meta.color }"
+                    :style="{ '--node-accent': meta.color }"
                     @dragstart="onPaletteDragStart(kind, $event)"
                     @click="onPaletteClick(kind)"
                   >
                     <span class="palette-dot" :style="{ background: meta.color }"></span>
                     <span class="palette-item-label">{{ meta.label }}</span>
-                    <span class="palette-plus">+</span>
+                    <Plus :size="12" class="palette-plus" />
                   </div>
                 </div>
               </div>
             </div>
             <div class="palette-foot">
               <n-button block size="small" dashed type="primary" :disabled="isReadOnly" @click="addJobBranch()">
-                + 新建任务分支 (Job)
+                <template #icon><Plus :size="13" /></template>
+                新建任务分支 (Job)
               </n-button>
             </div>
           </template>
         </aside>
 
         <!-- 中栏：按 needs 分列的多 Job 并行 DAG 泳道画布 -->
-        <main class="canvas-pane">
-          <div class="canvas-alerts">
-            <div v-if="hintVisible" class="hint-pill">
-              <span>画布已按 <code class="kf-mono">needs</code> 自动分列并绘制并行 DAG 连线 · 点击 <b>+</b> 弹出 9 类节点选择器 · 悬停步骤可复制/禁用/调序</span>
-              <button type="button" class="hint-close" @click="hintVisible = false">×</button>
-            </div>
-            <div v-if="stageLayout.hasCycle" class="cycle-pill">
-              ⚠ 检测到 Job 依赖闭环，请在右侧「当前分支」检查器中调整 needs
+        <main ref="canvasPaneRef" class="canvas-pane">
+          <div v-if="stageLayout.hasCycle" class="canvas-alerts">
+            <div class="cycle-pill">
+              <AlertTriangle :size="13" />
+              <span>检测到 Job 依赖闭环，请在右侧「当前分支」检查器中调整 needs</span>
             </div>
           </div>
 
-          <div ref="stageWrapRef" class="dag-stage-wrap">
+          <div
+            ref="stageWrapRef"
+            class="dag-stage-wrap"
+            :style="{ transform: `scale(${canvasScale})`, transformOrigin: 'top left' }"
+          >
             <!-- 实时 SVG 贝塞尔连线层 -->
             <svg
               class="dag-svg"
@@ -1379,20 +1463,18 @@ onBeforeUnmount(() => {
                       >
                         <div
                           class="step-card-hd"
-                          :style="{
-                            background: isStepDisabled(step) ? '#f1f5f9' : (NODE_META[step.kind]?.bg || '#eff6ff'),
-                            color: isStepDisabled(step) ? '#64748b' : (NODE_META[step.kind]?.color || '#2563eb'),
-                          }"
+                          :class="{ disabled: isStepDisabled(step) }"
+                          :style="{ '--node-accent': NODE_META[step.kind]?.color || 'var(--kf-primary)' }"
                         >
                           <span class="step-kind-label">{{ NODE_META[step.kind]?.label || step.kind }}</span>
                           <div v-if="!isReadOnly" class="step-quick-actions" @click.stop>
-                            <button v-if="si > 0" type="button" title="上移" @click="moveStep(job, si, -1)">↑</button>
-                            <button v-if="si < job.steps.length - 1" type="button" title="下移" @click="moveStep(job, si, 1)">↓</button>
-                            <button type="button" title="复制步骤" @click="duplicateStep(job, si)">复制</button>
+                            <button v-if="si > 0" type="button" title="上移" @click="moveStep(job, si, -1)"><ArrowUp :size="11" /></button>
+                            <button v-if="si < job.steps.length - 1" type="button" title="下移" @click="moveStep(job, si, 1)"><ArrowDown :size="11" /></button>
+                            <button type="button" title="复制步骤" @click="duplicateStep(job, si)"><Copy :size="10.5" /></button>
                             <button type="button" :class="isStepDisabled(step) ? 'act-enable' : 'act-disable'" @click="toggleStepDisabled(step)">
                               {{ isStepDisabled(step) ? '启用' : '禁用' }}
                             </button>
-                            <button type="button" class="act-del" title="删除步骤" @click="deleteStep(job, si)">×</button>
+                            <button type="button" class="act-del" title="删除步骤" @click="deleteStep(job, si)"><X :size="11" /></button>
                           </div>
                           <span v-else class="step-idx">#{{ si + 1 }}</span>
                         </div>
@@ -1430,10 +1512,37 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <!-- 浮动缩放与提示工具栏 -->
+          <div class="canvas-dock">
+            <button type="button" class="dock-btn" title="缩小" @click="zoomCanvas(-0.1)">
+              <ZoomOut :size="14" :stroke-width="1.8" />
+            </button>
+            <span class="dock-scale kf-num">{{ Math.round(canvasScale * 100) }}%</span>
+            <button type="button" class="dock-btn" title="放大" @click="zoomCanvas(0.1)">
+              <ZoomIn :size="14" :stroke-width="1.8" />
+            </button>
+            <span class="dock-sep" />
+            <button type="button" class="dock-btn dock-fit" title="适应画布宽度" @click="fitCanvasToView(false)">
+              <Maximize2 :size="13" :stroke-width="1.8" />
+              <span>适应画布</span>
+            </button>
+            <span class="dock-sep" />
+            <n-popover trigger="click" placement="top">
+              <template #trigger>
+                <button type="button" class="dock-btn" title="画布操作提示">
+                  <HelpCircle :size="14" :stroke-width="1.8" />
+                </button>
+              </template>
+              <div class="kf-muted" style="max-width:260px;line-height:1.5">
+                画布按 <code class="kf-mono">needs</code> 自动分列并绘制 DAG 连线；拖拽左侧节点或点击连线中的 <b>+</b> 可插入步骤；悬停步骤可复制、禁用或调序。
+              </div>
+            </n-popover>
+          </div>
         </main>
 
-        <!-- 右栏：三段式检查器（工作流全局 | 当前分支 | 当前步骤） -->
-        <aside class="inspector-pane">
+        <!-- 右栏：可折叠三段式检查器（工作流全局 | 当前分支 | 当前步骤） -->
+        <aside v-show="!inspectorCollapsed" class="inspector-pane">
           <div class="insp-tabs">
             <button type="button" :class="{ active: inspectorTab === 'global' }" @click="inspectorTab = 'global'">工作流全局</button>
             <button type="button" :class="{ active: inspectorTab === 'job' }" @click="inspectorTab = 'job'">当前分支</button>
@@ -1515,23 +1624,30 @@ onBeforeUnmount(() => {
                     </n-form-item>
                   </template>
 
-                  <!-- 变量快捷插入芯片托盘 -->
-                  <div class="var-tray">
-                    <div class="var-tray-hd">
-                      <span>变量快捷插入</span>
+                  <!-- 条件显示、可折叠的变量快捷插入芯片托盘 -->
+                  <div v-if="stepSupportsVars || lastFocusedField === 'if'" class="var-tray">
+                    <button type="button" class="var-tray-hd" @click="varTrayOpen = !varTrayOpen">
+                      <span class="var-tray-title">
+                        <ChevronDown v-if="varTrayOpen" :size="13" />
+                        <ChevronRight v-else :size="13" />
+                        <span>变量快捷插入</span>
+                        <span class="var-count kf-num">{{ inputVarChips.length + envAndSecretChips.length + upstreamVarChips.length }}</span>
+                      </span>
                       <span class="var-target-tip">目标: {{ lastFocusedField === 'if' ? 'if 条件' : '执行内容' }}</span>
-                    </div>
-                    <div class="var-row">
-                      <span class="var-grp">入参</span>
-                      <button v-for="v in inputVarChips" :key="v" type="button" class="var-chip" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
-                    </div>
-                    <div v-if="envAndSecretChips.length" class="var-row">
-                      <span class="var-grp">环境</span>
-                      <button v-for="v in envAndSecretChips" :key="v" type="button" class="var-chip secret" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
-                    </div>
-                    <div v-if="upstreamVarChips.length" class="var-row">
-                      <span class="var-grp">上游</span>
-                      <button v-for="v in upstreamVarChips" :key="v" type="button" class="var-chip upstream" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                    </button>
+                    <div v-if="varTrayOpen" class="var-tray-body">
+                      <div class="var-row">
+                        <span class="var-grp">入参</span>
+                        <button v-for="v in inputVarChips" :key="v" type="button" class="var-chip" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                      </div>
+                      <div v-if="envAndSecretChips.length" class="var-row">
+                        <span class="var-grp">环境</span>
+                        <button v-for="v in envAndSecretChips" :key="v" type="button" class="var-chip secret" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                      </div>
+                      <div v-if="upstreamVarChips.length" class="var-row">
+                        <span class="var-grp">上游</span>
+                        <button v-for="v in upstreamVarChips" :key="v" type="button" class="var-chip upstream" :disabled="isReadOnly" @click="insertVarToken(v)">{{ v }}</button>
+                      </div>
                     </div>
                   </div>
 
@@ -1789,7 +1905,7 @@ onBeforeUnmount(() => {
                   :key="item.kind"
                   type="button"
                   class="picker-item"
-                  :style="{ background: item.bg, borderColor: item.border, color: item.color }"
+                  :style="{ '--node-accent': item.color }"
                   @click="pickInsertKind(item.kind)"
                 >
                   <span class="palette-dot" :style="{ background: item.color }"></span>
@@ -1845,6 +1961,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+        <div v-else-if="repoScanning" class="repo-scanning-box">正在扫描仓库工作流文件…</div>
         <n-empty v-else description="当前分支未扫描到 .kunai-flow/*.yml 工作流文件" size="small" />
       </n-spin>
     </n-modal>
@@ -1862,151 +1979,262 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.studio { display: flex; flex-direction: column; width: 100%; height: 100vh; background: var(--kf-bg, #f8fafc); color: var(--kf-ink, #0f172a); overflow: hidden; }
-.studio-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 14px; background: var(--kf-surface, #fff); border-bottom: 1px solid var(--kf-border, #e2e8f0); flex-shrink: 0; }
-.wf-title-input { width: 200px; }
-.spacer { flex: 1; }
+.studio { display: flex; flex-direction: column; width: 100%; height: 100vh; background: var(--kf-bg); color: var(--kf-ink); overflow: hidden; }
+.studio-bar { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; padding: 7px 12px; background: var(--kf-surface); border-bottom: 1px solid var(--kf-border); flex-shrink: 0; overflow-x: auto; }
+.wf-title-input { width: 184px; flex-shrink: 0; }
+.spacer { flex: 1; min-width: 8px; }
+.tb-group { display: inline-flex; align-items: center; gap: 2px; }
+.tb-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--kf-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kf-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+}
+.tb-icon-btn:hover:not(:disabled) { background: var(--kf-surface-soft); color: var(--kf-ink); border-color: var(--kf-border); }
+.tb-icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
-.repo-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 14px; background: #fffbeb; border-bottom: 1px solid #fde68a; color: #92400e; font-size: 12px; flex-shrink: 0; }
+.repo-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 14px; background: var(--kf-warn-bg); border-bottom: 1px solid var(--kf-warn-border); color: var(--kf-warn-ink); font-size: 12px; flex-shrink: 0; }
 .repo-banner-text { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .studio-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 
-/* 左栏：节点库 */
-.palette-pane { width: 212px; background: var(--kf-surface, #fff); border-right: 1px solid var(--kf-border, #e2e8f0); display: flex; flex-direction: column; flex-shrink: 0; transition: width 0.18s; }
-.palette-pane.collapsed { width: 42px; }
-.palette-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid var(--kf-border, #e2e8f0); }
-.palette-title { font-size: 12px; font-weight: 600; color: var(--kf-ink, #0f172a); }
-.palette-scroll { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 12px; }
-.palette-grp-label { font-size: 11px; font-weight: 600; color: var(--kf-muted, #94a3b8); margin-bottom: 6px; padding-left: 2px; }
+/* 左栏：精致节点库 */
+.palette-pane { width: 196px; background: var(--kf-surface); border-right: 1px solid var(--kf-border); display: flex; flex-direction: column; flex-shrink: 0; transition: width 0.18s; }
+.palette-pane.collapsed { width: 44px; }
+.palette-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 9px; border-bottom: 1px solid var(--kf-border); }
+.palette-title { font-size: 12px; font-weight: 600; color: var(--kf-ink); padding-left: 2px; }
+.palette-scroll { flex: 1; overflow-y: auto; padding: 10px 9px; display: flex; flex-direction: column; gap: 12px; }
+.palette-grp-label { font-size: 11px; font-weight: 600; color: var(--kf-muted); margin-bottom: 5px; padding-left: 2px; }
 .palette-list { display: flex; flex-direction: column; gap: 5px; }
-.palette-item { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-radius: 8px; border: 1px solid; font-size: 12px; font-weight: 500; cursor: grab; user-select: none; transition: transform 0.12s, box-shadow 0.12s; }
-.palette-item:hover { box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08); transform: translateY(-1px); }
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--kf-radius-sm);
+  border: 1px solid var(--kf-border);
+  border-left: 3px solid var(--node-accent, var(--kf-primary));
+  background: var(--kf-surface);
+  color: var(--kf-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: grab;
+  user-select: none;
+  transition: background-color 0.12s, border-color 0.12s, transform 0.12s;
+}
+.palette-item:hover {
+  background: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 8%, var(--kf-surface));
+  border-color: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 35%, var(--kf-border));
+  border-left-color: var(--node-accent, var(--kf-primary));
+  transform: translateY(-1px);
+}
 .palette-item.disabled { opacity: 0.45; pointer-events: none; }
 .palette-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .palette-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.palette-plus { font-size: 11px; opacity: 0.65; }
-.palette-foot { padding: 10px; border-top: 1px solid var(--kf-border, #e2e8f0); }
+.palette-plus { color: var(--kf-muted); opacity: 0.55; flex-shrink: 0; }
+.palette-foot { padding: 9px; border-top: 1px solid var(--kf-border); }
 
 /* 中栏：并行 DAG 泳道画布 */
-.canvas-pane { flex: 1; overflow: auto; padding: 18px 24px; background-color: var(--kf-bg, #f8fafc); background-image: radial-gradient(rgba(148, 163, 184, 0.35) 1px, transparent 1px); background-size: 20px 20px; position: relative; }
-.canvas-alerts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-.hint-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 8px; background: var(--kf-surface, #fff); border: 1px solid var(--kf-border, #e2e8f0); font-size: 11px; color: var(--kf-muted, #475569); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
-.hint-close { border: none; background: transparent; cursor: pointer; font-size: 14px; color: #64748b; padding: 0 4px; }
-.cycle-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; background: #fff1f2; border: 1px solid #fecdd3; color: #be123c; font-size: 11px; font-weight: 600; }
+.canvas-pane {
+  flex: 1;
+  overflow: auto;
+  padding: 18px 22px 68px;
+  background-color: var(--kf-bg);
+  background-image: radial-gradient(var(--kf-canvas-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+  position: relative;
+}
+.canvas-alerts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.cycle-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: var(--kf-radius-sm); background: var(--kf-danger-bg); border: 1px solid var(--kf-danger-border); color: var(--kf-danger-ink); font-size: 11.5px; font-weight: 600; }
 
-.dag-stage-wrap { position: relative; min-width: max-content; padding: 8px 16px 56px 4px; }
+.dag-stage-wrap { position: relative; min-width: max-content; padding: 8px 20px 56px 4px; }
 .dag-svg { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 1; }
 .dag-edge-active { stroke-dasharray: 6 4; animation: dagFlow 1.2s linear infinite; }
 @keyframes dagFlow { to { stroke-dashoffset: -20; } }
 
-.dag-row { position: relative; z-index: 2; display: flex; align-items: flex-start; gap: 58px; }
+.dag-row { position: relative; z-index: 2; display: flex; align-items: flex-start; gap: 44px; }
 
-.terminal-node { margin-top: 76px; position: relative; padding: 8px 14px; border-radius: 10px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.start-node { background: #0f172a; color: #fff; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16); }
-.end-node { background: #e2e8f0; color: #334155; }
+.terminal-node { margin-top: 76px; position: relative; padding: 7px 14px; border-radius: var(--kf-radius); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.start-node { background: var(--kf-primary); color: #fff; box-shadow: 0 2px 8px var(--kf-primary-soft); }
+.end-node { background: var(--kf-surface-soft); color: var(--kf-ink-2); border: 1px solid var(--kf-border-strong); }
 
-.dag-port { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid #94a3b8; position: absolute; z-index: 3; transition: border-color 0.15s, background 0.15s; }
-.dag-port.active { border-color: #2563eb; background: #dbeafe; }
-.port-right { right: -7px; top: 50%; transform: translateY(-50%); }
-.port-left { left: -7px; top: 50%; transform: translateY(-50%); }
-.lane-port-in { left: -7px; top: 26px; }
-.lane-port-out { right: -7px; top: 26px; }
+.dag-port { width: 11px; height: 11px; border-radius: 50%; background: var(--kf-surface); border: 2px solid var(--kf-border-strong); position: absolute; z-index: 3; transition: border-color 0.15s, background-color 0.15s; }
+.dag-port.active { border-color: var(--kf-primary); background: var(--kf-primary-soft); }
+.port-right { right: -6px; top: 50%; transform: translateY(-50%); }
+.port-left { left: -6px; top: 50%; transform: translateY(-50%); }
+.lane-port-in { left: -6px; top: 26px; }
+.lane-port-out { right: -6px; top: 26px; }
 
-.stage-col { display: flex; flex-direction: column; gap: 18px; flex-shrink: 0; }
+.stage-col { display: flex; flex-direction: column; gap: 16px; flex-shrink: 0; }
 .stage-col-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; }
-.stage-badge { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 999px; background: #e2e8f0; color: #475569; }
-.stage-badge.parallel { background: #f3e8ff; color: #7e22ce; border: 1px solid #d8b4fe; }
-.stage-add-btn { border: none; background: transparent; color: #2563eb; font-size: 11px; font-weight: 600; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
-.stage-add-btn:hover { background: rgba(37, 99, 235, 0.1); }
+.stage-badge { font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 999px; background: var(--kf-surface-soft); color: var(--kf-ink-2); border: 1px solid var(--kf-border); }
+.stage-badge.parallel { background: var(--kf-purple-bg); color: var(--kf-purple-ink); border-color: var(--kf-purple-border); }
+.stage-add-btn { border: none; background: transparent; color: var(--kf-primary); font-size: 11px; font-weight: 600; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.stage-add-btn:hover { background: var(--kf-primary-soft); }
 
 /* Job 泳道容器 */
-.job-lane { position: relative; width: 296px; border-radius: 14px; border: 2px dashed var(--kf-border, #cbd5e1); background: var(--kf-surface, #fff); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05); transition: border-color 0.15s, box-shadow 0.15s; }
-.job-lane.selected { border-style: solid; border-color: #60a5fa; }
-.job-lane.ring { border-style: solid; border-color: #2563eb; box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.14); }
-.job-lane.drag-over { border-color: #2563eb; background: rgba(37, 99, 235, 0.04); }
+.job-lane { position: relative; width: 268px; border-radius: var(--kf-radius); border: 1.5px dashed var(--kf-border-strong); background: var(--kf-surface); box-shadow: var(--kf-shadow); transition: border-color 0.15s, box-shadow 0.15s; }
+.job-lane.selected { border-style: solid; border-color: var(--kf-primary-border); }
+.job-lane.ring { border-style: solid; border-color: var(--kf-primary); box-shadow: 0 0 0 3px var(--kf-primary-soft); }
+.job-lane.drag-over { border-color: var(--kf-primary); background: var(--kf-primary-soft); }
 
-.job-lane-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--kf-border, #e2e8f0); background: var(--kf-surface-soft, #f8fafc); border-radius: 12px 12px 0 0; cursor: pointer; }
+.job-lane-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 9px 11px; border-bottom: 1px solid var(--kf-border); background: var(--kf-surface-soft); border-radius: calc(var(--kf-radius) - 1px) calc(var(--kf-radius) - 1px) 0 0; cursor: pointer; }
 .job-lane-meta { min-width: 0; flex: 1; }
 .job-lane-title-row { display: flex; align-items: center; gap: 6px; }
-.job-lane-name { font-size: 13px; color: var(--kf-ink, #0f172a); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.job-target-pill { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--kf-surface, #fff); border: 1px solid var(--kf-border, #e2e8f0); color: var(--kf-muted, #64748b); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.job-lane-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; font-size: 10px; color: var(--kf-muted, #64748b); }
-.needs-pill { background: #eff6ff; color: #2563eb; padding: 0 5px; border-radius: 4px; }
-.lane-del-btn { border: none; background: transparent; color: #94a3b8; cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
-.lane-del-btn:hover { color: #e11d48; background: rgba(225, 29, 72, 0.08); }
+.job-lane-name { font-size: 13px; color: var(--kf-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-target-pill { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--kf-surface); border: 1px solid var(--kf-border); color: var(--kf-muted); font-family: 'JetBrains Mono', Menlo, monospace; }
+.job-lane-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; font-size: 10.5px; color: var(--kf-muted); }
+.needs-pill { background: var(--kf-info-bg); color: var(--kf-info-ink); border: 1px solid var(--kf-info-border); padding: 0 5px; border-radius: 4px; }
+.lane-del-btn { border: none; background: transparent; color: var(--kf-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
+.lane-del-btn:hover { color: var(--kf-danger-ink); background: var(--kf-danger-bg); }
 
-.job-lane-body { padding: 12px; display: flex; flex-direction: column; align-items: center; }
+.job-lane-body { padding: 10px; display: flex; flex-direction: column; align-items: center; }
 
-.step-edge { height: 28px; width: 100%; display: flex; align-items: center; justify-content: center; position: relative; }
-.step-edge-line { width: 2px; height: 100%; background: #cbd5e1; }
-.edge-insert-btn { position: absolute; width: 20px; height: 20px; border-radius: 50%; border: none; background: #2563eb; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35); opacity: 0.25; transition: opacity 0.15s, transform 0.15s; }
+.step-edge { height: 24px; width: 100%; display: flex; align-items: center; justify-content: center; position: relative; }
+.step-edge-line { width: 2px; height: 100%; background: var(--kf-border-strong); }
+.edge-insert-btn { position: absolute; width: 18px; height: 18px; border-radius: 50%; border: none; background: var(--kf-primary); color: #fff; font-size: 12px; font-weight: 700; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px var(--kf-primary-soft); opacity: 0.3; transition: opacity 0.15s, transform 0.15s; }
 .step-edge:hover .edge-insert-btn, .edge-insert-btn:focus { opacity: 1; transform: scale(1.1); }
 
 /* 步骤卡片 */
-.step-card { width: 100%; border-radius: 10px; border: 1px solid var(--kf-border, #e2e8f0); background: var(--kf-surface, #fff); overflow: hidden; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
-.step-card:hover { border-color: #60a5fa; }
-.step-card.selected { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); }
-.step-card.disabled { opacity: 0.7; border-style: dashed; }
+.step-card { width: 100%; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); background: var(--kf-surface); overflow: hidden; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+.step-card:hover { border-color: var(--kf-primary-border); }
+.step-card.selected { border-color: var(--kf-primary); box-shadow: 0 0 0 3px var(--kf-primary-soft); }
+.step-card.disabled { opacity: 0.72; border-style: dashed; }
 
-.step-card-hd { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 9px; font-size: 11px; font-weight: 600; }
+.step-card-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 11%, var(--kf-surface));
+  color: var(--node-accent, var(--kf-primary));
+  border-bottom: 1px solid color-mix(in srgb, var(--node-accent, var(--kf-primary)) 18%, var(--kf-border));
+}
+.step-card-hd.disabled {
+  background: var(--kf-surface-soft);
+  color: var(--kf-muted);
+  border-bottom-color: var(--kf-border);
+}
 .step-kind-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.step-quick-actions { display: flex; align-items: center; gap: 2px; background: rgba(255, 255, 255, 0.9); border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 5px; padding: 1px 4px; opacity: 0; transition: opacity 0.12s; }
+.step-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--kf-surface);
+  border: 1px solid var(--kf-border);
+  border-radius: 5px;
+  padding: 1px 3px;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 0.12s;
+}
 .step-card:hover .step-quick-actions, .step-card.selected .step-quick-actions { opacity: 1; }
-.step-quick-actions button { border: none; background: transparent; cursor: pointer; font-size: 10px; color: #475569; padding: 1px 3px; border-radius: 3px; }
-.step-quick-actions button:hover { color: #2563eb; background: rgba(37, 99, 235, 0.08); }
-.step-quick-actions .act-disable { color: #d97706; }
-.step-quick-actions .act-enable { color: #059669; font-weight: 700; }
-.step-quick-actions .act-del:hover { color: #e11d48; }
-.step-idx { font-size: 10px; opacity: 0.7; }
+.step-quick-actions button { border: none; background: transparent; cursor: pointer; font-size: 10.5px; color: var(--kf-ink-2); padding: 1px 3px; border-radius: 3px; display: inline-flex; align-items: center; }
+.step-quick-actions button:hover { color: var(--kf-primary); background: var(--kf-primary-soft); }
+.step-quick-actions .act-disable { color: var(--kf-warn-ink); }
+.step-quick-actions .act-enable { color: var(--kf-success-ink); font-weight: 700; }
+.step-quick-actions .act-del:hover { color: var(--kf-danger-ink); background: var(--kf-danger-bg); }
+.step-idx { font-size: 10.5px; opacity: 0.7; }
 
-.step-card-body { padding: 8px 10px; }
-.step-name { font-size: 12px; font-weight: 600; color: var(--kf-ink, #0f172a); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.step-name.strike { text-decoration: line-through; color: var(--kf-muted, #64748b); }
-.step-summary { font-size: 11px; color: var(--kf-muted, #64748b); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
-.step-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-.s-badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--kf-surface-soft, #f1f5f9); color: var(--kf-muted, #475569); }
-.disabled-badge { background: #e2e8f0; color: #475569; font-weight: 600; }
-.if-badge { background: #f3e8ff; color: #7e22ce; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.warn-badge { background: #fffbeb; color: #b45309; }
+.step-card-body { padding: 7px 9px; }
+.step-name { font-size: 12px; font-weight: 600; color: var(--kf-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-name.strike { text-decoration: line-through; color: var(--kf-muted); }
+.step-summary { font-size: 11px; color: var(--kf-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.step-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.s-badge { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--kf-surface-soft); color: var(--kf-ink-2); border: 1px solid var(--kf-border); }
+.disabled-badge { background: var(--kf-surface-soft); color: var(--kf-muted); font-weight: 600; }
+.if-badge { background: var(--kf-purple-bg); color: var(--kf-purple-ink); border-color: var(--kf-purple-border); font-family: 'JetBrains Mono', Menlo, monospace; }
+.warn-badge { background: var(--kf-warn-bg); color: var(--kf-warn-ink); border-color: var(--kf-warn-border); }
 
-.lane-empty { padding: 20px 8px; font-size: 12px; color: var(--kf-muted, #94a3b8); text-align: center; }
-.append-step-btn { margin-top: 10px; width: 100%; padding: 6px 10px; border-radius: 8px; border: 1px dashed var(--kf-border, #cbd5e1); background: transparent; color: var(--kf-muted, #64748b); font-size: 12px; cursor: pointer; transition: all 0.15s; }
-.append-step-btn:hover { border-color: #2563eb; color: #2563eb; background: rgba(37, 99, 235, 0.05); }
+.lane-empty { padding: 18px 8px; font-size: 12px; color: var(--kf-muted); text-align: center; }
+.append-step-btn { margin-top: 9px; width: 100%; padding: 6px 10px; border-radius: var(--kf-radius-sm); border: 1px dashed var(--kf-border-strong); background: transparent; color: var(--kf-muted); font-size: 12px; cursor: pointer; transition: all 0.15s; }
+.append-step-btn:hover { border-color: var(--kf-primary); color: var(--kf-primary); background: var(--kf-primary-soft); }
+
+/* 浮动缩放工具条 */
+.canvas-dock {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: var(--kf-surface);
+  border: 1px solid var(--kf-border-strong);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+}
+.dock-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--kf-ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  transition: background-color 0.12s, color 0.12s;
+}
+.dock-btn:hover { background: var(--kf-surface-soft); color: var(--kf-primary); }
+.dock-fit { padding: 0 9px; font-weight: 500; }
+.dock-scale { font-size: 11.5px; min-width: 38px; text-align: center; color: var(--kf-ink-2); font-weight: 500; }
+.dock-sep { width: 1px; height: 14px; background: var(--kf-border); margin: 0 2px; }
 
 /* 右栏：三段式检查器 */
-.inspector-pane { width: 328px; background: var(--kf-surface, #fff); border-left: 1px solid var(--kf-border, #e2e8f0); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
-.insp-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 8px; background: var(--kf-surface-soft, #f8fafc); border-bottom: 1px solid var(--kf-border, #e2e8f0); }
-.insp-tabs button { border: 1px solid transparent; background: transparent; padding: 6px 4px; border-radius: 6px; font-size: 12px; font-weight: 500; color: var(--kf-muted, #64748b); cursor: pointer; transition: all 0.15s; }
-.insp-tabs button.active { background: var(--kf-surface, #fff); color: #2563eb; border-color: var(--kf-border, #e2e8f0); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); font-weight: 600; }
+.inspector-pane { width: 312px; background: var(--kf-surface); border-left: 1px solid var(--kf-border); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+.insp-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 8px; background: var(--kf-surface-soft); border-bottom: 1px solid var(--kf-border); }
+.insp-tabs button { border: 1px solid transparent; background: transparent; padding: 6px 4px; border-radius: var(--kf-radius-sm); font-size: 12px; font-weight: 500; color: var(--kf-muted); cursor: pointer; transition: all 0.15s; }
+.insp-tabs button.active { background: var(--kf-surface); color: var(--kf-primary); border-color: var(--kf-border); box-shadow: var(--kf-shadow-sm); font-weight: 600; }
 .insp-scroll { flex: 1; overflow-y: auto; padding: 14px; }
 
-.sec-title { font-size: 12px; font-weight: 600; color: var(--kf-ink, #334155); margin: 14px 0 8px; padding-top: 10px; border-top: 1px solid var(--kf-border, #f1f5f9); display: flex; justify-content: space-between; align-items: center; }
+.sec-title { font-size: 12px; font-weight: 600; color: var(--kf-ink); margin: 14px 0 8px; padding-top: 10px; border-top: 1px solid var(--kf-border); display: flex; justify-content: space-between; align-items: center; }
 
-.var-tray { margin: 2px 0 12px; padding: 9px 10px; border-radius: 8px; background: var(--kf-surface-soft, #f8fafc); border: 1px solid var(--kf-border, #e2e8f0); display: flex; flex-direction: column; gap: 6px; }
-.var-tray-hd { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 600; color: var(--kf-muted, #475569); }
-.var-target-tip { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #2563eb; font-size: 10px; }
+.var-tray { margin: 2px 0 12px; border-radius: var(--kf-radius-sm); background: var(--kf-surface-soft); border: 1px solid var(--kf-border); overflow: hidden; }
+.var-tray-hd { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 7px 9px; border: none; background: transparent; cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--kf-ink-2); }
+.var-tray-hd:hover { background: var(--kf-surface-hover); }
+.var-tray-title { display: inline-flex; align-items: center; gap: 5px; }
+.var-count { font-size: 10.5px; padding: 0 5px; border-radius: 99px; background: var(--kf-surface); border: 1px solid var(--kf-border); color: var(--kf-muted); }
+.var-target-tip { font-family: 'JetBrains Mono', Menlo, monospace; color: var(--kf-primary); font-size: 10.5px; font-weight: 500; }
+.var-tray-body { display: flex; flex-direction: column; gap: 6px; padding: 0 9px 9px; border-top: 1px dashed var(--kf-border); padding-top: 8px; }
 .var-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.var-grp { font-size: 10px; color: var(--kf-muted, #94a3b8); margin-right: 2px; }
-.var-chip { font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--kf-border, #cbd5e1); background: var(--kf-surface, #fff); color: var(--kf-ink, #334155); cursor: pointer; }
-.var-chip:hover { border-color: #2563eb; color: #2563eb; }
-.var-chip.secret { background: #fffbeb; border-color: #fde68a; color: #92400e; }
-.var-chip.upstream { background: #f5f3ff; border-color: #ddd6fe; color: #6d28d9; }
+.var-grp { font-size: 10.5px; color: var(--kf-muted); margin-right: 2px; }
+.var-chip { font-size: 10.5px; font-family: 'JetBrains Mono', Menlo, monospace; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--kf-border); background: var(--kf-surface); color: var(--kf-ink-2); cursor: pointer; }
+.var-chip:hover { border-color: var(--kf-primary); color: var(--kf-primary); }
+.var-chip.secret { background: var(--kf-warn-bg); border-color: var(--kf-warn-border); color: var(--kf-warn-ink); }
+.var-chip.upstream { background: var(--kf-purple-bg); border-color: var(--kf-purple-border); color: var(--kf-purple-ink); }
 
 .if-presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
-.switch-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; padding: 6px 0; color: var(--kf-ink, #334155); }
+.switch-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; padding: 6px 0; color: var(--kf-ink-2); }
 .insp-step-actions { display: flex; gap: 8px; margin-top: 12px; }
 
 .needs-list { display: flex; flex-direction: column; gap: 6px; }
-.needs-item { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--kf-border, #e2e8f0); cursor: pointer; font-size: 12px; }
-.needs-item:hover { background: var(--kf-surface-soft, #f8fafc); }
-.needs-item-name { font-weight: 500; color: var(--kf-ink, #0f172a); }
-.needs-item-key { margin-left: auto; font-size: 10px; color: var(--kf-muted, #94a3b8); }
+.needs-item { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); cursor: pointer; font-size: 12px; }
+.needs-item:hover { background: var(--kf-surface-soft); }
+.needs-item-name { font-weight: 500; color: var(--kf-ink); }
+.needs-item-key { margin-left: auto; font-size: 10.5px; color: var(--kf-muted); }
 
 .tc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
-.tc-item label { display: block; font-size: 11px; color: var(--kf-muted, #64748b); margin-bottom: 3px; }
+.tc-item label { display: block; font-size: 11px; color: var(--kf-muted); margin-bottom: 3px; }
 .env-row { display: grid; grid-template-columns: 1fr 72px 1fr 22px; gap: 5px; align-items: center; margin-bottom: 6px; }
-.ti-card { border: 1px solid var(--kf-border, #e2e8f0); border-radius: 6px; padding: 6px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 5px; background: var(--kf-surface-soft, #f8fafc); }
+.ti-card { border: 1px solid var(--kf-border); border-radius: var(--kf-radius-sm); padding: 6px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 5px; background: var(--kf-surface-soft); }
 .ti-row { display: flex; gap: 5px; align-items: center; }
 .ti-row > .n-input, .ti-row > .n-select { flex: 1 1 0; min-width: 0; }
 .ti-row > .n-checkbox, .ti-row > .n-button { flex: none; }
@@ -2020,28 +2248,35 @@ onBeforeUnmount(() => {
 
 /* 浮动节点选择器 */
 .picker-backdrop { position: fixed; inset: 0; z-index: 2000; background: transparent; }
-.picker-box { position: fixed; width: 300px; max-height: 380px; background: var(--kf-surface, #fff); border: 1px solid var(--kf-border, #e2e8f0); border-radius: 12px; box-shadow: 0 20px 45px rgba(15, 23, 42, 0.2); display: flex; flex-direction: column; overflow: hidden; }
-.picker-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--kf-surface-soft, #f8fafc); border-bottom: 1px solid var(--kf-border, #e2e8f0); font-size: 12px; font-weight: 600; color: var(--kf-ink, #0f172a); }
-.picker-close { border: none; background: transparent; cursor: pointer; color: #64748b; font-size: 13px; }
-.picker-search-wrap { padding: 8px 10px; border-bottom: 1px solid var(--kf-border, #f1f5f9); }
+.picker-box { position: fixed; width: 300px; max-height: 380px; background: var(--kf-surface); border: 1px solid var(--kf-border-strong); border-radius: var(--kf-radius); box-shadow: 0 20px 45px rgba(0, 0, 0, 0.24); display: flex; flex-direction: column; overflow: hidden; }
+.picker-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--kf-surface-soft); border-bottom: 1px solid var(--kf-border); font-size: 12px; font-weight: 600; color: var(--kf-ink); }
+.picker-close { border: none; background: transparent; cursor: pointer; color: var(--kf-muted); font-size: 13px; }
+.picker-search-wrap { padding: 8px 10px; border-bottom: 1px solid var(--kf-border); }
 .picker-list { flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 10px; }
-.picker-grp-hd { font-size: 10px; font-weight: 600; color: var(--kf-muted, #94a3b8); margin-bottom: 4px; padding-left: 2px; }
-.picker-item { width: 100%; display: flex; align-items: center; gap: 7px; padding: 6px 9px; margin-bottom: 4px; border-radius: 8px; border: 1px solid; font-size: 12px; font-weight: 500; cursor: pointer; text-align: left; }
-.picker-item:hover { filter: brightness(0.97); }
+.picker-grp-hd { font-size: 10.5px; font-weight: 600; color: var(--kf-muted); margin-bottom: 4px; padding-left: 2px; }
+.picker-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  margin-bottom: 4px;
+  border-radius: var(--kf-radius-sm);
+  border: 1px solid var(--kf-border);
+  border-left: 3px solid var(--node-accent, var(--kf-primary));
+  background: var(--kf-surface);
+  color: var(--kf-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+.picker-item:hover { background: color-mix(in srgb, var(--node-accent, var(--kf-primary)) 9%, var(--kf-surface)); }
 .picker-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.picker-item-kind { font-size: 10px; opacity: 0.7; }
-.picker-empty { padding: 24px 0; text-align: center; font-size: 12px; color: #94a3b8; }
+.picker-item-kind { font-size: 10.5px; color: var(--kf-muted); }
+.picker-empty { padding: 24px 0; text-align: center; font-size: 12px; color: var(--kf-muted); }
 
 .repo-file-list { display: flex; flex-direction: column; gap: 8px; }
-.repo-file-item { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--kf-border, #e2e8f0); }
-
-/* 暗色模式适配 */
-:global(html.kf-dark) .repo-banner { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; }
-:global(html.kf-dark) .start-node { background: #2563eb; }
-:global(html.kf-dark) .end-node { background: #1e293b; color: #cbd5e1; }
-:global(html.kf-dark) .stage-badge { background: #1e293b; color: #cbd5e1; }
-:global(html.kf-dark) .stage-badge.parallel { background: rgba(126, 34, 206, 0.25); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.45); }
-:global(html.kf-dark) .step-quick-actions { background: rgba(15, 23, 42, 0.92); border-color: rgba(148, 163, 184, 0.25); }
-:global(html.kf-dark) .step-quick-actions button { color: #cbd5e1; }
-:global(html.kf-dark) .needs-pill { background: rgba(37, 99, 235, 0.2); color: #93c5fd; }
+.repo-file-item { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); }
+.repo-scanning-box { padding: 28px 0; text-align: center; font-size: 12.5px; color: var(--kf-muted); }
 </style>

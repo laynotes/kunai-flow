@@ -2,6 +2,10 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
+import {
+  Plus, Play, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
+  ChevronRight, ChevronDown, RefreshCw, Search
+} from 'lucide-vue-next'
 import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
 import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
 import { api, errMsg } from '@/api'
@@ -500,18 +504,7 @@ async function rerunBuild(p: any, b: any) {
 </script>
 
 <template>
-  <div class="kf-page">
-    <div class="kf-head">
-      <div>
-        <h1 class="kf-title">任务区 <n-tag size="small" :bordered="false" type="info" style="vertical-align:middle">{{ projects.length }} 个项目 · {{ pipelines.length }} 条工作流</n-tag></h1>
-        <div class="kf-sub">左侧项目树管理 · 点击项目看概览 · 点击工作流看配置与打包历史 · 悬停显示快捷操作，右键也可管理</div>
-      </div>
-      <div class="kf-flex" style="gap:8px">
-        <span class="kf-muted" :title="loadError || undefined" :style="loadError ? 'color:#dc2626' : ''">{{ loadError ? '更新失败，稍后自动重试' : updatedText }}</span>
-        <n-button size="small" :loading="refreshing" @click="refreshNow">刷新</n-button>
-      </div>
-    </div>
-
+  <div class="kf-page pipe-page">
     <n-empty v-if="!projects.length" description="还没有项目，先创建一个项目再添加工作流" style="margin:60px 0">
       <template #extra><n-button type="primary" @click="openProjectModal()">新建项目</n-button></template>
     </n-empty>
@@ -519,31 +512,48 @@ async function rerunBuild(p: any, b: any) {
     <div v-else class="pipe-layout">
       <!-- 左侧项目树（支持折叠释放宽度） -->
       <aside v-if="treeCollapsed" class="tree-collapsed-bar">
-        <n-button size="tiny" quaternary @click="treeCollapsed = false" title="展开项目树">▸</n-button>
+        <button type="button" class="tree-icon-btn" @click="treeCollapsed = false" title="展开项目树">
+          <PanelLeftOpen :size="15" :stroke-width="1.8" />
+        </button>
       </aside>
       <aside v-else class="tree-panel">
         <div class="tree-hd">
-          <div class="kf-flex" style="justify-content:space-between">
-            <b>项目树</b>
-            <div class="kf-flex" style="gap:4px">
-              <n-button size="tiny" secondary type="primary" @click="openProjectModal()">+ 新建项目</n-button>
-              <n-button size="tiny" quaternary @click="treeCollapsed = true" title="收起项目树">◂</n-button>
+          <div class="tree-hd-top">
+            <div class="tree-hd-title">
+              <b>项目树</b>
+              <span class="tree-count kf-num">{{ projects.length }} / {{ pipelines.length }}</span>
+            </div>
+            <div class="tree-hd-acts">
+              <button type="button" class="tree-icon-btn" :class="{ spinning: refreshing }" :title="loadError ? '更新失败，点击重试' : (updatedText || '刷新')" @click="refreshNow">
+                <RefreshCw :size="13.5" :stroke-width="1.8" />
+              </button>
+              <button type="button" class="tree-icon-btn primary" title="新建项目" @click="openProjectModal()">
+                <Plus :size="14" :stroke-width="2" />
+              </button>
+              <button type="button" class="tree-icon-btn" title="收起项目树" @click="treeCollapsed = true">
+                <PanelLeftClose :size="14" :stroke-width="1.8" />
+              </button>
             </div>
           </div>
-          <n-input ref="searchRef" v-model:value="treeKw" clearable placeholder="搜索项目 / 工作流（按 / 聚焦）" size="small"
-            @keydown.esc="treeKw = ''" @keydown.enter="onSearchEnter" />
+          <n-input ref="searchRef" v-model:value="treeKw" clearable placeholder="搜索项目或工作流 (/)" size="small"
+            @keydown.esc="treeKw = ''" @keydown.enter="onSearchEnter">
+            <template #prefix><Search :size="13" style="color:var(--kf-muted)" /></template>
+          </n-input>
         </div>
         <div class="tree-list" @contextmenu.self.prevent="showCtx($event, 'blank')">
           <div v-for="g in treeProjects" :key="g.project.id" class="p-node">
             <div class="p-row" :class="{ active: selection.kind === 'project' && selection.id === g.project.id }"
               tabindex="0" role="button" @click="selectProject(g.project.id)" @keydown.enter="selectProject(g.project.id)"
               @keydown.space.prevent="selectProject(g.project.id)" @contextmenu="showCtx($event, 'project', g.project)">
-              <span class="pg-arrow" @click.stop="toggleCollapse(g.project.id)">{{ isCollapsed(g.project.id) ? '▸' : '▾' }}</span>
+              <span class="pg-arrow" @click.stop="toggleCollapse(g.project.id)">
+                <ChevronRight v-if="isCollapsed(g.project.id)" :size="13" />
+                <ChevronDown v-else :size="13" />
+              </span>
               <span class="p-name"><template v-for="(part, i) in hlParts(g.project.name)" :key="i"><mark v-if="part.hit" class="hl">{{ part.t }}</mark><template v-else>{{ part.t }}</template></template></span>
-              <span class="mini">{{ g.pipelines.length }} 条</span>
+              <span class="mini kf-num">{{ g.pipelines.length }}</span>
               <span class="row-actions">
-                <button class="row-act" title="新建工作流" @click.stop="openNewInProject(g.project)">＋</button>
-                <button class="row-act" title="更多操作" @click="openCtxAt($event, 'project', g.project)">⋯</button>
+                <button type="button" class="row-act" title="新建工作流" @click.stop="openNewInProject(g.project)"><Plus :size="13" /></button>
+                <button type="button" class="row-act" title="更多操作" @click="openCtxAt($event, 'project', g.project)"><MoreHorizontal :size="13" /></button>
               </span>
             </div>
             <div v-if="!isCollapsed(g.project.id)" class="w-list">
@@ -553,15 +563,18 @@ async function rerunBuild(p: any, b: any) {
                   tabindex="0" role="button" @click="selectWorkflow(pl.id, g.project.id)"
                   @keydown.enter="selectWorkflow(pl.id, g.project.id)" @keydown.space.prevent="selectWorkflow(pl.id, g.project.id)"
                   @contextmenu="showCtx($event, 'workflow', pl)">
-                  <span v-if="workflowJobs(pl).length > 1" class="wf-arrow" @click.stop="toggleWfCollapse(pl.id)">{{ isWfCollapsed(pl.id) ? '▸' : '▾' }}</span>
+                  <span v-if="workflowJobs(pl).length > 1" class="wf-arrow" @click.stop="toggleWfCollapse(pl.id)">
+                    <ChevronRight v-if="isWfCollapsed(pl.id)" :size="12" />
+                    <ChevronDown v-else :size="12" />
+                  </span>
                   <span v-else class="wf-arrow"></span>
                   <span class="dot" :class="statusDot(pl.id)"></span>
-                  <span class="w-title"><template v-for="(part, i) in hlParts(pl.name)" :key="i"><mark v-if="part.hit" class="hl">{{ part.t }}</mark><template v-else>{{ part.t }}</template></template></span>
-                  <span v-if="workflowJobs(pl).length > 1" class="mini">{{ workflowJobs(pl).length }} 任务</span>
-                  <span v-else class="mini">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</span>
+                  <span class="w-title" :title="pl.name"><template v-for="(part, i) in hlParts(pl.name)" :key="i"><mark v-if="part.hit" class="hl">{{ part.t }}</mark><template v-else>{{ part.t }}</template></template></span>
+                  <span v-if="workflowJobs(pl).length > 1" class="mini kf-num">{{ workflowJobs(pl).length }} 任务</span>
+                  <span v-else class="mini" :title="pl.target_kind === 'local' ? '本机执行' : pl.target_kind === 'docker' ? 'Docker' : 'SSH'">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'DK' : 'SSH' }}</span>
                   <span class="row-actions">
-                    <button class="row-act" title="手动触发" @click.stop="openRun(pl)">▶</button>
-                    <button class="row-act" title="更多操作" @click="openCtxAt($event, 'workflow', pl)">⋯</button>
+                    <button type="button" class="row-act" title="手动触发" @click.stop="openRun(pl)"><Play :size="11.5" /></button>
+                    <button type="button" class="row-act" title="更多操作" @click="openCtxAt($event, 'workflow', pl)"><MoreHorizontal :size="13" /></button>
                   </span>
                 </div>
                 <div v-if="workflowJobs(pl).length > 1 && !isWfCollapsed(pl.id)" class="job-list">
@@ -569,11 +582,11 @@ async function rerunBuild(p: any, b: any) {
                     @click="openJob(pl, j, g.project.id)" @keydown.enter="openJob(pl, j, g.project.id)" @contextmenu="showCtx($event, 'workflow', pl)">
                     <span class="dot" :class="jobDot(jobStatus(pl, j))"></span>
                     <span class="w-title">{{ j.name }}</span>
-                    <span class="mini">{{ j.target === 'ssh' ? (j.server || 'SSH') : j.target === 'docker' ? 'Docker' : '本机' }}</span>
+                    <span class="mini">{{ j.target === 'ssh' ? (j.server || 'SSH') : j.target === 'docker' ? 'DK' : '本机' }}</span>
                   </div>
                 </div>
               </template>
-              <div v-if="!g.pipelines.length" class="kf-muted" style="padding:6px 10px;font-size:11px">还没有工作流，<span class="link" tabindex="0" role="button" @click="openNewInProject(g.project)" @keydown.enter="openNewInProject(g.project)">+ 新建工作流</span></div>
+              <div v-if="!g.pipelines.length" class="kf-muted" style="padding:6px 10px;font-size:11.5px">还没有工作流，<span class="link" tabindex="0" role="button" @click="openNewInProject(g.project)" @keydown.enter="openNewInProject(g.project)">+ 新建</span></div>
             </div>
           </div>
           <div v-if="!treeProjects.length" class="kf-muted" style="padding:18px;text-align:center">无匹配项目或工作流</div>
@@ -605,10 +618,10 @@ async function rerunBuild(p: any, b: any) {
           </div>
 
           <div class="kpi-grid">
-            <n-card size="small" class="kpi-link" @click="router.push('/builds')"><div class="kpi-lb">累计构建</div><div class="kpi-vl">{{ projectStats(selectedProject).total }}</div><div class="kpi-ft">成功 {{ projectStats(selectedProject).succ }} · 失败 {{ projectStats(selectedProject).total - projectStats(selectedProject).succ }}</div></n-card>
-            <n-card size="small"><div class="kpi-lb">构建成功率</div><div class="kpi-vl" :style="{ color: (projectStats(selectedProject).rate ?? 0) >= 80 ? '#15803d' : '#b45309' }">{{ projectStats(selectedProject).rate === null ? '—' : projectStats(selectedProject).rate + '%' }}</div><div class="kpi-ft">仅统计已结束构建</div></n-card>
-            <n-card size="small" class="kpi-link" @click="openBuild(projectStats(selectedProject).last?.id)"><div class="kpi-lb">最近一次构建</div><div class="kpi-vl" style="font-size:16px;padding-top:5px">{{ projectStats(selectedProject).last ? `${durationText(projectStats(selectedProject).last)} · ${buildStatusMap[projectStats(selectedProject).last.status]?.label || projectStats(selectedProject).last.status}` : '—' }}</div><div class="kpi-ft">{{ projectStats(selectedProject).last ? '#' + projectStats(selectedProject).last.id.slice(0, 8) : '尚未触发' }}</div></n-card>
-            <n-card size="small"><div class="kpi-lb">部署环境</div><div class="kpi-vl">{{ envsOf(selectedProject.id).length }}</div><div class="kpi-ft">{{ envsOf(selectedProject.id).map((e: any) => e.name).join(' / ') || '未配置' }}</div></n-card>
+            <div class="kf-kpi-card clickable" @click="router.push('/builds')"><div class="kpi-lb">累计构建</div><div class="kpi-vl">{{ projectStats(selectedProject).total }}</div><div class="kpi-ft">成功 {{ projectStats(selectedProject).succ }} · 失败 {{ projectStats(selectedProject).total - projectStats(selectedProject).succ }}</div></div>
+            <div class="kf-kpi-card"><div class="kpi-lb">构建成功率</div><div class="kpi-vl" :style="{ color: (projectStats(selectedProject).rate ?? 0) >= 80 ? 'var(--kf-success-ink)' : 'var(--kf-warn-ink)' }">{{ projectStats(selectedProject).rate === null ? '—' : projectStats(selectedProject).rate + '%' }}</div><div class="kpi-ft">仅统计已结束构建</div></div>
+            <div class="kf-kpi-card clickable" @click="openBuild(projectStats(selectedProject).last?.id)"><div class="kpi-lb">最近一次构建</div><div class="kpi-vl" style="font-size:16px;padding-top:4px">{{ projectStats(selectedProject).last ? `${durationText(projectStats(selectedProject).last)} · ${buildStatusMap[projectStats(selectedProject).last.status]?.label || projectStats(selectedProject).last.status}` : '—' }}</div><div class="kpi-ft">{{ projectStats(selectedProject).last ? '#' + projectStats(selectedProject).last.id.slice(0, 8) : '尚未触发' }}</div></div>
+            <div class="kf-kpi-card"><div class="kpi-lb">部署环境</div><div class="kpi-vl">{{ envsOf(selectedProject.id).length }}</div><div class="kpi-ft">{{ envsOf(selectedProject.id).map((e: any) => e.name).join(' / ') || '未配置' }}</div></div>
           </div>
 
           <n-card size="small" class="d-card">
@@ -677,7 +690,7 @@ async function rerunBuild(p: any, b: any) {
             <n-card size="small" class="d-card">
               <template #header><b>环境与健康检查</b></template>
               <div v-if="envsOf(selectedProject.id).length">
-                <div v-for="e in envsOf(selectedProject.id)" :key="e.id" class="kf-flex" style="justify-content:space-between;padding:5px 0;border-bottom:1px dashed #eef2f7">
+                <div v-for="e in envsOf(selectedProject.id)" :key="e.id" class="env-kv-row">
                   <span><b>{{ e.name }}</b> <n-tag size="tiny" :bordered="false" type="info">{{ e.env_type }}</n-tag></span>
                   <span class="kf-muted kf-mono" style="font-size:11px">{{ e.config?.base_url || '未配置健康检查' }}</span>
                 </div>
@@ -765,8 +778,8 @@ async function rerunBuild(p: any, b: any) {
                   </div>
                   <div class="pp-steps-row">
                     <template v-for="(s, si) in (j.steps || [])" :key="si">
-                      <div class="pp-step clickable-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }" @click="openFlowEditor(selectedWorkflow.id, s.id)">
-                        <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}</div>
+                      <div class="pp-step clickable-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || 'var(--kf-primary)' }" @click="openFlowEditor(selectedWorkflow.id, s.id)">
+                        <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || 'var(--kf-muted)' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}</div>
                         <div class="fn-name">{{ s.name }}</div>
                         <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
                       </div>
@@ -785,8 +798,8 @@ async function rerunBuild(p: any, b: any) {
               <template v-for="(col, ci) in flowColumns(selectedWorkflow)" :key="ci">
                 <div class="flow-col" :class="{ parallel: col.length > 1 }">
                   <div v-if="col.length > 1" class="col-parallel-tag">并行 ×{{ col.length }}</div>
-                  <div v-for="(s, si) in col" :key="si" class="flow-node clickable-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || '#2563eb' }" @click="openFlowEditor(selectedWorkflow.id, s.id)">
-                    <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || '#64748b' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}<span v-if="s.if_expr" style="color:#7c3aed"> · if</span></div>
+                  <div v-for="(s, si) in col" :key="si" class="flow-node clickable-step" :style="{ borderLeftColor: NODE_KINDS[s.kind]?.color || 'var(--kf-primary)' }" @click="openFlowEditor(selectedWorkflow.id, s.id)">
+                    <div class="fn-kind" :style="{ color: NODE_KINDS[s.kind]?.color || 'var(--kf-muted)' }">{{ NODE_KINDS[s.kind]?.label || s.kind }}<span v-if="s.if_expr" style="color:var(--kf-purple-ink)"> · if</span></div>
                     <div class="fn-name">{{ s.name }}</div>
                     <div class="fn-cmd kf-mono">{{ stepSummary(s) }}</div>
                   </div>
@@ -805,9 +818,9 @@ async function rerunBuild(p: any, b: any) {
                   <n-tag size="tiny" :bordered="false" :type="buildStatusMap[r.status]?.type || 'info'">{{ buildStatusMap[r.status]?.label || r.status }}</n-tag>
                   <span class="kf-mono hist-id">#{{ r.id.slice(0, 8) }}</span>
                   <span class="wf-run-jobs">
-                    <span v-for="j in r.jobs" :key="j.id" class="job-pill">
-                      {{ j.job_name || j.job_key }}
-                      <span class="kf-muted">{{ buildStatusMap[j.status]?.label || j.status }}</span>
+                    <span v-for="j in r.jobs" :key="j.id" class="job-pill" :class="'st-' + j.status" :title="`${j.job_name || j.job_key} · ${buildStatusMap[j.status]?.label || j.status}`">
+                      <span class="dot" :class="jobDot(j.status)"></span>
+                      <span>{{ j.job_name || j.job_key }}</span>
                     </span>
                   </span>
                   <span class="kf-muted">{{ r.branch || '-' }}</span>
@@ -904,109 +917,231 @@ async function rerunBuild(p: any, b: any) {
 </template>
 
 <style scoped>
-.pipe-layout { display: flex; gap: 14px; align-items: flex-start; min-height: 640px; }
-.tree-panel { width: 262px; flex: 0 0 262px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; }
-.tree-collapsed-bar { width: 34px; flex: 0 0 34px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 8px 4px; display: flex; justify-content: center; }
+.pipe-page { padding-top: 14px; }
+.pipe-layout { display: flex; gap: 14px; align-items: flex-start; min-height: calc(100vh - var(--kf-header-h) - 36px); }
+.tree-panel {
+  width: 248px;
+  flex: 0 0 248px;
+  background: var(--kf-surface);
+  border: 1px solid var(--kf-border);
+  border-radius: var(--kf-radius);
+  overflow: hidden;
+  box-shadow: var(--kf-shadow-sm);
+}
+.tree-collapsed-bar {
+  width: 36px;
+  flex: 0 0 36px;
+  background: var(--kf-surface);
+  border: 1px solid var(--kf-border);
+  border-radius: var(--kf-radius);
+  padding: 8px 4px;
+  display: flex;
+  justify-content: center;
+}
+.tree-hd {
+  padding: 10px 10px 9px;
+  border-bottom: 1px solid var(--kf-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tree-hd-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.tree-hd-title { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--kf-ink); }
+.tree-count {
+  font-size: 11px;
+  color: var(--kf-muted);
+  background: var(--kf-surface-soft);
+  padding: 0 6px;
+  border-radius: 99px;
+  border: 1px solid var(--kf-border);
+}
+.tree-hd-acts { display: flex; align-items: center; gap: 2px; }
+.tree-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kf-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+.tree-icon-btn:hover { background: var(--kf-surface-soft); color: var(--kf-ink); }
+.tree-icon-btn.primary { color: var(--kf-primary); }
+.tree-icon-btn.primary:hover { background: var(--kf-primary-soft); }
+.tree-icon-btn.spinning svg { animation: kfSpin 0.9s linear infinite; }
+@keyframes kfSpin { to { transform: rotate(360deg); } }
+
 .clickable-step { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
-.clickable-step:hover { border-color: #2563eb; box-shadow: 0 2px 6px rgba(37,99,235,.12); }
-.tree-hd { padding: 12px 13px; border-bottom: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 9px; }
-.tree-list { padding: 8px; max-height: calc(100vh - 220px); min-height: 420px; overflow: auto; }
-.p-node { margin-bottom: 4px; }
-.p-row { display: flex; align-items: center; gap: 7px; padding: 8px 9px; border-radius: 7px; cursor: pointer; user-select: none; }
-.p-row:hover { background: #f1f5f9; }
-.p-row.active { background: #eff6ff; color: #1d4ed8; font-weight: 700; }
-.pg-arrow { font-size: 12px; color: #94a3b8; width: 14px; text-align: center; }
-.p-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mini { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #f1f5f9; color: #64748b; font-weight: 500; }
-.row-actions { display: flex; gap: 2px; flex: 0 0 auto; opacity: 0; transition: opacity .12s; }
-.p-row:hover .row-actions, .w-row:hover .row-actions, .row-actions:focus-within { opacity: 1; }
-.row-act { border: 0; background: transparent; cursor: pointer; padding: 0 3px; font-size: 12px; line-height: 18px; color: #64748b; border-radius: 4px; }
-.row-act:hover { background: #e2e8f0; color: #1d4ed8; }
-.hl { background: #fef08a; color: inherit; padding: 0 1px; border-radius: 2px; }
-.p-row:focus-visible, .w-row:focus-visible, .link:focus-visible, .hist-id:focus-visible, .row-act:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
-@media (hover: none) { .row-actions { opacity: 1; } }
-.w-list { margin: 2px 0 4px 18px; }
-.job-list { margin: 2px 0 6px 20px; border-left: 1px dashed #e2e8f0; padding-left: 4px; }
-.job-row { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px; cursor: pointer; color: #64748b; font-size: 12px; }
-.job-row:hover { background: #f1f5f9; }
-.wf-arrow { width: 12px; flex: 0 0 12px; font-size: 11px; color: #94a3b8; text-align: center; }
-.w-row { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 7px; cursor: pointer; margin: 2px 0; color: #475569; }
-.w-row:hover { background: #f1f5f9; }
-.w-row.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
-.dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #cbd5e1; }
-.dot.ok { background: #16a34a; } .dot.bad { background: #dc2626; } .dot.wait { background: #f59e0b; }
-.dot.run { background: #2563eb; animation: dotpulse 1.5s infinite; }
-.dot.queue { background: #94a3b8; }
-.dot.idle { background: #cbd5e1; }
-@keyframes dotpulse { 0% { box-shadow: 0 0 0 0 rgba(37,99,235,.45); } 100% { box-shadow: 0 0 0 5px rgba(37,99,235,0); } }
-.w-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.clickable-step:hover { border-color: var(--kf-primary); box-shadow: 0 2px 8px var(--kf-primary-soft); }
+.tree-list { padding: 6px; max-height: calc(100vh - var(--kf-header-h) - 122px); min-height: 420px; overflow: auto; }
+.p-node { margin-bottom: 3px; }
+.p-row, .w-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--kf-radius-sm);
+  cursor: pointer;
+  user-select: none;
+  color: var(--kf-ink-2);
+  transition: background-color 0.12s, color 0.12s;
+}
+.p-row { padding: 6px 7px; font-size: 13px; font-weight: 500; }
+.p-row:hover, .w-row:hover, .job-row:hover { background: var(--kf-surface-soft); color: var(--kf-ink); }
+.p-row.active, .w-row.active { background: var(--kf-primary-soft); color: var(--kf-primary); font-weight: 600; }
+.pg-arrow, .wf-arrow { color: var(--kf-muted); width: 14px; flex: 0 0 14px; display: inline-flex; align-items: center; justify-content: center; }
+.p-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--kf-surface-soft);
+  color: var(--kf-muted);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.row-actions {
+  display: flex;
+  gap: 2px;
+  width: 0;
+  overflow: hidden;
+  opacity: 0;
+  flex: 0 0 auto;
+  transition: opacity .12s;
+}
+.p-row:hover .row-actions,
+.w-row:hover .row-actions,
+.row-actions:focus-within {
+  width: auto;
+  opacity: 1;
+}
+.row-act {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--kf-muted);
+  border-radius: 4px;
+}
+.row-act:hover { background: var(--kf-surface-hover); color: var(--kf-primary); }
+.hl { background: var(--kf-warn-bg); color: var(--kf-warn-ink); padding: 0 1px; border-radius: 2px; }
+.p-row:focus-visible, .w-row:focus-visible, .link:focus-visible, .hist-id:focus-visible, .row-act:focus-visible { outline: 2px solid var(--kf-primary-border); outline-offset: 1px; }
+@media (hover: none) { .row-actions { width: auto; opacity: 1; } }
+
+.w-list { margin: 2px 0 4px 12px; }
+.w-row { padding: 5px 7px; margin: 1px 0; }
+.job-list { margin: 2px 0 5px 18px; border-left: 1px dashed var(--kf-border-strong); padding-left: 5px; }
+.job-row { display: flex; align-items: center; gap: 6px; padding: 4px 7px; border-radius: var(--kf-radius-sm); cursor: pointer; color: var(--kf-muted); font-size: 12px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--kf-border-strong); }
+.dot.ok, .dot.succeeded { background: #16a34a; }
+.dot.bad, .dot.failed { background: #ef4444; }
+.dot.wait, .dot.waiting_approval { background: #f59e0b; }
+.dot.run, .dot.running { background: var(--kf-primary); animation: dotpulse 1.5s infinite; }
+.dot.queue, .dot.queued { background: #94a3b8; }
+.dot.idle { background: var(--kf-border-strong); }
+@keyframes dotpulse { 0% { box-shadow: 0 0 0 0 var(--kf-primary-soft); } 100% { box-shadow: 0 0 0 5px transparent; } }
+.w-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+
 .detail-panel { flex: 1; min-width: 0; }
-.d-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; }
-.d-title { margin: 0 0 6px; font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.d-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: #64748b; }
-.kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
-.kpi-lb { font-size: 11px; color: #64748b; margin-bottom: 6px; }
-.kpi-vl { font-size: 22px; font-weight: 700; line-height: 1.2; }
-.kpi-ft { font-size: 11px; color: #64748b; margin-top: 6px; }
-.kpi-link { cursor: pointer; }
-.kpi-link:hover { border-color: #93c5fd; }
+.d-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 12px; flex-wrap: wrap; }
+.d-title { margin: 0 0 5px; font-size: 18px; font-weight: 700; color: var(--kf-ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.d-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--kf-muted); }
+
+.kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+.kpi-lb { font-size: 11.5px; color: var(--kf-muted); }
+.kpi-vl { font-size: 22px; font-weight: 700; line-height: 1.2; color: var(--kf-ink); font-variant-numeric: tabular-nums; }
+.kpi-ft { font-size: 11.5px; color: var(--kf-muted); }
+
 .d-card { margin-bottom: 14px; }
-.two-col { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; }
-.kv { display: grid; grid-template-columns: 96px 1fr; row-gap: 9px; column-gap: 10px; font-size: 12px; align-items: center; }
-.kv .k { color: #64748b; } .kv .v { word-break: break-all; }
-.link { color: #2563eb; cursor: pointer; font-weight: 600; } .link:hover { text-decoration: underline; }
+.two-col { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 14px; }
+.two-col > * { min-width: 0; }
+.env-kv-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--kf-border); font-size: 12px; }
+.env-kv-row:last-child { border-bottom: none; }
+.kv { display: grid; grid-template-columns: 88px minmax(0, 1fr); row-gap: 9px; column-gap: 10px; font-size: 12px; align-items: center; }
+.kv .k { color: var(--kf-muted); }
+.kv .v { min-width: 0; overflow-wrap: anywhere; word-break: break-all; color: var(--kf-ink-2); }
+.link { color: var(--kf-primary); cursor: pointer; font-weight: 600; }
+.link:hover { text-decoration: underline; }
 .row-ops { display: inline-flex; gap: 10px; align-items: center; }
-.flow-chain { display: flex; align-items: center; overflow-x: auto; padding: 4px 0; }
-.flow-col { display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }
-.flow-col.parallel { border: 1px dashed #93c5fd; background: #eff6ff66; border-radius: 8px; padding: 4px; }
-.col-parallel-tag { font-size: 10px; font-weight: 600; color: #2563eb; text-align: center; }
-.flow-node { width: 160px; border: 1px solid #e2e8f0; border-left: 3px solid #2563eb; border-radius: 7px; padding: 5px 8px; background: #fff; }
-.fn-kind { font-size: 10px; font-weight: 600; line-height: 1.4; }
-.fn-name { font-weight: 600; font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fn-cmd { font-size: 10px; line-height: 1.4; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.flow-arrow { padding: 0 6px; color: #94a3b8; flex-shrink: 0; }
+
+.flow-chain { display: flex; align-items: center; overflow-x: auto; padding: 4px 0 8px; }
+.flow-col { display: flex; flex-direction: column; gap: 5px; flex-shrink: 0; }
+.flow-col.parallel { border: 1px dashed var(--kf-primary-border); background: var(--kf-primary-soft); border-radius: var(--kf-radius-sm); padding: 5px; }
+.col-parallel-tag { font-size: 11px; font-weight: 600; color: var(--kf-primary); text-align: center; }
+.flow-node { width: 162px; border: 1px solid var(--kf-border); border-left: 3px solid var(--kf-primary); border-radius: var(--kf-radius-sm); padding: 6px 9px; background: var(--kf-surface); }
+.fn-kind { font-size: 11px; font-weight: 600; line-height: 1.35; }
+.fn-name { font-weight: 600; font-size: 12px; color: var(--kf-ink); line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fn-cmd { font-size: 11px; line-height: 1.35; color: var(--kf-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-arrow { padding: 0 6px; color: var(--kf-muted); flex-shrink: 0; }
+
 .hist-list { margin-top: 4px; overflow-x: auto; }
-.hist-row { display: grid; grid-template-columns: 54px 78px 80px 52px 110px 1fr 34px 34px; min-width: 660px; align-items: center; gap: 8px; font-size: 12px; padding: 6px 0; border-top: 1px dashed #eef2f7; }
+.hist-row { display: grid; grid-template-columns: 56px 78px 80px 56px 110px 1fr 34px 34px; min-width: 640px; align-items: center; gap: 8px; font-size: 12px; padding: 6px 0; border-top: 1px dashed var(--kf-border); color: var(--kf-ink-2); }
 .hist-row > span { white-space: nowrap; }
 .hist-row:first-child { border-top: none; }
 .run-list { display: flex; flex-direction: column; }
-.run-block { border-top: 1px dashed #eef2f7; }
+.run-block { border-top: 1px dashed var(--kf-border); }
 .run-block:first-child { border-top: none; }
-.run-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; cursor: pointer; font-size: 12px; }
-.run-row:hover { background: #f8fafc; }
-.run-wf { font-weight: 600; min-width: 110px; }
-.run-plan { display: flex; align-items: stretch; gap: 10px; padding: 4px 0 12px; overflow-x: auto; }
-.plan-node { display: flex; align-items: center; padding: 0 12px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-weight: 600; font-size: 12px; white-space: nowrap; }
-.plan-arrow { display: flex; align-items: center; color: #94a3b8; }
+.run-row { display: flex; align-items: center; gap: 10px; padding: 7px 6px; cursor: pointer; font-size: 12px; border-radius: var(--kf-radius-sm); color: var(--kf-ink-2); }
+.run-row:hover { background: var(--kf-surface-soft); }
+.run-wf { font-weight: 600; color: var(--kf-ink); min-width: 110px; }
+.run-plan { display: flex; align-items: stretch; gap: 10px; padding: 6px 2px 12px; overflow-x: auto; }
+.plan-node { display: flex; align-items: center; padding: 0 12px; border-radius: var(--kf-radius-sm); background: var(--kf-surface-soft); border: 1px solid var(--kf-border); color: var(--kf-ink); font-weight: 600; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+.plan-arrow { display: flex; align-items: center; color: var(--kf-muted); flex-shrink: 0; }
 .plan-jobs { display: flex; gap: 10px; flex: 1; min-width: 0; }
-.plan-job { flex: 1; min-width: 150px; border: 1px solid #e2e8f0; border-left: 3px solid #94a3b8; border-radius: 8px; padding: 8px 10px; cursor: pointer; background: #fff; }
-.plan-job:hover { border-color: #93c5fd; }
+.plan-job { flex: 1; min-width: 150px; border: 1px solid var(--kf-border); border-left: 3px solid var(--kf-border-strong); border-radius: var(--kf-radius-sm); padding: 8px 10px; cursor: pointer; background: var(--kf-surface); color: var(--kf-ink); }
+.plan-job:hover { border-color: var(--kf-primary-border); }
 .plan-job.st-succeeded { border-left-color: #16a34a; }
-.plan-job.st-failed { border-left-color: #dc2626; }
-.plan-job.st-running, .plan-job.st-waiting_approval { border-left-color: #2563eb; }
+.plan-job.st-failed { border-left-color: #ef4444; }
+.plan-job.st-running, .plan-job.st-waiting_approval { border-left-color: var(--kf-primary); }
 .plan-job-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-bottom: 4px; font-size: 12px; }
-.plan-step { display: inline-block; padding: 0 5px; margin-left: 4px; border-radius: 6px; background: #f1f5f9; }
-.plan-step.st-succeeded { color: #166534; background: #f0fdf4; }
-.plan-step.st-failed { color: #b91c1c; background: #fef2f2; }
-.hist-head { color: #64748b; font-size: 11px; padding: 2px 0 5px; }
-.hist-id { cursor: pointer; color: #2563eb; } .hist-id:hover { text-decoration: underline; }
-.hist-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hist-trigger { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-step { display: inline-block; padding: 0 5px; margin-left: 4px; border-radius: 5px; background: var(--kf-surface-soft); color: var(--kf-ink-2); }
+.plan-step.st-succeeded { color: var(--kf-success-ink); background: var(--kf-success-bg); }
+.plan-step.st-failed { color: var(--kf-danger-ink); background: var(--kf-danger-bg); }
+.hist-head { color: var(--kf-muted); font-size: 11px; padding: 2px 0 5px; }
+.hist-id { cursor: pointer; color: var(--kf-primary); }
+.hist-id:hover { text-decoration: underline; }
+.hist-branch, .hist-trigger { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } .two-col { grid-template-columns: 1fr; } }
-.pp-chain { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px; }
-.pp-node { padding: 8px 12px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-weight: 600; font-size: 12px; white-space: nowrap; }
-.pp-arrow { color: #94a3b8; }
-.pp-stages { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-x: auto; }
-.pp-stage { display: flex; flex-direction: column; gap: 8px; min-width: 260px; }
-.pp-branch { display: flex; align-items: center; gap: 10px; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 8px; background: #f8fafc; min-width: 0; }
-.pp-job-tag { flex: 0 0 135px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-.pp-job-title { font-weight: 600; }
-.pp-steps-row { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; }
-.pp-mini-arrow { color: #94a3b8; font-size: 12px; }
-.pp-step { width: 180px; flex: 0 0 180px; border: 1px solid #e2e8f0; border-left: 3px solid #2563eb; border-radius: 7px; padding: 5px 8px; background: #fff; min-width: 0; }
-.wf-run-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px dashed #eef2f7; font-size: 12px; cursor: pointer; flex-wrap: wrap; }
+
+/* Multi-job preview chain: clean horizontal scroll, zero clipped cards */
+.pp-chain { display: flex; align-items: center; gap: 8px; overflow-x: auto; padding: 6px 2px 10px; }
+.pp-node { padding: 7px 11px; border-radius: var(--kf-radius-sm); background: var(--kf-surface-soft); border: 1px solid var(--kf-border); color: var(--kf-ink); font-weight: 600; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+.pp-arrow { color: var(--kf-muted); flex-shrink: 0; }
+.pp-stages { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.pp-stage { display: flex; flex-direction: column; gap: 7px; flex-shrink: 0; }
+.pp-branch { display: flex; align-items: center; gap: 8px; border: 1px dashed var(--kf-border-strong); border-radius: var(--kf-radius); padding: 7px 9px; background: var(--kf-surface-soft); flex-shrink: 0; }
+.pp-job-tag { flex: 0 0 104px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; min-width: 0; }
+.pp-job-title { font-weight: 600; color: var(--kf-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pp-steps-row { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.pp-mini-arrow { color: var(--kf-muted); font-size: 12px; flex-shrink: 0; }
+.pp-step { width: 152px; flex: 0 0 152px; border: 1px solid var(--kf-border); border-left: 3px solid var(--kf-primary); border-radius: var(--kf-radius-sm); padding: 5px 8px; background: var(--kf-surface); min-width: 0; }
+
+.wf-run-row { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-top: 1px dashed var(--kf-border); border-radius: var(--kf-radius-sm); font-size: 12px; cursor: pointer; flex-wrap: wrap; color: var(--kf-ink-2); }
 .wf-run-row:first-child { border-top: none; }
-.wf-run-row:hover { background: #f8fafc; }
+.wf-run-row:hover { background: var(--kf-surface-soft); }
 .wf-run-jobs { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
-.job-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 8px; background: #f1f5f9; font-size: 11px; }
+.job-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--kf-surface-soft);
+  border: 1px solid var(--kf-border);
+  color: var(--kf-ink-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+.job-pill.st-succeeded { background: var(--kf-success-bg); border-color: var(--kf-success-border); color: var(--kf-success-ink); }
+.job-pill.st-failed { background: var(--kf-danger-bg); border-color: var(--kf-danger-border); color: var(--kf-danger-ink); }
+.job-pill.st-waiting_approval, .job-pill.st-awaiting_approval { background: var(--kf-warn-bg); border-color: var(--kf-warn-border); color: var(--kf-warn-ink); }
+.job-pill.st-running { background: var(--kf-info-bg); border-color: var(--kf-info-border); color: var(--kf-info-ink); }
 </style>

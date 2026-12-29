@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
+import { FlaskConical, CheckCircle2, XCircle } from 'lucide-vue-next'
 import KfTable from '@/components/KfTable.vue'
 import { api, errMsg } from '@/api'
 import { toLocal } from '@/time'
@@ -137,34 +138,49 @@ onMounted(load)
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">AI 测试报告</h1><div class="kf-sub">AI 生成落库为可审可复跑用例 · 断言 Request/Response 对比 · 一键只重跑失败用例</div></div>
+      <div><h1 class="kf-title">AI 测试报告</h1></div>
       <div class="kf-flex">
         <n-button size="small" @click="showManual = true">新增用例</n-button>
-        <n-button v-if="failedCaseIds.length" size="small" type="error" @click="openRerunFailed">▶ 重跑失败用例 ({{ failedCaseIds.length }})</n-button>
+        <n-button v-if="failedCaseIds.length" size="small" type="error" @click="openRerunFailed">重跑失败 ({{ failedCaseIds.length }})</n-button>
         <n-button size="small" @click="openRun(false)" :disabled="!checkedKeys.length" :title="!checkedKeys.length ? '请先勾选要执行的用例' : ''">执行选中 ({{ checkedKeys.length }})</n-button>
         <n-button size="small" type="error" secondary :disabled="!checkedKeys.length" :title="!checkedKeys.length ? '请先勾选要删除的用例' : ''" @click="delChecked">批量删除 ({{ checkedKeys.length }})</n-button>
-        <n-button size="small" @click="openRun(true)">执行全部用例</n-button>
-        <n-button size="small" type="primary" @click="showAi = true">由 OpenAPI 生成用例</n-button>
+        <n-button size="small" @click="openRun(true)">执行全部</n-button>
+        <n-button size="small" type="primary" @click="showAi = true">OpenAPI 生成用例</n-button>
       </div>
     </div>
 
-    <n-grid :cols="3" :x-gap="14" style="margin-bottom:16px">
-      <n-gi><n-card size="small"><n-statistic label="用例总数" :value="cases.length" />
-        <template #footer><span class="kf-muted">AI 生成 {{ cases.filter(t => t.ai_generated).length }} · 人工 {{ cases.filter(t => !t.ai_generated).length }}</span></template></n-card></n-gi>
-      <n-gi><n-card size="small">
+    <div class="kf-kpi-grid">
+      <div class="kf-kpi-card">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">用例总数</span>
+          <span class="kf-kpi-icon purple"><FlaskConical :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <div class="kf-kpi-val">{{ cases.length }}</div>
+        <div class="kf-kpi-foot">AI 生成 {{ cases.filter(t => t.ai_generated).length }} · 人工 {{ cases.filter(t => !t.ai_generated).length }}</div>
+      </div>
+      <div class="kf-kpi-card">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">累计通过率</span>
+          <span class="kf-kpi-icon success"><CheckCircle2 :size="15" :stroke-width="1.9" /></span>
+        </div>
         <template v-if="passRate !== null">
-          <n-statistic label="累计通过率" :value="passRate" suffix="%" />
-          <div style="margin-top:8px"><n-progress type="line" :percentage="passRate" :show-indicator="false" :status="failedCaseIds.length ? 'warning' : 'success'" /></div>
+          <div class="kf-kpi-val success">{{ passRate }}%</div>
+          <n-progress type="line" :percentage="passRate" :show-indicator="false" :status="failedCaseIds.length ? 'warning' : 'success'" :height="5" />
         </template>
         <template v-else>
-          <div class="kf-muted" style="font-size:13px">累计通过率</div>
-          <div style="font-size:26px;font-weight:600;margin:4px 0;color:#94a3b8">—</div>
-          <div class="kf-muted">暂无测试批次</div>
+          <div class="kf-kpi-val muted">—</div>
+          <div class="kf-kpi-foot">暂无测试批次</div>
         </template>
-      </n-card></n-gi>
-      <n-gi><n-card size="small"><n-statistic label="最近失败用例" :value="failedCaseIds.length" />
-        <template #footer><span class="kf-muted">共 {{ runs.length }} 个批次 · 最近：{{ runs[0] ? toLocal(runs[0].started_at) : '—' }}</span></template></n-card></n-gi>
-    </n-grid>
+      </div>
+      <div class="kf-kpi-card">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">最近失败用例</span>
+          <span class="kf-kpi-icon" :class="failedCaseIds.length ? 'danger' : 'success'"><XCircle :size="15" :stroke-width="1.9" /></span>
+        </div>
+        <div class="kf-kpi-val" :class="failedCaseIds.length ? 'danger' : ''">{{ failedCaseIds.length }}</div>
+        <div class="kf-kpi-foot">共 {{ runs.length }} 个批次 · 最近：{{ runs[0] ? toLocal(runs[0].started_at) : '—' }}</div>
+      </div>
+    </div>
 
     <!-- Recent Test Runs with Expandable Request / Expected / Actual Diff -->
     <n-card size="small" style="margin-bottom:16px">
@@ -186,9 +202,9 @@ onMounted(load)
           <div v-for="res in visibleRunResults(r)" :key="res.id || res.case_id" class="tc-item" :class="{ failed: res.status !== 'passed' }">
             <div class="tc-head" @click="toggleExpandResult(res)">
               <div class="kf-flex" style="gap:8px">
-                <span class="kf-mono" style="color:#94a3b8">{{ expandedResultId === (res.id || res.case_id) ? '▾' : '▸' }}</span>
+                <span class="kf-mono" style="color:var(--kf-muted)">{{ expandedResultId === (res.id || res.case_id) ? '▾' : '▸' }}</span>
                 <n-tag size="tiny" :bordered="false" :type="res.status === 'passed' ? 'success' : 'error'">{{ res.status === 'passed' ? '通过' : '失败' }}</n-tag>
-                <span v-if="caseMap[res.case_id]" class="kf-mono" style="font-weight:700;color:#2563eb">{{ caseMap[res.case_id].method }} {{ caseMap[res.case_id].path }}</span>
+                <span v-if="caseMap[res.case_id]" class="kf-mono" style="font-weight:700;color:var(--kf-primary)">{{ caseMap[res.case_id].method }} {{ caseMap[res.case_id].path }}</span>
                 <b style="font-size:12px">{{ res.name }}</b>
               </div>
               <div class="kf-flex" style="gap:8px">
@@ -202,18 +218,18 @@ onMounted(load)
                 <pre class="kf-log" style="max-height:160px">{{ caseMap[res.case_id] ? `${caseMap[res.case_id].method} ${r.base_url || ''}${caseMap[res.case_id].path}\n${caseMap[res.case_id].body || '(无请求体)'}` : '(未关联用例定义)' }}</pre>
               </div>
               <div class="tc-panel">
-                <div class="tc-panel-title" style="color:#16a34a">EXPECTED ASSERTION</div>
+                <div class="tc-panel-title" style="color:var(--kf-success-ink)">EXPECTED ASSERTION</div>
                 <pre class="kf-log" style="max-height:160px">{{ caseMap[res.case_id] ? `HTTP Status: ${caseMap[res.case_id].expected_status}\nContains: ${caseMap[res.case_id].expected_contains || '(无字符串约束)'}` : 'HTTP 200' }}</pre>
               </div>
               <div class="tc-panel">
-                <div class="tc-panel-title" :style="{ color: res.status === 'passed' ? '#2563eb' : '#ef4444' }">ACTUAL RESPONSE</div>
+                <div class="tc-panel-title" :style="{ color: res.status === 'passed' ? 'var(--kf-primary)' : 'var(--kf-danger-ink)' }">ACTUAL RESPONSE</div>
                 <pre class="kf-log" style="max-height:160px">{{ res.error || res.response_body || res.body || (res.status === 'passed' ? `HTTP ${res.actual_status || caseMap[res.case_id]?.expected_status || 200} OK (${res.duration_ms}ms)` : '执行失败') }}</pre>
               </div>
             </div>
           </div>
         </div>
       </template>
-      <n-empty v-else description="还没有测试运行记录" size="small" />
+      <n-empty v-else description="还没有测试运行记录" size="small" class="kf-empty-compact" />
     </n-card>
 
     <n-card size="small">
@@ -224,7 +240,7 @@ onMounted(load)
       <KfTable :columns="cols" :data="filteredCases.map(c => ({ ...c, req: `${c.method} ${c.path}` }))" empty="还没有测试用例，点击右上角「新增用例」或「由 OpenAPI 生成用例」">
         <template #cell-project_id="{ row }">{{ projectNameMap[row.project_id] || '—' }}</template>
         <template #cell-check="{ row }"><n-checkbox :checked="checkedKeys.includes(row.id)" @update:checked="(v: boolean) => toggleCheck(row.id, v)" /></template>
-        <template #cell-req="{ row }"><span class="kf-mono"><b style="color:#2563eb">{{ row.method }}</b> {{ row.path }}</span></template>
+        <template #cell-req="{ row }"><span class="kf-mono"><b style="color:var(--kf-primary)">{{ row.method }}</b> {{ row.path }}</span></template>
         <template #cell-ai_generated="{ row }">
           <n-tag size="small" :bordered="false" :type="row.ai_generated ? 'primary' : 'default'">{{ row.ai_generated ? 'AI 落库' : '人工' }}</n-tag>
         </template>

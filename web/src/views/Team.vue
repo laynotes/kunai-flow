@@ -75,7 +75,7 @@ onMounted(load)
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">团队与权限</h1><div class="kf-sub">多租户隔离 · 三档角色 RBAC · 审计可追溯（tenant_id + actor）</div></div>
+      <div><h1 class="kf-title">团队与权限</h1></div>
       <div class="kf-flex">
         <n-button size="small" @click="showTenant = true">新建团队</n-button>
         <n-button v-if="session.role === 'admin'" size="small" type="primary" @click="showAdd = true">邀请成员</n-button>

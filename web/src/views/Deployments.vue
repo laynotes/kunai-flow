@@ -63,15 +63,25 @@ const envCards = computed(() => envs.value.map(e => {
 
 // Service × Environment Matrix (test / staging / prod)
 const matrixRows = computed(() => {
-  const byProj = new Map<string, { projectName: string; cells: Record<string, any[]> }>()
+  const byProj = new Map<string, { key: string; projectId: string; projectName: string; missingProject: boolean; cells: Record<string, any[]> }>()
   for (const card of envCards.value) {
-    const pname = card.env.project_name || '未命名项目'
-    if (!byProj.has(pname)) byProj.set(pname, { projectName: pname, cells: { test: [], staging: [], prod: [] } })
+    const pid = card.env.project_id || ''
+    const pname = card.env.project_name || ''
+    const key = pid || pname || '__deleted__'
+    if (!byProj.has(key)) {
+      byProj.set(key, { key, projectId: pid, projectName: pname || '已删除项目', missingProject: !pname, cells: { test: [], staging: [], prod: [] } })
+    }
     const bucket = ['test', 'staging', 'prod'].includes(card.env.env_type) ? card.env.env_type : 'test'
-    byProj.get(pname)!.cells[bucket].push(card)
+    byProj.get(key)!.cells[bucket].push(card)
   }
   return [...byProj.values()]
 })
+
+function openNewEnvFor(projectId: string, envType: string) {
+  editEnvId.value = null
+  envForm.value = { project_id: projectId, name: envType, env_type: envType, base_url: '', target_server: '', services: '', require_approval: envType === 'prod' }
+  showEnv.value = true
+}
 
 const rollbackPrevDep = computed(() => {
   const d = rollbackTarget.value
@@ -171,7 +181,7 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
 <template>
   <div class="kf-page">
     <div class="kf-head">
-      <div><h1 class="kf-title">部署与回滚</h1><div class="kf-sub">服务 × 环境矩阵 · 版本回滚差异确认 · 非测试环境审批门禁</div></div>
+      <div><h1 class="kf-title">部署与回滚</h1></div>
       <div class="kf-flex">
         <n-button-group size="small">
           <n-button :type="viewMode === 'matrix' ? 'primary' : 'default'" @click="viewMode = 'matrix'">环境矩阵</n-button>
@@ -183,7 +193,7 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
     </div>
 
     <!-- Service x Environment Matrix View -->
-    <n-card v-if="viewMode === 'matrix'" size="small" style="margin-bottom:16px">
+    <n-card v-if="viewMode === 'matrix'" size="small" style="margin-bottom:14px">
       <div v-if="matrixRows.length" class="matrix-wrap">
         <div class="matrix-head">
           <div>服务 / 项目</div>
@@ -191,10 +201,10 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
           <div><n-tag size="small" :bordered="false" type="warning">STAGING 预发环境</n-tag></div>
           <div><n-tag size="small" :bordered="false" type="error">PROD 生产环境</n-tag></div>
         </div>
-        <div v-for="row in matrixRows" :key="row.projectName" class="matrix-row">
+        <div v-for="row in matrixRows" :key="row.key" class="matrix-row">
           <div class="matrix-svc">
-            <b>{{ row.projectName }}</b>
-            <span class="kf-muted">{{ Object.values(row.cells).flat().length }} 个环境</span>
+            <b :class="{ 'kf-muted': row.missingProject }">{{ row.projectName }}</b>
+            <span class="kf-muted kf-num">{{ Object.values(row.cells).flat().length }} 个环境</span>
           </div>
           <div v-for="envKey in ['test', 'staging', 'prod']" :key="envKey" class="matrix-cell">
             <template v-if="row.cells[envKey].length">
@@ -204,29 +214,31 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
                   <n-tag v-if="c.latest" size="tiny" :bordered="false" :type="statusType[c.latest.status] || 'info'">{{ statusText[c.latest.status] || c.latest.status }}</n-tag>
                 </div>
                 <template v-if="c.latest">
-                  <div class="kf-mono" style="margin-top:4px;color:#2563eb;font-weight:600">构建 #{{ c.latest.build_id.slice(0, 8) }}</div>
+                  <div class="kf-mono" style="margin-top:4px;color:var(--kf-primary);font-weight:600">构建 #{{ c.latest.build_id.slice(0, 8) }}</div>
                   <div class="kf-muted" style="margin-top:2px">{{ c.branch }} · {{ c.latest.deployedBy }} · {{ toLocal(c.latest.at) }}</div>
                 </template>
-                <div v-else class="kf-muted" style="margin:6px 0">尚未部署</div>
-                <div class="kf-flex" style="margin-top:8px;gap:4px">
+                <div v-else class="kf-muted" style="margin:4px 0">尚未部署</div>
+                <div class="kf-flex" style="margin-top:6px;gap:4px">
                   <n-button size="tiny" type="primary" secondary @click="deployToEnv(c.env.id)">部署</n-button>
                   <n-button v-if="c.latest" size="tiny" type="warning" secondary @click="rollback(c.latest)">回滚 Diff</n-button>
                   <n-button size="tiny" quaternary @click="openEditEnv(c.env)">编辑</n-button>
                 </div>
               </div>
             </template>
-            <div v-else class="matrix-empty">未配置</div>
+            <button v-else type="button" class="matrix-empty" @click="openNewEnvFor(row.projectId, envKey)">
+              + 配置 {{ envKey.toUpperCase() }}
+            </button>
           </div>
         </div>
       </div>
-      <n-empty v-else description="暂无部署环境，点击右上角「新建环境」" size="small" />
+      <n-empty v-else description="暂无部署环境，点击右上角「新建环境」" size="small" class="kf-empty-compact" />
     </n-card>
 
     <!-- Classic Env Cards View -->
     <div v-else class="env-grid">
       <div v-for="c in envCards" :key="c.env.id" class="env-card">
         <div class="kf-flex" style="justify-content:space-between;margin-bottom:10px">
-          <b style="font-size:15px"><span :style="{ color: c.env.project_name ? undefined : '#94a3b8' }">{{ c.env.project_name || '已删除项目' }}</span> · {{ c.env.name }}</b>
+          <b style="font-size:15px"><span :style="{ color: c.env.project_name ? undefined : 'var(--kf-muted)' }">{{ c.env.project_name || '已删除项目' }}</span> · {{ c.env.name }}</b>
           <n-tag size="small" :bordered="false" :type="c.env.env_type === 'prod' ? 'error' : c.env.env_type === 'staging' ? 'warning' : 'success'">{{ c.env.env_type }}</n-tag>
         </div>
         <template v-if="c.latest">
@@ -350,7 +362,7 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
             <n-descriptions-item label="批准人">{{ current.approved_by || '—' }}</n-descriptions-item>
             <n-descriptions-item label="执行人">{{ current.deployedBy }}</n-descriptions-item>
           </n-descriptions>
-          <div v-if="current.error" style="color:#dc2626;margin-top:12px">错误：{{ current.error }}</div>
+          <div v-if="current.error" style="color:var(--kf-danger-ink);margin-top:12px">错误：{{ current.error }}</div>
           <pre class="kf-log" style="margin-top:12px">{{ JSON.stringify(current.health, null, 2) }}</pre>
         </template>
       </n-card>
@@ -360,18 +372,19 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
 
 <style scoped>
 .env-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; margin-bottom: 18px; }
-.env-card { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: 10px; padding: 16px 18px; }
-.matrix-wrap { display: flex; flex-direction: column; gap: 10px; overflow-x: auto; }
-.matrix-head, .matrix-row { display: grid; grid-template-columns: 180px repeat(3, minmax(210px, 1fr)); gap: 12px; align-items: stretch; }
+.env-card { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: var(--kf-radius); padding: 14px 16px; }
+.matrix-wrap { display: flex; flex-direction: column; gap: 8px; overflow-x: auto; }
+.matrix-head, .matrix-row { display: grid; grid-template-columns: 164px repeat(3, minmax(200px, 1fr)); gap: 10px; align-items: stretch; }
 .matrix-head { font-size: 12px; font-weight: 600; color: var(--kf-muted); padding: 0 4px 6px; border-bottom: 1px solid var(--kf-border); }
-.matrix-svc { background: var(--kf-surface-soft); border: 1px solid var(--kf-border); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
-.matrix-cell { display: flex; flex-direction: column; gap: 8px; }
-.matrix-card { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: 10px; padding: 10px 12px; transition: border-color .15s; }
-.matrix-card:hover { border-color: #3b82f6; }
-.matrix-empty { border: 1px dashed var(--kf-border); border-radius: 10px; color: var(--kf-muted); font-size: 12px; display: flex; align-items: center; justify-content: center; min-height: 76px; }
+.matrix-svc { background: var(--kf-surface-soft); border: 1px solid var(--kf-border); border-radius: var(--kf-radius-sm); padding: 9px 12px; display: flex; flex-direction: column; justify-content: center; gap: 2px; font-size: 13px; }
+.matrix-cell { display: flex; flex-direction: column; gap: 6px; }
+.matrix-card { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: var(--kf-radius-sm); padding: 8px 11px; transition: border-color .15s; }
+.matrix-card:hover { border-color: var(--kf-primary-border); }
+.matrix-empty { width: 100%; border: 1px dashed var(--kf-border); border-radius: var(--kf-radius-sm); background: transparent; color: var(--kf-muted); font-size: 11.5px; display: flex; align-items: center; justify-content: center; min-height: 46px; cursor: pointer; transition: border-color .14s, color .14s, background-color .14s; }
+.matrix-empty:hover { border-color: var(--kf-primary-border); color: var(--kf-primary); background: var(--kf-primary-soft); }
 .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.diff-box { padding: 12px; border-radius: 8px; border: 1px solid var(--kf-border); }
-.diff-box.cur { background: rgba(225, 29, 72, 0.06); border-color: rgba(225, 29, 72, 0.28); }
-.diff-box.prev { background: rgba(16, 185, 129, 0.06); border-color: rgba(16, 185, 129, 0.28); }
+.diff-box { padding: 12px; border-radius: var(--kf-radius-sm); border: 1px solid var(--kf-border); }
+.diff-box.cur { background: var(--kf-danger-bg); border-color: var(--kf-danger-border); }
+.diff-box.prev { background: var(--kf-success-bg); border-color: var(--kf-success-border); }
 .diff-label { font-size: 11px; font-weight: 600; color: var(--kf-muted); margin-bottom: 6px; }
 </style>
