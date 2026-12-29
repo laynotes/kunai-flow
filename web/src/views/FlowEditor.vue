@@ -30,6 +30,7 @@ interface JobModel {
   env?: Record<string, any>
   artifacts?: string[]
   checkout?: boolean
+  checkout_mode?: 'server' | 'node'
 }
 
 interface InputModel {
@@ -81,6 +82,8 @@ const servers = ref<any[]>([])
 const customTypes = ref<any[]>([])
 const detectedByTool = ref<Record<string, string[]>>({})
 const localProbe = ref<Record<string, string>>({})
+const serverOs = ref('linux')
+const serverHasPwsh = ref(false)
 
 // 编辑器核心状态
 const editId = ref<string | null>(null)
@@ -118,6 +121,7 @@ function editableFingerprint(): string {
       env: j.env,
       artifacts: j.artifacts,
       checkout: j.checkout,
+      checkout_mode: j.checkout_mode,
       steps: j.steps.map(({ position: _pos, ...rest }) => rest),
     })),
   })
@@ -1292,7 +1296,8 @@ async function switchMode(next: 'canvas' | 'yaml') {
 
 async function refreshYaml(forceGenerate = false) {
   try {
-    if (jobs.value.length > 1) {
+    const hasJobMeta = jobs.value.length > 1 || jobs.value.some(j => j.checkout !== undefined || j.checkout_mode !== undefined)
+    if (hasJobMeta) {
       if (!forceGenerate && !dirty.value && editId.value && form.repo_workflow_path.trim()) {
         const r = await api.get(`/pipelines/${editId.value}/workflow-yaml`)
         yamlText.value = r.content || ''
@@ -1311,6 +1316,7 @@ async function refreshYaml(forceGenerate = false) {
         artifacts: j.artifacts || form.artifacts,
         steps: serializeJobSteps(j.steps),
         ...(j.checkout !== undefined ? { checkout: j.checkout } : {}),
+        ...(j.checkout_mode ? { checkout_mode: j.checkout_mode } : {}),
       }))
       const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs: payloadJobs, inputs: inputsToBackend(form.inputs) })
       yamlText.value = r.yaml
@@ -1357,6 +1363,7 @@ async function applyYaml(showTip = true): Promise<boolean> {
         env: j.env,
         artifacts: j.artifacts,
         checkout: j.checkout === true ? true : (j.checkout === false ? false : undefined),
+        checkout_mode: j.checkout_mode === 'server' || j.checkout_mode === 'node' ? j.checkout_mode : undefined,
       }))
       form.inputs = inputsFromBackend(r.inputs)
       selectedJobId.value = jobs.value[0]?.id || ''
@@ -1472,18 +1479,25 @@ async function runDryRun() {
     const payload: any = { toolchain: tcFromForm(), target: selectedJob.value?.target || form.target }
     if (mode.value === 'yaml' && yamlText.value.trim()) {
       payload.yaml = yamlText.value
-    } else if (jobs.value.length > 1) {
-      await refreshYaml(true)
-      payload.yaml = yamlText.value
     } else {
-      payload.steps = serializeJobSteps(jobs.value[0]?.steps || [])
+      payload.jobs = jobs.value.map((j, i) => ({
+        key: j.key || `job_${i + 1}`,
+        name: j.name || j.key || `任务分支 ${i + 1}`,
+        target: j.target || form.target || 'local',
+        server: (j.target_server || '').trim(),
+        needs: j.needs || [],
+        toolchain: { ...tcFromForm(), ...cleanJobTc(j.toolchain) },
+        env: j.env || envObjFromForm(),
+        artifacts: j.artifacts || form.artifacts,
+        steps: serializeJobSteps(j.steps),
+      }))
     }
     const r = await api.post('/workflows/dry-run', payload)
     dryResult.value = r
     yamlEditor?.setErrors(r.errors || [])
     if (r.errors?.length) yamlErrorList.value = r.errors
   } catch (e) {
-    dryResult.value = { ok: false, errors: [errMsg(e)], warnings: [], levels: [] }
+    dryResult.value = { ok: false, errors: [errMsg(e)], warnings: [], levels: [], job_stages: [], toolchain_report: [] }
     yamlErrorList.value = [errMsg(e)]
   } finally {
     dryRunning.value = false
@@ -1524,7 +1538,8 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
       repo_workflow_path: form.repo_workflow_path.trim(),
       inputs: inputsToBackend(form.inputs),
     }
-    if (multiPlan) {
+    const persistJobs = multiPlan || jobs.value.some(j => j.checkout !== undefined || j.checkout_mode !== undefined)
+    if (persistJobs) {
       const serializedJobs = jobs.value.map((j, i) => ({
         key: j.key || `job_${i + 1}`,
         name: j.name || j.key || `任务分支 ${i + 1}`,
@@ -1536,9 +1551,12 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
         artifacts: j.artifacts || form.artifacts,
         steps: serializeJobSteps(j.steps),
         ...(j.checkout !== undefined ? { checkout: j.checkout } : {}),
+        ...(j.checkout_mode ? { checkout_mode: j.checkout_mode } : {}),
       }))
       payload.jobs = serializedJobs
       payload.steps = serializedJobs[0]?.steps || []
+    } else {
+      payload.jobs = []
     }
     let id = editId.value
     if (id) await api.put(`/pipelines/${id}`, payload)
@@ -1580,7 +1598,7 @@ async function loadLists() {
 
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
-const sshServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh').map((s: any) => ({ label: `${s.name}（${s.host}:${s.port}）`, value: s.id })))
+const sshServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh' || s.protocol === 'sftp').map((s: any) => ({ label: `${s.name}（${s.host}:${s.port}）`, value: s.id })))
 const agentOptions = computed(() => agents.value.map((a: any) => ({
   label: `${a.name}（${a.online ? '在线' : a.status === 'disabled' ? '已禁用' : '离线'} · ${a.os || '?'}/${a.arch || '?'} · ${a.security_mode === 'plugin_only' ? '仅插件' : '完整'}）`,
   value: a.id,
@@ -1628,6 +1646,75 @@ const matchedAgentsForSelectedJob = computed(() => {
     })
   }
   return agents.value.filter(a => a.id === sel || a.name === sel)
+})
+const projectCheckoutMode = computed<'server' | 'node'>(() => {
+  const p = projects.value.find((x: any) => x.id === form.project_id)
+  return p?.checkout_mode === 'node' ? 'node' : 'server'
+})
+const effectiveJobCheckoutMode = computed<'server' | 'node'>(() => {
+  const m = selectedJob.value?.checkout_mode
+  return m === 'server' || m === 'node' ? m : projectCheckoutMode.value
+})
+function jobTargetDetail(job: JobModel): string {
+  const tk = job.target || 'local'
+  const sel = (job.target_server || '').trim()
+  if (tk === 'agent') {
+    if (!sel) return ''
+    if (sel.startsWith('label:')) return sel
+    const hit = agents.value.find((a: any) => a.id === sel || a.name === sel)
+    return hit ? hit.name : sel.slice(0, 8)
+  }
+  if (tk === 'ssh') {
+    if (!sel) return ''
+    const hit = servers.value.find((s: any) => s.id === sel || s.name === sel)
+    return hit ? hit.name : sel.slice(0, 8)
+  }
+  return ''
+}
+function onJobTargetChange(job: JobModel, nextTarget: string) {
+  const prev = job.target
+  job.target = nextTarget
+  if (nextTarget !== prev) {
+    job.target_server = ''
+    if (nextTarget === 'local' || nextTarget === 'docker') {
+      job.checkout_mode = undefined
+    }
+  }
+}
+const selectedJobOs = computed<string>(() => {
+  const j = selectedJob.value
+  if (!j) return ''
+  if (j.target === 'local') return serverOs.value
+  if (j.target === 'agent') {
+    const matched = matchedAgentsForSelectedJob.value
+    if (!matched.length) return ''
+    const osList = Array.from(new Set(matched.map((a: any) => String(a.os || '').toLowerCase()).filter(Boolean)))
+    return osList.length === 1 ? osList[0] : ''
+  }
+  return ''
+})
+const predictedAutoShell = computed<string>(() => {
+  const cmd = selectedStep.value?.cmd || ''
+  const line = cmd.split('\n').map(l => l.trim()).find(l => l && (!l.startsWith('#') || l.startsWith('#!'))) || ''
+  const low = line.toLowerCase()
+  const os = selectedJobOs.value
+  if (os === 'windows') {
+    let isPosix = low.startsWith('#!/bin/bash') || low.startsWith('#!/bin/sh') || low.startsWith('#!/usr/bin/env bash') || low.startsWith('#!/usr/bin/env sh')
+      || ['bash ', 'sh ', 'export ', 'set -e', 'set -u', 'set -o ', 'set -x', 'source ', 'chmod ', 'mkdir -p ', 'rm -rf '].some(p => low.startsWith(p))
+    if (!isPosix && line.startsWith('./')) {
+      const first = (line.split(/\s+/)[0] || '').replace(/^["']|["']$/g, '').toLowerCase()
+      if (!(first.endsWith('.ps1') || first.endsWith('.bat') || first.endsWith('.cmd'))) isPosix = true
+    }
+    if (isPosix) return 'Bash (Git Bash)'
+    if (selectedJob.value?.target === 'local' && serverHasPwsh.value) return 'PowerShell 7 (pwsh)'
+    return 'PowerShell'
+  }
+  if (os) {
+    const first = (line.split(/\s+/)[0] || '').replace(/^["']|["']$/g, '').toLowerCase()
+    if (first.endsWith('.ps1')) return 'PowerShell 7 (pwsh)'
+    return 'Bash'
+  }
+  return '按目标节点系统自动识别（Windows 默认 PowerShell，Linux/macOS 默认 Bash）'
 })
 const selectedAgentIsPluginOnly = computed(() => {
   const matched = matchedAgentsForSelectedJob.value
@@ -1689,7 +1776,7 @@ function applyPluginJson() {
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) selectedStep.value.plugin_params = obj
   } catch { /* ignore until valid */ }
 }
-const uploadServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ftp').map((s: any) => ({ label: `${s.name}（${s.protocol.toUpperCase()} ${s.host}:${s.port}）`, value: s.id })))
+const uploadServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh' || s.protocol === 'sftp' || s.protocol === 'ftp').map((s: any) => ({ label: `${s.name}（${s.protocol === 'ftp' ? 'FTP' : 'SFTP'} ${s.host}:${s.port}）`, value: s.id })))
 const credOptions = computed(() => creds.value.map((c: any) => ({ label: `${c.name}（${c.kind || 'secret'}）`, value: c.id || c.name })))
 const projectName = computed(() => projects.value.find((p: any) => p.id === form.project_id)?.name || '未指定')
 
@@ -1735,6 +1822,7 @@ function loadFromPipeline(p: any) {
       env: j.env,
       artifacts: j.artifacts,
       checkout: j.checkout === true ? true : (j.checkout === false ? false : undefined),
+      checkout_mode: j.checkout_mode === 'server' || j.checkout_mode === 'node' ? j.checkout_mode : undefined,
     }))
   } else {
     jobs.value = [{
@@ -1800,6 +1888,8 @@ onMounted(async () => {
 
   api.get('/targets').then(r => {
     localProbe.value = r.local_probe || {}
+    if (r.server_os) serverOs.value = String(r.server_os).toLowerCase()
+    serverHasPwsh.value = !!r.has_pwsh
     const dv: Record<string, string[]> = {}
     for (const i of (r.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
     detectedByTool.value = dv
@@ -2108,11 +2198,13 @@ onBeforeUnmount(() => {
                     <div class="job-lane-meta">
                       <div class="job-lane-title-row">
                         <b class="job-lane-name">{{ job.name }}</b>
-                        <span class="job-target-pill">{{ job.target || 'local' }}</span>
+                        <span class="job-target-pill">{{ job.target || 'local' }}<template v-if="jobTargetDetail(job)"> · {{ jobTargetDetail(job) }}</template></span>
                       </div>
                       <div class="job-lane-sub kf-mono">
                         <span>job: {{ job.key }}</span>
                         <span v-if="job.needs?.length" class="needs-pill">needs: {{ job.needs.join(', ') }}</span>
+                        <span v-if="job.checkout === false" class="job-meta-pill">免拉代码</span>
+                        <span v-else-if="(job.target === 'agent' || job.target === 'ssh') && (job.checkout_mode || projectCheckoutMode) === 'node'" class="job-meta-pill">节点自拉</span>
                       </div>
                     </div>
                     <button
@@ -2188,6 +2280,7 @@ onBeforeUnmount(() => {
                           <div class="step-name" :class="{ strike: isStepDisabled(step) }">{{ step.name || '未命名步骤' }}</div>
                           <div class="step-summary kf-mono">{{ stepSummary(step) }}</div>
                           <div class="step-badges">
+                            <span v-if="(step.kind === 'shell' || step.kind === 'deploy') && step.shell" class="s-badge">{{ step.shell }}</span>
                             <span v-if="isStepDisabled(step)" class="s-badge disabled-badge">已禁用 · 跳过</span>
                             <span v-else-if="step.if_expr" class="s-badge if-badge">if</span>
                             <span v-if="step.timeout_secs" class="s-badge">{{ step.timeout_secs >= 60 ? `${Math.round(step.timeout_secs / 60)}m` : `${step.timeout_secs}s` }}</span>
@@ -2311,21 +2404,27 @@ onBeforeUnmount(() => {
                       @focus="lastFocusedField = 'cmd'"
                     />
                   </n-form-item>
-                  <n-form-item v-if="(selectedStep.kind === 'shell' || selectedStep.kind === 'deploy') && selectedJob.target === 'agent'" label="Shell 解释器">
-                    <n-select
-                      v-model:value="selectedStep.shell"
-                      :disabled="isReadOnly"
-                      clearable
-                      size="small"
-                      placeholder="自动（Windows 默认 PowerShell，Linux/macOS 默认 Bash）"
-                      :options="[
-                        { label: '自动 (auto)', value: '' },
-                        { label: 'Bash', value: 'bash' },
-                        { label: 'PowerShell', value: 'powershell' },
-                        { label: 'PowerShell 7 (pwsh)', value: 'pwsh' },
-                        { label: 'CMD（仅 Windows）', value: 'cmd' },
-                      ]"
-                    />
+                  <n-form-item v-if="(selectedStep.kind === 'shell' || selectedStep.kind === 'deploy') && (selectedJob.target === 'agent' || selectedJob.target === 'local')" label="Shell 解释器">
+                    <div style="width:100%">
+                      <n-select
+                        :value="selectedStep.shell || ''"
+                        :disabled="isReadOnly"
+                        clearable
+                        size="small"
+                        placeholder="自动识别（Windows 自动识别 PowerShell/Bash，Linux/macOS 默认 Bash）"
+                        :options="[
+                          { label: '自动识别 (auto)', value: '' },
+                          { label: 'Bash', value: 'bash' },
+                          { label: 'PowerShell', value: 'powershell' },
+                          { label: 'PowerShell 7 (pwsh)', value: 'pwsh' },
+                          { label: 'CMD（仅 Windows）', value: 'cmd', disabled: !!selectedJobOs && selectedJobOs !== 'windows' },
+                        ]"
+                        @update:value="(v: string | null) => (selectedStep!.shell = v || '')"
+                      />
+                      <div v-if="!selectedStep.shell" class="kf-muted" style="margin-top:4px;font-size:11px">
+                        自动识别预判：将按 {{ predictedAutoShell }} 执行
+                      </div>
+                    </div>
                   </n-form-item>
                   <n-alert v-if="(selectedStep.kind === 'shell' || selectedStep.kind === 'deploy') && selectedJob.target === 'agent' && selectedAgentIsPluginOnly" type="warning" size="small" style="margin-bottom:10px">
                     目标探针处于「仅插件白名单」模式，禁止执行 Shell/部署脚本，请改用「探针插件 / 预授权动作」节点。
@@ -2501,7 +2600,7 @@ onBeforeUnmount(() => {
                   </n-form-item>
                   <n-form-item label="执行位置">
                     <n-select
-                      v-model:value="selectedJob.target"
+                      :value="selectedJob.target"
                       :disabled="isReadOnly"
                       size="small"
                       :options="[
@@ -2510,6 +2609,7 @@ onBeforeUnmount(() => {
                         { label: 'SSH 远程服务器 (ssh)', value: 'ssh' },
                         { label: '探针节点 (agent)', value: 'agent' },
                       ]"
+                      @update:value="(v: string) => onJobTargetChange(selectedJob!, v)"
                     />
                   </n-form-item>
                   <n-form-item v-if="selectedJob.target === 'ssh'" label="目标 SSH 服务器">
@@ -2538,17 +2638,43 @@ onBeforeUnmount(() => {
                     </n-alert>
                   </template>
                   <n-form-item label="拉取代码（needCode）">
-                    <n-checkbox
-                      :checked="selectedJob.checkout === true"
-                      :indeterminate="selectedJob.checkout === undefined"
+                    <n-select
+                      :value="selectedJob.checkout === true ? 'always' : selectedJob.checkout === false ? 'never' : 'auto'"
                       :disabled="isReadOnly"
-                      @update:checked="(v: boolean) => (selectedJob!.checkout = v)"
-                    >
-                      需要拉取代码
-                    </n-checkbox>
-                    <span class="kf-muted" style="margin-left:8px;font-size:11px">
-                      {{ selectedJob.checkout === undefined ? '自动：按步骤类型判断' : selectedJob.checkout ? '总是拉取' : '不拉取代码' }}
-                    </span>
+                      size="small"
+                      :options="[
+                        { label: '自动（按步骤类型判断）', value: 'auto' },
+                        { label: '总是拉取代码', value: 'always' },
+                        { label: '不拉取代码', value: 'never' },
+                      ]"
+                      @update:value="(v: string) => (selectedJob!.checkout = v === 'always' ? true : v === 'never' ? false : undefined)"
+                    />
+                  </n-form-item>
+                  <n-form-item
+                    v-if="selectedJob.checkout !== false && (selectedJob.target === 'agent' || selectedJob.target === 'ssh')"
+                    label="源码拉取方式"
+                  >
+                    <div style="width:100%">
+                      <n-select
+                        :value="selectedJob.checkout_mode || 'inherit'"
+                        :disabled="isReadOnly"
+                        size="small"
+                        :options="[
+                          { label: `继承项目默认（${projectCheckoutMode === 'node' ? '节点层自拉' : '服务端拉取下发'}）`, value: 'inherit' },
+                          { label: '主服务端拉取并下发 (server)', value: 'server' },
+                          { label: '节点层自行拉取 (node)', value: 'node' },
+                        ]"
+                        @update:value="(v: string) => (selectedJob!.checkout_mode = v === 'server' || v === 'node' ? v : undefined)"
+                      />
+                      <n-alert
+                        v-if="selectedJob.target === 'agent' && selectedAgentIsPluginOnly && effectiveJobCheckoutMode === 'node'"
+                        type="warning"
+                        size="small"
+                        style="margin-top:8px"
+                      >
+                        该探针处于「仅插件白名单」模式，建议使用「主服务端拉取并下发」，避免向探针下发 Git 凭据。
+                      </n-alert>
+                    </div>
                   </n-form-item>
 
                   <div class="sec-title">工具链版本 <span class="kf-muted">留空继承工作流全局</span></div>
@@ -2756,10 +2882,26 @@ onBeforeUnmount(() => {
               <div class="sec-title">警告</div>
               <div v-for="(w, i) in dryResult.warnings" :key="i" style="color:var(--kf-warn-ink);font-size:12px;margin-bottom:4px">• {{ w }}</div>
             </div>
-            <div v-if="dryResult.levels?.length">
-              <div class="sec-title">拓扑执行分层</div>
+            <div v-if="dryResult.job_stages?.length && dryResult.jobs_count > 1" style="margin-bottom:12px">
+              <div class="sec-title">分支执行分层（needs）</div>
+              <div v-for="(lv, i) in dryResult.job_stages" :key="'js-' + i" style="font-size:12px;margin-bottom:4px">
+                Stage {{ i + 1 }}：{{ Array.isArray(lv) ? lv.join(' / ') : lv }}
+              </div>
+            </div>
+            <div v-if="dryResult.levels?.length" style="margin-bottom:12px">
+              <div class="sec-title">{{ dryResult.jobs_count > 1 ? '首分支步骤拓扑分层' : '拓扑执行分层' }}</div>
               <div v-for="(lv, i) in dryResult.levels" :key="i" style="font-size:12px;margin-bottom:4px">
                 Stage {{ i + 1 }}：{{ Array.isArray(lv) ? lv.join(' / ') : lv }}
+              </div>
+            </div>
+            <div v-if="dryResult.toolchain_report?.length">
+              <div class="sec-title">工具链预检</div>
+              <div v-for="(tc, i) in dryResult.toolchain_report" :key="'tc-' + i" style="font-size:12px;margin-bottom:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <n-tag size="tiny" :bordered="false" :type="tc.ok ? 'success' : 'error'">{{ tc.ok ? '通过' : '缺失' }}</n-tag>
+                <span v-if="tc.job" class="kf-muted">[{{ tc.job }}]</span>
+                <b>{{ tc.tool }}</b>
+                <span class="kf-mono kf-muted">要求 {{ tc.want }} · 实际 {{ tc.got }}</span>
+                <span v-if="tc.target" class="kf-muted" style="font-size:11px">({{ tc.target }})</span>
               </div>
             </div>
           </template>
@@ -2927,6 +3069,7 @@ onBeforeUnmount(() => {
 .job-target-pill { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--kf-surface); border: 1px solid var(--kf-border); color: var(--kf-muted); font-family: 'JetBrains Mono', Menlo, monospace; }
 .job-lane-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; font-size: 10.5px; color: var(--kf-muted); }
 .needs-pill { background: var(--kf-primary-soft); color: var(--kf-primary); border: 1px solid var(--kf-primary-border); padding: 0 5px; border-radius: 4px; }
+.job-meta-pill { background: var(--kf-surface); color: var(--kf-ink-2); border: 1px solid var(--kf-border); padding: 0 5px; border-radius: 4px; }
 .lane-del-btn { border: none; background: transparent; color: var(--kf-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; opacity: 0.45; transition: opacity 0.12s, color 0.12s; }
 .job-lane:hover .lane-del-btn { opacity: 1; }
 .lane-del-btn:hover { color: var(--kf-danger-ink); background: var(--kf-danger-bg); }

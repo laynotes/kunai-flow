@@ -258,7 +258,11 @@ const crontabLine = computed(() => `*/10 * * * * /usr/bin/bash /path/to/trigger-
 
 function copy(txt: string, tip = '已复制到剪贴板') { navigator.clipboard?.writeText(txt); message.success(tip) }
 function openRunLog(r: any) { selectedRun.value = r; showRunLog.value = true }
-function goBuild(id: string) { router.push(`/builds?id=${id}`) }
+function goBuild(row: any) {
+  if (!row?.ref_id) return
+  if (row.is_workflow_run) router.push(`/runs/${row.ref_id}`)
+  else router.push(`/builds?id=${row.ref_id}`)
+}
 </script>
 
 <template>
@@ -328,7 +332,7 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
               <template #cell-status="{ row }"><n-tag size="tiny" :bordered="false" :type="statusMap[row.status]?.type || 'info'">{{ statusMap[row.status]?.label || row.status }}</n-tag></template>
               <template #cell-op="{ row }">
                 <n-button v-if="row.job_type === 'script'" size="tiny" text type="primary" @click="openRunLog(row)">脚本/日志</n-button>
-                <n-button v-else size="tiny" text type="primary" @click="goBuild(row.ref_id)">看构建详情</n-button>
+                <n-button v-else size="tiny" text type="primary" @click="goBuild(row)">看构建详情</n-button>
               </template>
             </KfTable>
           </n-card>
@@ -357,7 +361,7 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
                   <template #cell-status="{ row }"><n-tag size="tiny" :bordered="false" :type="statusMap[row.status]?.type || 'info'">{{ statusMap[row.status]?.label || row.status }}</n-tag></template>
                   <template #cell-op="{ row }">
                     <n-button v-if="row.job_type === 'script'" size="tiny" text type="primary" @click="openRunLog(row)">脚本/日志</n-button>
-                    <n-button v-else size="tiny" text type="primary" @click="goBuild(row.ref_id)">看构建详情</n-button>
+                    <n-button v-else size="tiny" text type="primary" @click="goBuild(row)">看构建详情</n-button>
                   </template>
                 </KfTable>
               </n-card>
@@ -376,7 +380,7 @@ function goBuild(id: string) { router.push(`/builds?id=${id}`) }
             <template #cell-status="{ row }"><n-tag size="tiny" :bordered="false" :type="statusMap[row.status]?.type || 'info'">{{ statusMap[row.status]?.label || row.status }}</n-tag></template>
             <template #cell-op="{ row }">
               <n-button v-if="row.job_type === 'script'" size="tiny" text type="primary" @click="openRunLog(row)">查看日志</n-button>
-              <n-button v-else size="tiny" text type="primary" @click="goBuild(row.ref_id)">打开构建</n-button>
+              <n-button v-else size="tiny" text type="primary" @click="goBuild(row)">打开构建</n-button>
             </template>
           </KfTable>
         </n-tab-pane>

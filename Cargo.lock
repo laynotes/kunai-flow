@@ -1212,12 +1212,14 @@ dependencies = [
  "chrono",
  "clap",
  "cron",
+ "encoding_rs",
  "flate2",
  "futures",
  "glob",
  "hex",
  "hmac",
  "kunai-agent-proto",
+ "libc",
  "mime_guess",
  "rand 0.8.8",
  "reqwest",
@@ -1233,6 +1235,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

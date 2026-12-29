@@ -65,6 +65,7 @@ enum TransferGrant {
         task_id: String,
         tar_path: PathBuf,
         expires_at: Instant,
+        delete_on_revoke: bool,
     },
     FilesUpload {
         task_id: String,
@@ -100,13 +101,18 @@ impl AgentHub {
     }
 
     /// 供引擎在工作流调度前解析目标探针（支持 `label:a,b` 按标签选最空闲节点，或按 ID / 名称精确指定）
-    pub async fn resolve_agent(
+    pub async fn resolve_agent<F, Fut>(
         &self,
         db: &sqlx::PgPool,
         tenant_id: &str,
         selector: &str,
         needs_shell: bool,
-    ) -> Result<ResolvedAgent, String> {
+        on_wait: F,
+    ) -> Result<ResolvedAgent, String>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let sel = selector.trim();
         if sel.is_empty() {
             return Err("执行位置为探针节点，但未指定探针或标签".into());
@@ -118,6 +124,7 @@ impl AgentHub {
                 return Err("按标签调度探针时标签不能为空（示例：label:windows,x64）".into());
             }
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut logged_wait = false;
             loop {
                 let (picked, saw_match, saw_plugin_only, saw_busy) = {
                     let g = self.conns.read().await;
@@ -162,6 +169,13 @@ impl AgentHub {
                 if Instant::now() >= deadline {
                     return Err(format!("匹配标签 [{}] 的探针节点均已满载（等待空闲超时）", wanted.join(", ")));
                 }
+                if saw_busy && !logged_wait {
+                    logged_wait = true;
+                    on_wait(format!(
+                        "匹配标签 [{}] 的在线探针当前满载，等待空闲槽位（最多 60s）…",
+                        wanted.join(", ")
+                    )).await;
+                }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
@@ -187,6 +201,63 @@ impl AgentHub {
         })
     }
 
+    /// 供 Dry Run 预检读取在线探针及上报的工具链（非阻塞）
+    pub async fn inspect_agent_selector(
+        &self,
+        db: &sqlx::PgPool,
+        tenant_id: &str,
+        selector: &str,
+    ) -> Result<Vec<(ResolvedAgent, Vec<ToolchainReport>)>, String> {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return Err("执行位置为探针节点，但未指定探针或标签".into());
+        }
+        if let Some(raw_labels) = sel.strip_prefix("label:") {
+            let wanted = parse_labels_csv(raw_labels);
+            if wanted.is_empty() {
+                return Err("按标签调度探针时标签不能为空（示例：label:windows,x64）".into());
+            }
+            let g = self.conns.read().await;
+            let matched: Vec<(ResolvedAgent, Vec<ToolchainReport>)> = g.values()
+                .filter(|c| c.tenant_id == tenant_id && agent_matches_labels(&c.labels, &c.capabilities, &wanted))
+                .map(|c| (
+                    ResolvedAgent {
+                        id: c.agent_id.clone(),
+                        name: c.name.clone(),
+                        os: c.capabilities.os.clone(),
+                        arch: c.capabilities.arch.clone(),
+                        security_mode: c.capabilities.security_mode,
+                    },
+                    c.capabilities.toolchains.clone(),
+                ))
+                .collect();
+            if matched.is_empty() {
+                return Err(format!("未找到在线且匹配标签 [{}] 的探针节点", wanted.join(", ")));
+            }
+            return Ok(matched);
+        }
+        let row = sqlx::query("SELECT id, name, status FROM agent WHERE tenant_id = $1 AND (id = $2 OR name = $2) LIMIT 1")
+            .bind(tenant_id).bind(sel).fetch_optional(db).await.map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到探针节点: {sel}"))?;
+        let aid = db::col_str(&row, "id");
+        let name = db::col_str(&row, "name");
+        if db::col_str(&row, "status") == "disabled" {
+            return Err(format!("探针节点「{name}」已被禁用"));
+        }
+        let g = self.conns.read().await;
+        let conn = g.get(&aid).ok_or_else(|| format!("探针节点「{name}」当前离线"))?;
+        Ok(vec![(
+            ResolvedAgent {
+                id: conn.agent_id.clone(),
+                name: conn.name.clone(),
+                os: conn.capabilities.os.clone(),
+                arch: conn.capabilities.arch.clone(),
+                security_mode: conn.capabilities.security_mode,
+            },
+            conn.capabilities.toolchains.clone(),
+        )])
+    }
+
     pub async fn grant_source_download(&self, task_id: &str, tar_path: PathBuf) -> String {
         self.prune_expired_transfers().await;
         let tok = gen_token("kft_");
@@ -194,6 +265,19 @@ impl AgentHub {
             task_id: task_id.to_string(),
             tar_path,
             expires_at: Instant::now() + Duration::from_secs(TRANSFER_TTL_SECS),
+            delete_on_revoke: true,
+        });
+        tok
+    }
+
+    pub async fn grant_source_download_shared(&self, task_id: &str, tar_path: PathBuf) -> String {
+        self.prune_expired_transfers().await;
+        let tok = gen_token("kft_");
+        self.transfers.lock().await.insert(tok.clone(), TransferGrant::SourceDownload {
+            task_id: task_id.to_string(),
+            tar_path,
+            expires_at: Instant::now() + Duration::from_secs(TRANSFER_TTL_SECS),
+            delete_on_revoke: false,
         });
         tok
     }
@@ -210,7 +294,7 @@ impl AgentHub {
     }
 
     pub async fn revoke_transfer(&self, token: &str) {
-        if let Some(TransferGrant::SourceDownload { tar_path, .. }) = self.transfers.lock().await.remove(token) {
+        if let Some(TransferGrant::SourceDownload { tar_path, delete_on_revoke: true, .. }) = self.transfers.lock().await.remove(token) {
             let _ = tokio::fs::remove_file(tar_path).await;
         }
     }
@@ -226,7 +310,7 @@ impl AgentHub {
             if exp <= now { Some(k.clone()) } else { None }
         }).collect();
         for k in expired {
-            if let Some(TransferGrant::SourceDownload { tar_path, .. }) = g.remove(&k) {
+            if let Some(TransferGrant::SourceDownload { tar_path, delete_on_revoke: true, .. }) = g.remove(&k) {
                 let _ = tokio::fs::remove_file(tar_path).await;
             }
         }
@@ -502,12 +586,31 @@ pub fn pack_dir_tar_gz(src_dir: &StdPath, dst_tar_gz: &StdPath) -> Result<(), St
     if let Some(parent) = dst_tar_gz.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建临时归档目录失败: {e}"))?;
     }
-    let f = std::fs::File::create(dst_tar_gz).map_err(|e| format!("创建归档文件失败: {e}"))?;
-    let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
-    let mut builder = tar::Builder::new(enc);
-    pack_dir_walk(&mut builder, src_dir, src_dir)?;
-    let enc = builder.into_inner().map_err(|e| format!("写入 tar 失败: {e}"))?;
-    enc.finish().map_err(|e| format!("完成 gzip 失败: {e}"))?;
+    let part_name = format!(
+        "{}.part",
+        dst_tar_gz.file_name().and_then(|n| n.to_str()).unwrap_or("archive.tar.gz")
+    );
+    let part_path = dst_tar_gz.with_file_name(part_name);
+    let pack_res = (|| -> Result<(), String> {
+        let f = std::fs::File::create(&part_path).map_err(|e| format!("创建归档文件失败: {e}"))?;
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(enc);
+        pack_dir_walk(&mut builder, src_dir, src_dir)?;
+        let enc = builder.into_inner().map_err(|e| format!("写入 tar 失败: {e}"))?;
+        enc.finish().map_err(|e| format!("完成 gzip 失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = pack_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+    if dst_tar_gz.exists() {
+        let _ = std::fs::remove_file(dst_tar_gz);
+    }
+    std::fs::rename(&part_path, dst_tar_gz).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("原子写入归档文件失败: {e}")
+    })?;
     Ok(())
 }
 
@@ -1098,7 +1201,7 @@ pub async fn download_task_source(
     let tar_path = {
         let g = s.agents.transfers.lock().await;
         match g.get(&tok) {
-            Some(TransferGrant::SourceDownload { task_id: tid, tar_path, expires_at })
+            Some(TransferGrant::SourceDownload { task_id: tid, tar_path, expires_at, .. })
                 if tid == &task_id && *expires_at > Instant::now() => tar_path.clone(),
             _ => return Err(AppError::unauthorized("源码下载令牌无效或已过期")),
         }
@@ -1216,5 +1319,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
         let _ = std::fs::remove_file(&arch);
+    }
+
+    #[tokio::test]
+    async fn shared_source_download_survives_revoke() {
+        let hub = AgentHub::new();
+        let id = db::new_id();
+        let shared = std::env::temp_dir().join(format!("kf-shared-{id}.tar.gz"));
+        let owned = std::env::temp_dir().join(format!("kf-owned-{id}.tar.gz"));
+        std::fs::write(&shared, b"shared-bytes").unwrap();
+        std::fs::write(&owned, b"owned-bytes").unwrap();
+
+        let tok_shared = hub.grant_source_download_shared("t1", shared.clone()).await;
+        hub.revoke_transfer(&tok_shared).await;
+        assert!(shared.exists(), "shared tarball must survive revoke_transfer");
+        assert!(!hub.transfers.lock().await.contains_key(&tok_shared));
+
+        let tok_owned = hub.grant_source_download("t2", owned.clone()).await;
+        hub.revoke_transfer(&tok_owned).await;
+        assert!(!owned.exists(), "non-shared tarball should be removed on revoke_transfer");
+
+        let _ = std::fs::remove_file(&shared);
     }
 }

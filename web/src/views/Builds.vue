@@ -582,8 +582,8 @@ async function doDeploy() {
             <span class="kf-muted">{{ detail.branch }} @ {{ detail.commit_sha || '本地' }} · {{ detail.trigger_by }}</span>
             <span style="flex:1" />
             <n-button v-if="activeStatuses.includes(detail.status)" size="small" type="warning" secondary @click="cancel(detail)">取消构建</n-button>
-            <n-button size="small" @click="retry(detail.id, false)">全部重跑</n-button>
-            <n-button size="small" :disabled="!detail.steps_state?.some((s: any) => s.status === 'failed')" @click="retry(detail.id, true)">从失败步骤重跑</n-button>
+            <n-button size="small" @click="retry(detail.id, false)">{{ detail.run_id ? '重跑此任务' : '全部重跑' }}</n-button>
+            <n-button v-if="!detail.run_id" size="small" :disabled="!detail.steps_state?.some((s: any) => s.status === 'failed')" @click="retry(detail.id, true)">从失败步骤重跑</n-button>
             <n-button v-if="detail.status === 'succeeded'" size="small" type="primary" @click="openDeploy(detail)">部署此构建</n-button>
           </div>
 

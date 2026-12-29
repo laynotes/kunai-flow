@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{str::FromStr, sync::Arc, time::Duration};
 
-use crate::{auth::Auth, crypto, db, engine, error::{ApiResult, AppError}, state::AppState, workflow};
+use crate::{auth::Auth, crypto, db, error::{ApiResult, AppError}, state::AppState, workflow};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -177,20 +177,21 @@ async fn fire_job(state: &Arc<AppState>, job: &sqlx::postgres::PgRow, trigger_by
 
     if jtype == "pipeline" {
         let pl_id = db::col_opt(job, "pipeline_id").unwrap_or_default();
-        let pl = sqlx::query("SELECT p.project_id, p.name, pr.default_branch FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
+        let pl = sqlx::query("SELECT p.*, pr.default_branch, pr.name AS project_name FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
             .bind(&pl_id).bind(&tenant_id).fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("流水线不存在或已删除")?;
         let params: Value = serde_json::from_str(&db::col_str(job, "params_json")).unwrap_or(json!({}));
         let jb = db::col_str(job, "branch");
-        let branch = if jb.is_empty() { db::col_str(&pl, "default_branch") } else { jb };
+        let branch_opt = if jb.is_empty() { None } else { Some(jb.as_str()) };
+        let branch_display = if jb.is_empty() { db::col_str(&pl, "default_branch") } else { jb.clone() };
         let actor = format!("{trigger_by}({job_name})");
-        let bid = engine::create_build(state, &tenant_id, &pl_id, &db::col_str(&pl, "project_id"), &branch, "", &actor, &params, None, None, 0)
-            .await.map_err(|e| e.to_string())?;
-        engine::spawn_build(state.clone(), bid.clone());
-        sqlx::query("INSERT INTO job_run (id, tenant_id, job_id, job_type, job_name, ref_id, trigger_by, status, command, log, started_at) VALUES ($1, $2, $3, 'pipeline', $4, $5, $6, 'queued', $7, $8, $9)")
-            .bind(db::new_id()).bind(&tenant_id).bind(&job_id).bind(&job_name).bind(&bid).bind(trigger_by)
-            .bind(format!("触发流水线: {} (分支 {})", db::col_str(&pl, "name"), branch))
-            .bind(format!("已下发流水线构建 {}", &bid[..8])).bind(&now).execute(&state.db).await.ok();
-        Ok(bid)
+        let (run_id, _build_ids) = crate::routes::trigger_pipeline_run(
+            state, &tenant_id, &pl, branch_opt, "", &actor, &params, false,
+        ).await.map_err(|e| e.msg)?;
+        sqlx::query("INSERT INTO job_run (id, tenant_id, job_id, job_type, job_name, ref_id, trigger_by, status, command, log, started_at) VALUES ($1, $2, $3, 'pipeline', $4, $5, $6, 'running', $7, $8, $9)")
+            .bind(db::new_id()).bind(&tenant_id).bind(&job_id).bind(&job_name).bind(&run_id).bind(trigger_by)
+            .bind(format!("触发工作流: {} (分支 {})", db::col_str(&pl, "name"), branch_display))
+            .bind(format!("已下发工作流运行 {}", &run_id[..run_id.len().min(8)])).bind(&now).execute(&state.db).await.ok();
+        Ok(run_id)
     } else {
         let command = db::col_str(job, "script");
         let run_id = db::new_id();
@@ -225,14 +226,20 @@ async fn run_script_now(State(s): State<Arc<AppState>>, auth: Auth, Json(req): J
 
 async fn list_runs(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
     let rows = sqlx::query(
-        "SELECT r.id, r.job_id, r.job_type, r.job_name, r.ref_id, r.trigger_by, COALESCE(b.status, r.status) AS status, r.command, r.log, r.started_at, r.finished_at
-         FROM job_run r LEFT JOIN build b ON r.job_type = 'pipeline' AND b.id = r.ref_id
+        "SELECT r.id, r.job_id, r.job_type, r.job_name, r.ref_id, r.trigger_by,
+                COALESCE(wr.status, b.status, r.status) AS status,
+                CASE WHEN wr.id IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END AS is_workflow_run,
+                r.command, r.log, r.started_at, r.finished_at
+         FROM job_run r
+         LEFT JOIN workflow_run wr ON r.job_type = 'pipeline' AND wr.id = r.ref_id
+         LEFT JOIN build b ON r.job_type = 'pipeline' AND b.id = r.ref_id
          WHERE r.tenant_id = $1 ORDER BY r.started_at DESC LIMIT 80"
     ).bind(&auth.tenant_id).fetch_all(&s.db).await?;
     Ok(Json(Value::Array(rows.iter().map(|r| json!({
         "id": db::col_str(r, "id"), "job_id": db::col_str(r, "job_id"), "job_type": db::col_str(r, "job_type"),
         "job_name": db::col_str(r, "job_name"), "ref_id": db::col_opt(r, "ref_id"), "trigger_by": db::col_str(r, "trigger_by"),
-        "status": db::col_str(r, "status"), "command": db::col_str(r, "command"), "log": db::col_str(r, "log"),
+        "status": db::col_str(r, "status"), "is_workflow_run": db::col_i64(r, "is_workflow_run") != 0,
+        "command": db::col_str(r, "command"), "log": db::col_str(r, "log"),
         "started_at": db::col_str(r, "started_at"), "finished_at": db::col_opt(r, "finished_at")
     })).collect())))
 }

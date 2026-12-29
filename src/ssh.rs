@@ -90,6 +90,20 @@ pub async fn sync_dir(state: &Arc<AppState>, tenant_id: &str, server_id: &str, l
     Ok(())
 }
 
+/// 将已打包的 tar.gz 直接通过 SSH 推送并解压到远端目录（供 Run 级源码包复用）
+pub async fn push_tar_gz(state: &Arc<AppState>, tenant_id: &str, server_id: &str, tar_path: &Path, remote_dir: &str) -> Result<(), String> {
+    let conn = load_server(state, tenant_id, server_id).await?;
+    let ap = make_askpass(state, &conn)?;
+    let tar_s = msys_path(&tar_path.display().to_string());
+    let remote_script = format!("mkdir -p {} && tar -xzf - -C {}", quote(remote_dir), quote(remote_dir));
+    let script = format!("{} < {}", ssh_cmd(&ap.dir, &conn, &remote_script), quote(&tar_s));
+    let (code, out) = bash_output(script, ap.env.clone(), 300).await?;
+    if code != 0 {
+        return Err(format!("SSH 下发源码包失败 exit={code}: {}", out.chars().take(500).collect::<String>()));
+    }
+    Ok(())
+}
+
 pub async fn cleanup_dir(state: &Arc<AppState>, tenant_id: &str, server_id: &str, remote_dir: &str) {
     let Ok(conn) = load_server(state, tenant_id, server_id).await else { return };
     let Ok(ap) = make_askpass(state, &conn) else { return };

@@ -315,9 +315,9 @@ mod tests {
         #[cfg(windows)]
         {
             let ps = pdir.join("op.ps1");
-            std::fs::write(&ps, "Write-Output \"plain:$env:KF_ACTION:$env:KF_PARAM_SVC\"\n").unwrap();
+            std::fs::write(&ps, "Write-Output \"plain:${env:KF_ACTION}:${env:KF_PARAM_SVC}\"\n").unwrap();
             std::fs::write(pdir.join("plugin.json"), serde_json::to_string(&json!({
-                "name": "plain-op", "entry": ["powershell", "-NoProfile", "-File", "./op.ps1"],
+                "name": "plain-op", "entry": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./op.ps1"],
                 "actions": [{ "id": "restart", "label": "重启", "params": [] }]
             })).unwrap()).unwrap();
         }

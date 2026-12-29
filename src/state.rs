@@ -1,6 +1,6 @@
 use sqlx::PgPool;
-use std::{collections::HashMap, sync::{atomic::AtomicBool, Arc}};
-use tokio::sync::{broadcast, Mutex, Semaphore};
+use std::{collections::HashMap, sync::{atomic::AtomicBool, Arc}, time::Instant};
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
 
 use crate::{config::Config, mcp::McpClient};
 
@@ -14,4 +14,6 @@ pub struct AppState {
     pub cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub sem: Semaphore,
     pub agents: Arc<crate::agent::AgentHub>,
+    pub run_sources: Arc<crate::source_cache::RunSourceCache>,
+    pub local_tc_cache: RwLock<HashMap<String, (Instant, Vec<crate::toolchain::Install>)>>,
 }

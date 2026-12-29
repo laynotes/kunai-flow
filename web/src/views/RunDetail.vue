@@ -243,52 +243,110 @@ const stepDurations = computed(() => {
   return { total, items: rows.filter(r => r.ms > 0).map(r => ({ ...r, pct: total ? Math.max(6, Math.round((r.ms / total) * 100)) : 0 })) }
 })
 
-// Group logs by step for collapsible accordion waterfall
-const stepLogGroups = computed(() => {
+// Group logs accurately into init / steps / post-step collapsible accordion groups
+type RunLogLine = { ts: string; line: string; stream: string }
+type RunLogGroup = { key: string; index: number; name: string; status: string; duration_ms: number; totalLines: number; lines: RunLogLine[] }
+const stepLogGroups = computed<RunLogGroup[]>(() => {
   const steps = jobStepRows.value
   const logs = jobLogs.value.slice(-2000)
   const q = logSearch.value.trim().toLowerCase()
+  const filter = (raw: RunLogLine[]) => q ? raw.filter(l => l.line.toLowerCase().includes(q)) : raw
   if (!steps.length) return []
 
-  const buckets = new Map<string, { ts: string; line: string }[]>()
+  const buckets = new Map<string, RunLogLine[]>()
   steps.forEach((s: any) => buckets.set(s.name, []))
-  let currentStep = steps[0]?.name || ''
+  const initLogs: RunLogLine[] = []
+  const postLogs: RunLogLine[] = []
+  let seenStep = false
 
   for (const item of logs) {
-    const line = String(item.line ?? '')
-    const explicit = item.step_name ? steps.find((s: any) => s.name === item.step_name) : null
-    if (explicit) {
-      currentStep = explicit.name
+    const entry: RunLogLine = { ts: String(item.ts ?? ''), line: String(item.line ?? ''), stream: String(item.stream || 'stdout') }
+    const sn = String(item.step_name || '')
+    if (sn && buckets.has(sn)) {
+      seenStep = true
+      buckets.get(sn)!.push(entry)
+    } else if (!sn) {
+      const m = entry.line.match(/^\[([^\]]+)\]\s/)
+      if (m && buckets.has(m[1])) {
+        seenStep = true
+        buckets.get(m[1])!.push(entry)
+      } else if (!seenStep) {
+        initLogs.push(entry)
+      } else {
+        postLogs.push(entry)
+      }
     } else {
-      const matched = steps.find((s: any) => s.name && line.includes(s.name))
-      if (matched) currentStep = matched.name
+      if (sn === 'collect-artifacts' || sn === 'cleanup') postLogs.push(entry)
+      else (seenStep ? postLogs : initLogs).push(entry)
     }
-    if (!buckets.has(currentStep)) buckets.set(currentStep, [])
-    buckets.get(currentStep)!.push({ ts: String(item.ts ?? ''), line })
   }
 
-  return steps.map((s: any, idx: number) => {
+  const groups: RunLogGroup[] = []
+  if (initLogs.length > 0) {
+    const anyStepStarted = steps.some((s: any) => s.status && s.status !== 'pending')
+    const initStatus = anyStepStarted
+      ? 'succeeded'
+      : jobDetail.value?.status === 'failed'
+        ? 'failed'
+        : jobDetail.value?.status === 'canceled'
+          ? 'canceled'
+          : jobDetail.value?.status === 'succeeded'
+            ? 'succeeded'
+            : 'running'
+    groups.push({
+      key: `${selectedJobId.value}|__init__`,
+      index: -1,
+      name: '初始化与准备',
+      status: initStatus,
+      duration_ms: 0,
+      totalLines: initLogs.length,
+      lines: filter(initLogs),
+    })
+  }
+  steps.forEach((s: any, idx: number) => {
     const rawLines = buckets.get(s.name) || []
-    const lines = q ? rawLines.filter(l => l.line.toLowerCase().includes(q)) : rawLines
-    return {
+    groups.push({
       key: `${selectedJobId.value}|${s.name || idx}`,
       index: idx,
       name: s.name || `步骤 ${idx + 1}`,
       status: s.status || 'pending',
       duration_ms: Number(s.duration_ms || 0),
       totalLines: rawLines.length,
-      lines
-    }
+      lines: filter(rawLines),
+    })
   })
+  if (postLogs.length > 0) {
+    groups.push({
+      key: `${selectedJobId.value}|__post__`,
+      index: -2,
+      name: '归档与收尾',
+      status: jobDetail.value?.status === 'failed' ? 'warning' : jobDetail.value?.status === 'canceled' ? 'canceled' : 'succeeded',
+      duration_ms: 0,
+      totalLines: postLogs.length,
+      lines: filter(postLogs),
+    })
+  }
+  return groups
 })
 
 const failedStep = computed(() => jobStepRows.value.find((s: any) => s.status === 'failed') || null)
+const showFailureBanner = computed(() => !!failedStep.value || jobDetail.value?.status === 'failed')
+const failedBannerTitle = computed(() =>
+  failedStep.value
+    ? `失败根因速览 · 步骤「${failedStep.value.name}」异常退出`
+    : '失败根因速览 · 阶段「初始化与环境准备」异常退出'
+)
 const failedSummaryLine = computed(() => {
-  if (!failedStep.value) return ''
-  const grp = stepLogGroups.value.find(g => g.name === failedStep.value.name)
-  const lines = grp?.lines || jobLogs.value.map((l: any) => ({ ts: String(l.ts ?? ''), line: String(l.line || '') }))
-  const hit = [...lines].reverse().find(l => /fail|error|timeout|exception|exit code/i.test(l.line))
-  return hit?.line || lines[lines.length - 1]?.line || '步骤返回非零退出码'
+  const isInit = !failedStep.value
+  const grp = isInit
+    ? stepLogGroups.value.find(g => g.index === -1)
+    : stepLogGroups.value.find(g => g.name === failedStep.value.name)
+  const lines: RunLogLine[] = grp?.lines.length
+    ? grp.lines
+    : jobLogs.value.map((l: any) => ({ ts: String(l.ts ?? ''), line: String(l.line || ''), stream: String(l.stream || 'stdout') }))
+  const errLine = [...lines].reverse().find(l => l.stream === 'stderr' && !/^Cloning into\s/i.test(l.line.trim()))
+  const hit = errLine || [...lines].reverse().find(l => /构建结束:\s*failed|检查未通过|fail|error|timeout|exception|exit code/i.test(l.line))
+  return hit?.line || lines[lines.length - 1]?.line || (isInit ? '初始化或环境检查失败' : '步骤返回非零退出码')
 })
 
 function isStepOpen(g: { key: string; status: string; lines: any[] }) {
@@ -346,6 +404,30 @@ async function cancelSelectedJob() {
     await refresh()
   } catch (e) { message.error(errMsg(e)) }
 }
+async function cancelWholeRun() {
+  if (!runId.value) return
+  try {
+    await api.post(`/runs/${runId.value}/cancel`)
+    message.success('已取消整轮工作流')
+    await refresh()
+  } catch (e) { message.error(errMsg(e)) }
+}
+async function rerunWholeWorkflow() {
+  if (!run.value?.pipeline_id) return
+  try {
+    const r = await api.post(`/pipelines/${run.value.pipeline_id}/run`, {
+      branch: run.value.branch || 'main',
+      params: run.value.params || {},
+    })
+    message.success('已重跑整个工作流')
+    if (r.run_id) router.push(`/runs/${r.run_id}`)
+  } catch (e) { message.error(errMsg(e)) }
+}
+const runParamEntries = computed(() => {
+  const p = run.value?.params
+  if (!p || typeof p !== 'object') return []
+  return Object.entries(p).filter(([, v]) => v !== '' && v !== null && v !== undefined)
+})
 async function retryJob(jobId: string, fromFailed: boolean) {
   try {
     const r = await api.post(`/builds/${jobId}/retry`, { from_failed: fromFailed })
@@ -369,13 +451,16 @@ async function copyLogs() {
   try { await navigator.clipboard.writeText(flatLogText.value); message.success('已复制当前日志') } catch { message.warning('复制失败') }
 }
 async function copyAiErrorContext() {
-  if (!failedStep.value) return
-  const grp = stepLogGroups.value.find(g => g.name === failedStep.value.name)
+  if (!showFailureBanner.value) return
+  const targetName = failedStep.value ? failedStep.value.name : '初始化与准备'
+  const grp = failedStep.value
+    ? stepLogGroups.value.find(g => g.name === failedStep.value.name)
+    : stepLogGroups.value.find(g => g.index === -1)
   const tail = (grp?.lines || []).slice(-40).map((l: any) => l.line).join('\n')
   const ctx = [
     `Pipeline: ${run.value?.pipeline_name || '-'} (Run #${runId.value.slice(0, 8)})`,
-    `Branch: ${run.value?.branch || '-'} | Job: ${selectedJob.value?.job_name || selectedJob.value?.job_key || '-'}`,
-    `Failed Step: ${failedStep.value.name}`,
+    `Branch: ${run.value?.branch || '-'}${run.value?.commit_sha ? ` @ ${run.value.commit_sha.slice(0, 7)}` : ''} | Job: ${selectedJob.value?.job_name || selectedJob.value?.job_key || '-'}`,
+    `Failed Stage/Step: ${targetName}`,
     `Summary: ${failedSummaryLine.value}`,
     `--- Recent Logs ---`,
     tail || flatLogText.value.slice(-2000)
@@ -489,15 +574,19 @@ onUnmounted(() => {
             <n-tag v-if="run" size="small" :bordered="false" :type="statusType[run.status] || 'info'" style="vertical-align:middle">{{ statusText[run.status] || run.status }}</n-tag>
           </h1>
         </div>
-        <div class="kf-sub" v-if="run">
-          {{ run.pipeline_name }} · {{ run.branch || '-' }} · 触发人 {{ run.trigger_by }} · {{ toLocal(run.created_at) }}
-          <span class="kf-mono" style="margin-left:6px">#{{ run.id.slice(0, 8) }}</span>
+        <div class="kf-sub" v-if="run" style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">
+          <span>{{ run.pipeline_name }} · {{ run.branch || '-' }}</span>
+          <span v-if="run.commit_sha" class="kf-mono" style="font-size:11.5px;padding:0 5px;border-radius:4px;background:var(--kf-surface-soft);border:1px solid var(--kf-border)">@ {{ run.commit_sha.slice(0, 7) }}</span>
+          <span>· 触发人 {{ run.trigger_by }} · {{ toLocal(run.created_at) }}</span>
+          <span class="kf-mono">#{{ run.id.slice(0, 8) }}</span>
+          <n-tag v-for="[k, v] in runParamEntries" :key="k" size="tiny" :bordered="false" class="kf-mono">{{ k }}={{ v }}</n-tag>
         </div>
       </div>
       <div class="kf-flex" style="gap:8px">
-        <n-button v-if="jobDetail && activeStatuses.includes(jobDetail.status)" size="small" type="warning" @click="cancelSelectedJob">取消当前任务</n-button>
-        <n-button v-if="jobDetail" size="small" @click="retrySelectedJob(false)">重跑当前任务</n-button>
-        <n-button v-if="jobDetail && failedStep" size="small" type="primary" secondary @click="retrySelectedJob(true)">从失败步骤重跑</n-button>
+        <n-button v-if="isRunActive" size="small" type="warning" @click="cancelWholeRun">取消整轮运行</n-button>
+        <n-button v-if="jobDetail && activeStatuses.includes(jobDetail.status) && (run?.jobs?.length || 0) > 1" size="small" type="warning" secondary @click="cancelSelectedJob">取消当前分支</n-button>
+        <n-button v-if="jobDetail" size="small" @click="retrySelectedJob(false)">重跑当前分支</n-button>
+        <n-button v-if="run?.pipeline_id" size="small" type="primary" secondary @click="rerunWholeWorkflow">重跑整个工作流</n-button>
         <n-button size="small" @click="refresh">
           <template #icon><RefreshCw :size="13" :stroke-width="1.8" /></template>
           刷新
@@ -517,11 +606,12 @@ onUnmounted(() => {
       </n-alert>
 
       <!-- Failure Root-Cause Summary Card -->
-      <n-alert v-if="failedStep" type="error" :title="`失败根因速览 · 步骤「${failedStep.name}」异常退出`" style="margin-bottom:14px">
+      <n-alert v-if="showFailureBanner" type="error" :title="failedBannerTitle" style="margin-bottom:14px">
         <div class="fail-box">
           <code class="kf-mono fail-line">{{ failedSummaryLine }}</code>
           <div class="kf-flex" style="margin-top:8px">
-            <n-button size="tiny" type="error" @click="retrySelectedJob(true)">从失败步骤重试</n-button>
+            <n-button size="tiny" type="error" @click="retrySelectedJob(false)">重跑当前分支</n-button>
+            <n-button v-if="run?.pipeline_id" size="tiny" secondary @click="rerunWholeWorkflow">重跑整个工作流</n-button>
             <n-button size="tiny" secondary @click="copyAiErrorContext">复制错误上下文给 AI</n-button>
           </div>
         </div>
@@ -691,7 +781,7 @@ onUnmounted(() => {
               <div class="kf-flex" style="gap:8px">
                 <span class="kf-mono" style="width:12px;color:#94a3b8">{{ isStepOpen(g) ? '▾' : '▸' }}</span>
                 <span class="step-dot" :class="'st-' + g.status" />
-                <span class="step-title">{{ g.index + 1 }}. {{ g.name }}</span>
+                <span class="step-title">{{ g.index >= 0 ? `${g.index + 1}. ` : '' }}{{ g.name }}</span>
                 <span class="term-badge" :class="'st-' + g.status">{{ statusText[g.status] || g.status }}</span>
               </div>
               <div class="kf-flex kf-mono" style="gap:10px;font-size:11px;color:#94a3b8">
@@ -701,7 +791,7 @@ onUnmounted(() => {
             </div>
             <div v-if="isStepOpen(g)" class="step-log-body">
               <template v-if="g.lines.length">
-                <div v-for="(row, li) in g.lines" :key="li" class="log-row" :class="{ 'is-err': /fail|error|timeout/i.test(row.line) }">
+                <div v-for="(row, li) in g.lines" :key="li" class="log-row" :class="{ 'is-err': row.stream === 'stderr' && !/^Cloning into\s/i.test(row.line.trim()) }">
                   <span class="log-ln">{{ li + 1 }}</span>
                   <span class="log-ts">{{ toLocal(row.ts) }}</span>
                   <span class="log-txt">{{ row.line }}</span>

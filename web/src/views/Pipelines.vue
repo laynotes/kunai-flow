@@ -546,7 +546,7 @@ const projSaving = ref(false)
 const projGoFlow = ref(true)
 const syncRepoWf = ref(true)
 const syncing = ref(false)
-const projForm = ref({ name: '', note: '', codeMode: 'git', repo_url: '', local_dir: '', default_branch: 'main', git_token: '' })
+const projForm = ref({ name: '', note: '', codeMode: 'git', repo_url: '', local_dir: '', default_branch: 'main', git_token: '', checkout_mode: 'server' as 'server' | 'node' })
 const editProjHasToken = ref(false)
 const projBranchOptions = ref<{ label: string; value: string }[]>([
   { label: 'main', value: 'main' }, { label: 'master', value: 'master' },
@@ -583,10 +583,10 @@ function openProjectModal(pr?: any) {
   editProjId.value = pr?.id || null
   projGoFlow.value = true
   if (pr) {
-    projForm.value = { name: pr.name, note: pr.note || '', codeMode: pr.repo_url ? 'git' : 'local', repo_url: pr.repo_url || '', local_dir: pr.local_dir || '', default_branch: pr.default_branch || 'main', git_token: '' }
+    projForm.value = { name: pr.name, note: pr.note || '', codeMode: pr.repo_url ? 'git' : 'local', repo_url: pr.repo_url || '', local_dir: pr.local_dir || '', default_branch: pr.default_branch || 'main', git_token: '', checkout_mode: pr.checkout_mode === 'node' ? 'node' : 'server' }
     editProjHasToken.value = !!pr.git_cred_id
   } else {
-    projForm.value = { name: '', note: '', codeMode: 'git', repo_url: '', local_dir: '', default_branch: 'main', git_token: '' }
+    projForm.value = { name: '', note: '', codeMode: 'git', repo_url: '', local_dir: '', default_branch: 'main', git_token: '', checkout_mode: 'server' }
     editProjHasToken.value = false
   }
   projBranchOptions.value = [{ label: projForm.value.default_branch, value: projForm.value.default_branch }, { label: 'main', value: 'main' }]
@@ -603,7 +603,8 @@ async function saveProjectModal() {
       repo_url: projForm.value.codeMode === 'git' ? projForm.value.repo_url.trim() : '',
       local_dir: projForm.value.codeMode === 'local' ? projForm.value.local_dir.trim() : '',
       default_branch: projForm.value.default_branch.trim() || 'main',
-      git_token: projForm.value.git_token?.trim() || undefined
+      git_token: projForm.value.git_token?.trim() || undefined,
+      checkout_mode: projForm.value.codeMode === 'git' ? projForm.value.checkout_mode : 'server',
     }
     if (editProjId.value) {
       await api.put(`/projects/${editProjId.value}`, body)
@@ -970,6 +971,7 @@ async function rerunBuild(p: any, b: any) {
                 <div class="kv">
                   <div class="k">仓库地址</div><div class="v kf-mono">{{ selectedProject.repo_url || selectedProject.local_dir || '—' }}</div>
                   <div class="k">默认分支</div><div class="v kf-mono">{{ selectedProject.default_branch }}</div>
+                  <div class="k">拉取方式</div><div class="v">{{ selectedProject.checkout_mode === 'node' ? '节点层自行拉取' : '主服务端拉取并下发' }}</div>
                   <div class="k">Git 凭据</div><div class="v kf-muted">{{ selectedProject.git_cred_id ? '已配置加密凭据' : '未配置' }}</div>
                   <div class="k">创建时间</div><div class="v kf-muted kf-num">{{ toLocal(selectedProject.created_at) }}</div>
                 </div>
@@ -1221,6 +1223,17 @@ async function rerunBuild(p: any, b: any) {
           </n-form-item>
           <n-form-item v-else label="本地目录">
             <n-input v-model:value="projForm.local_dir" placeholder="/home/laycoding/my-project" class="kf-mono" />
+          </n-form-item>
+          <n-form-item v-if="projForm.codeMode === 'git'" label="源码拉取方式">
+            <div style="width:100%">
+              <n-radio-group v-model:value="projForm.checkout_mode">
+                <n-radio value="server">主服务端拉取并下发（推荐）</n-radio>
+                <n-radio value="node">节点层自行拉取</n-radio>
+              </n-radio-group>
+              <div class="kf-muted" style="margin-top:4px">
+                服务端模式每次运行只拉一次代码并统一打包下发，版本一致且凭据不出控制面；超大仓库或控制面连不到私有 Git 时可切为节点自拉。
+              </div>
+            </div>
           </n-form-item>
           <n-form-item v-if="projForm.codeMode === 'git'" label="私有仓库令牌">
             <div style="width:100%">

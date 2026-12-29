@@ -116,10 +116,10 @@ impl BCtx {
         }
     }
 
-    async fn run_local(&self, cmd: &str, timeout_secs: u64) -> Result<i32, String> {
+    async fn run_local_with_shell(&self, cmd: &str, resolved_shell: &str, timeout_secs: u64) -> Result<i32, String> {
         let mut full_env = self.env.clone();
         for (k, v) in &self.params { full_env.entry(format!("PARAM_{k}")).or_insert_with(|| v.clone()); }
-        run_streaming_local(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.step_name, &self.workdir, cmd, &full_env, timeout_secs, &self.cancel).await
+        run_streaming_local_with_shell(&self.state, &self.tenant_id, &self.build_id, &self.seq, &self.secrets, &self.step_name, &self.workdir, cmd, resolved_shell, &full_env, timeout_secs, &self.cancel).await
     }
 
     async fn run_remote_output(&self, cmd: &str, log_output: bool) -> Result<(i64, String), String> {
@@ -161,12 +161,23 @@ impl BCtx {
             }
             return Ok(res.exit_code);
         }
+        if target == "local" {
+            let resolved_shell = crate::shell::resolve_local_shell(shell_opt, cmd);
+            let cmd = if crate::shell::is_windows_shell(resolved_shell) {
+                self.substitute_plain(cmd)
+            } else {
+                self.substitute(cmd)
+            };
+            for line in format_command_preview("local", Some(resolved_shell), &cmd) {
+                self.log("stdout", &line).await;
+            }
+            return self.run_local_with_shell(&cmd, resolved_shell, 600).await;
+        }
         let cmd = self.substitute(cmd);
         for line in format_command_preview(target, shell_opt, &cmd) {
             self.log("stdout", &line).await;
         }
         match target {
-            "local" => self.run_local(&cmd, 600).await,
             "docker" => self.run_docker(&cmd).await,
             "remote" => {
                 let code = self.run_remote_cmd(&cmd).await?;
@@ -438,15 +449,8 @@ fn expand_expressions(s: &str, params: &BTreeMap<String, String>, env: &BTreeMap
     out
 }
 
-// 登录 shell（bash -lc）会重读 profile 覆盖 PATH/JAVA_HOME，用前置导出保证工具链选择生效
 fn with_env_prelude(script: &str, env: &BTreeMap<String, String>) -> String {
-    let mut pre = String::new();
-    if let Some(bin) = env.get("KF_TOOLCHAIN_BIN").filter(|s| !s.is_empty()) {
-        pre.push_str(&format!("export PATH={}:\"$PATH\"; ", shell_quote(bin)));
-    }
-    if let Some(jh) = env.get("JAVA_HOME").filter(|s| !s.is_empty()) {
-        pre.push_str(&format!("export JAVA_HOME={}; ", shell_quote(jh)));
-    }
+    let pre = crate::shell::build_env_prelude(env, "bash", cfg!(windows));
     if pre.is_empty() { script.to_string() } else { format!("{pre}{script}") }
 }
 
@@ -469,44 +473,72 @@ async fn run_streaming_local(
     step_name: &str,
     workdir: &str, script: &str, env: &BTreeMap<String, String>, timeout_secs: u64, cancel: &Arc<AtomicBool>,
 ) -> Result<i32, String> {
-    let script = with_env_prelude(script, env);
-    let mut child = Command::new(crate::shell::bash()).arg("-lc").arg(&script)
-        .current_dir(workdir).envs(env.clone())
+    run_streaming_local_with_shell(state, tenant_id, build_id, seq, secrets, step_name, workdir, script, "bash", env, timeout_secs, cancel).await
+}
+
+async fn run_streaming_local_with_shell(
+    state: &Arc<AppState>, tenant_id: &str, build_id: &str, seq: &Arc<AtomicI64>, secrets: &[String],
+    step_name: &str,
+    workdir: &str, script: &str, resolved_shell: &str, env: &BTreeMap<String, String>, timeout_secs: u64, cancel: &Arc<AtomicBool>,
+) -> Result<i32, String> {
+    let prelude = crate::shell::build_env_prelude(env, resolved_shell, cfg!(windows));
+    let full_script = if prelude.is_empty() { script.to_string() } else { format!("{prelude}{script}") };
+    let mut command = crate::shell::build_command(&full_script, resolved_shell);
+    command.current_dir(workdir).envs(env.clone()).stdin(std::process::Stdio::null());
+    if let Some(new_path) = crate::shell::build_child_path(env) {
+        command.env("PATH", new_path);
+    }
+    crate::shell::configure_process_group(&mut command);
+    let mut child = command
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true)
         .spawn().map_err(|e| format!("启动进程失败: {e}"))?;
+    let mut proc_guard = crate::shell::attach_process_tree(&child);
     let out = child.stdout.take().ok_or("no stdout")?;
     let err = child.stderr.take().ok_or("no stderr")?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
     let tx_err = tx.clone();
     tokio::spawn(async move {
-        let mut r = BufReader::new(out).lines();
-        while let Ok(Some(l)) = r.next_line().await { if tx.send(("stdout".into(), l)).is_err() { break; } }
+        let mut r = BufReader::new(out);
+        let mut buf = Vec::new();
+        while let Ok(n) = r.read_until(b'\n', &mut buf).await {
+            if n == 0 { break; }
+            let line = crate::shell::decode_line(&buf);
+            buf.clear();
+            if tx.send(("stdout".into(), line)).is_err() { break; }
+        }
     });
     tokio::spawn(async move {
-        let mut r = BufReader::new(err).lines();
-        while let Ok(Some(l)) = r.next_line().await { if tx_err.send(("stderr".into(), l)).is_err() { break; } }
+        let mut r = BufReader::new(err);
+        let mut buf = Vec::new();
+        while let Ok(n) = r.read_until(b'\n', &mut buf).await {
+            if n == 0 { break; }
+            let line = crate::shell::decode_line(&buf);
+            buf.clear();
+            if tx_err.send(("stderr".into(), line)).is_err() { break; }
+        }
     });
 
     let start = Instant::now();
     let mut exited: Option<i32> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.start_kill();
+            crate::shell::kill_process_tree(&mut child, &mut proc_guard).await;
             exited = None;
             break;
         }
         if start.elapsed() > Duration::from_secs(timeout_secs) {
-            let _ = child.start_kill();
+            crate::shell::kill_process_tree(&mut child, &mut proc_guard).await;
             return Err(format!("命令超时（>{timeout_secs}s）"));
         }
         tokio::select! {
             m = rx.recv() => {
                 if let Some((st, line)) = m {
+                    let st = if st == "stderr" && line.trim_start().starts_with("Cloning into ") { "stdout" } else { st.as_str() };
                     let line = crypto::mask_secrets(&line, secrets);
                     let seq_val = seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let ts = db::now_ts();
                     let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line, step_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-                        .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line).bind(step_name)
+                        .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(st).bind(&line).bind(step_name)
                         .execute(&state.db).await;
                     let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line, "step_name": step_name }).to_string());
                 }
@@ -522,11 +554,12 @@ async fn run_streaming_local(
         if exited.is_some() {
             // drain 剩余缓冲日志
             while let Ok(Some((st, line))) = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await {
+                let st = if st == "stderr" && line.trim_start().starts_with("Cloning into ") { "stdout" } else { st.as_str() };
                 let line = crypto::mask_secrets(&line, secrets);
                 let seq_val = seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let ts = db::now_ts();
                 let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line, step_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-                    .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(&st).bind(&line).bind(step_name)
+                    .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(seq_val).bind(&ts).bind(st).bind(&line).bind(step_name)
                     .execute(&state.db).await;
                 let _ = state.log_tx.send(json!({ "build_id": build_id, "seq": seq_val, "ts": ts, "stream": st, "line": line, "step_name": step_name }).to_string());
             }
@@ -575,18 +608,6 @@ fn parse_go_version(line: &str) -> Option<String> {
         }
     }
     None
-}
-
-async fn probe_toolchain_versions_local(workdir: &str, env: &BTreeMap<String, String>) -> HashMap<String, String> {
-    let script = "echo JAVA_VER=$(java -version 2>&1 | head -n 1); echo NODE_VER=$(node -v 2>/dev/null); echo MVN_VER=$(mvn -version 2>/dev/null | head -n 1); echo RUST_VER=$(rustc --version 2>/dev/null | head -n 1); echo GO_VER=$(go version 2>/dev/null | head -n 1); echo JAVA_HOME_VAL=${JAVA_HOME:-}";
-    let mut map = HashMap::new();
-    let script = with_env_prelude(script, env);
-    if let Ok(out) = Command::new(crate::shell::bash()).arg("-lc").arg(&script).current_dir(workdir).envs(env.clone()).output().await {
-        for l in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some((k, v)) = l.split_once('=') { map.insert(k.to_string(), v.trim().to_string()); }
-        }
-    }
-    map
 }
 
 async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), String> {
@@ -666,63 +687,66 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
                 errs.push(format!("探针 {tool} 版本要求 {want}，未找到匹配安装"));
             }
         }
-    } else if target == "local" {
-        // 从本机多版本工具链（自动检测 + 自定义路径）中按流水线要求选匹配安装，注入 PATH / JAVA_HOME
-        let installs = crate::toolchain::detect_installs(&ctx.state, &ctx.tenant_id).await;
-        for (tool, want) in [("java", jdk), ("node", node), ("maven", maven), ("rust", rust), ("go", go)] {
-            let Some(w) = want else { continue };
-            let Some(inst) = installs.iter().find(|i| i.tool == tool && crate::toolchain::version_matches(tool, w, &i.version)) else { continue };
-            let bin = Path::new(&inst.path);
-            let Some(bin_dir) = bin.parent() else { continue };
-            if tool == "java" {
-                if let Some(home) = bin_dir.parent() { ctx.env.insert("JAVA_HOME".into(), home.display().to_string()); }
+        if maven.is_some() && jdk.is_none() && !ctx.env.contains_key("JAVA_HOME") {
+            let mut java_cands: Vec<_> = caps.toolchains.iter().filter(|t| {
+                t.version != "?" && (t.tool == "java" || t.tool == "jdk")
+            }).collect();
+            java_cands.sort_by_key(|t| {
+                if t.default { 0 } else if t.source == "custom" { 1 } else { 2 }
+            });
+            if let Some(jc) = java_cands.first() {
+                if let Some(bin_dir) = parent_dir(&jc.path) {
+                    if let Some(home) = parent_dir(&bin_dir) {
+                        ctx.env.insert("JAVA_HOME".into(), home.clone());
+                        let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+                        ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir } else { format!("{bin_dir}{sep}{cur}") });
+                        ctx.log("stdout", &format!("探针 preflight 为 Maven 自动注入 JAVA_HOME={home}")).await;
+                    }
+                }
             }
-            let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
-            ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}:{}", bin_dir.display(), cur) });
-            ctx.log("stdout", &format!("使用本机工具链 {tool} {w} -> {}", inst.path)).await;
         }
-        for (key, want) in &custom_wants {
-            let Some(inst) = installs.iter().find(|i| i.tool == *key && crate::toolchain::version_matches(key, want, &i.version)) else { continue };
-            let bin = Path::new(&inst.path);
-            let Some(bin_dir) = bin.parent() else { continue };
-            let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
-            ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}:{}", bin_dir.display(), cur) });
-            ctx.log("stdout", &format!("使用本机插件 {key} {want} -> {}", inst.path)).await;
+    } else if target == "local" {
+        let installs = crate::toolchain::detect_installs_cached(&ctx.state, &ctx.tenant_id, false).await;
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let mut wants: Vec<(String, &str)> = Vec::new();
+        for (tool, want) in [("java", jdk), ("node", node), ("maven", maven), ("rust", rust), ("go", go)] {
+            if let Some(w) = want { wants.push((tool.into(), w)); }
         }
-        let m = probe_toolchain_versions_local(&ctx.workdir, &ctx.env).await;
-        if let Some(want) = jdk {
-            let got = parse_major_of_version_line(m.get("JAVA_VER").map(String::as_str).unwrap_or(""), "jdk");
-            ctx.log("stdout", &format!("preflight JDK want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
-            if got.as_deref() != Some(want) { errs.push(format!("JDK 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
+        for (k, w) in &custom_wants { wants.push((k.clone(), w.as_str())); }
+        for (tool, want) in wants {
+            let mut matching: Vec<_> = installs.iter().filter(|i| {
+                i.version != "?" && i.tool == tool && crate::toolchain::version_matches(&tool, want, &i.version)
+            }).collect();
+            matching.sort_by_key(|i| if i.source == "custom" { 0 } else if i.default { 1 } else { 2 });
+            if let Some(inst) = matching.first() {
+                ctx.log("stdout", &format!("preflight {tool} want={want} got={} -> {}", inst.version, inst.path)).await;
+                let bin = Path::new(&inst.path);
+                if let Some(bin_dir) = bin.parent() {
+                    if tool == "java" {
+                        if let Some(home) = bin_dir.parent() { ctx.env.insert("JAVA_HOME".into(), home.display().to_string()); }
+                    }
+                    let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+                    ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}{sep}{cur}", bin_dir.display()) });
+                }
+            } else {
+                ctx.log("stdout", &format!("preflight {tool} want={want} 未找到匹配安装")).await;
+                errs.push(format!("本机 {tool} 版本要求 {want}，未找到匹配安装"));
+            }
         }
-        if let Some(want) = node {
-            let got = parse_major_of_version_line(m.get("NODE_VER").map(String::as_str).unwrap_or(""), "node");
-            ctx.log("stdout", &format!("preflight Node want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
-            if got.as_deref() != Some(want) { errs.push(format!("Node 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
-        }
-        if let Some(want) = maven {
-            let got = parse_maven_minor(m.get("MVN_VER").map(String::as_str).unwrap_or(""));
-            ctx.log("stdout", &format!("preflight Maven want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
-            let ok = got.as_deref() == Some(want) || (want == "3.9" && got.as_deref() == Some("3.8"));
-            if !ok { errs.push(format!("Maven 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
-        }
-        if let Some(want) = rust {
-            let raw = m.get("RUST_VER").map(String::as_str).unwrap_or("");
-            let v = raw.strip_prefix("rustc ").unwrap_or(raw).split_whitespace().next().unwrap_or("");
-            let ok = if want == "stable" { !v.is_empty() } else { v == want || v.starts_with(&format!("{want}.")) };
-            ctx.log("stdout", &format!("preflight Rust want={want} got={}", if v.is_empty() { "未安装" } else { v })).await;
-            if !ok { errs.push(format!("Rust 版本要求 {want}，实际 {}", if v.is_empty() { "未安装" } else { v })); }
-        }
-        if let Some(want) = go {
-            let got = parse_go_version(m.get("GO_VER").map(String::as_str).unwrap_or(""));
-            ctx.log("stdout", &format!("preflight Go want={want} got={}", got.clone().unwrap_or_else(|| "未安装".into()))).await;
-            let ok = got.as_deref().map(|v| v == want || v.starts_with(&format!("{want}."))).unwrap_or(false);
-            if !ok { errs.push(format!("Go 版本要求 {want}，实际 {}", got.unwrap_or_else(|| "未安装".into()))); }
-        }
-        for (key, want) in &custom_wants {
-            let ok = installs.iter().any(|i| i.tool == *key && crate::toolchain::version_matches(key, want, &i.version));
-            ctx.log("stdout", &format!("preflight 插件 {key} want={want} ok={ok}")).await;
-            if !ok { errs.push(format!("插件 {key} 版本要求 {want}，未找到匹配安装")); }
+        if maven.is_some() && jdk.is_none() && !ctx.env.contains_key("JAVA_HOME") {
+            let mut java_cands: Vec<_> = installs.iter().filter(|i| i.version != "?" && i.tool == "java").collect();
+            java_cands.sort_by_key(|i| if i.default { 0 } else if i.source == "custom" { 1 } else { 2 });
+            if let Some(jc) = java_cands.first() {
+                if let Some(bin_dir) = Path::new(&jc.path).parent() {
+                    if let Some(home) = bin_dir.parent() {
+                        let hs = home.display().to_string();
+                        ctx.env.insert("JAVA_HOME".into(), hs.clone());
+                        let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+                        ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir.display().to_string() } else { format!("{}{sep}{cur}", bin_dir.display()) });
+                        ctx.log("stdout", &format!("preflight 为 Maven 自动注入 JAVA_HOME={hs}")).await;
+                    }
+                }
+            }
         }
     } else {
         let remote_installs: Vec<crate::toolchain::Install> = if target == "ssh" {
@@ -791,18 +815,28 @@ pub fn spawn_build(state: Arc<AppState>, build_id: String) {
 pub async fn recover_interrupted_builds(state: Arc<AppState>) {
     let rows = sqlx::query("SELECT id, status FROM build WHERE status IN ('queued','running','waiting_approval') ORDER BY started_at")
         .fetch_all(&state.db).await.unwrap_or_default();
-    if rows.is_empty() { return; }
-    tracing::info!("recovering {} interrupted build(s) after restart", rows.len());
-    for r in rows.iter() {
-        let id = db::col_str(r, "id");
-        let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) SELECT $1, b.tenant_id, b.id, COALESCE((SELECT MAX(seq) FROM build_log WHERE build_id = b.id), 0) + 1, $2, 'stdout', '服务重启，自动恢复被中断的构建（已成功步骤不重跑）' FROM build b WHERE b.id = $3")
-            .bind(db::new_id()).bind(db::now_ts()).bind(&id).execute(&state.db).await;
-        spawn_build(state.clone(), id);
-    }    // 恢复未结束 run 的调度循环
-    if let Ok(runs) = sqlx::query("SELECT id FROM workflow_run WHERE status NOT IN ('succeeded','failed','canceled')").fetch_all(&state.db).await {
-        for r in &runs { spawn_run_scheduler(state.clone(), db::col_str(r, "id")); }
+    if !rows.is_empty() {
+        tracing::info!("recovering {} interrupted build(s) after restart", rows.len());
+        for r in rows.iter() {
+            let id = db::col_str(r, "id");
+            let _ = sqlx::query("INSERT INTO build_log (id, tenant_id, build_id, seq, ts, stream, line) SELECT $1, b.tenant_id, b.id, COALESCE((SELECT MAX(seq) FROM build_log WHERE build_id = b.id), 0) + 1, $2, 'stdout', '服务重启，自动恢复被中断的构建（已成功步骤不重跑）' FROM build b WHERE b.id = $3")
+                .bind(db::new_id()).bind(db::now_ts()).bind(&id).execute(&state.db).await;
+            spawn_build(state.clone(), id);
+        }
     }
-
+    // 恢复未结束 run 的调度循环，并清理孤立的源码缓存目录
+    let mut active_ids = std::collections::HashSet::new();
+    if let Ok(runs) = sqlx::query("SELECT id FROM workflow_run WHERE status NOT IN ('succeeded','failed','canceled')").fetch_all(&state.db).await {
+        for r in &runs {
+            let rid = db::col_str(r, "id");
+            active_ids.insert(rid.clone());
+            spawn_run_scheduler(state.clone(), rid);
+        }
+    }
+    for r in &rows {
+        active_ids.insert(format!("build-{}", db::col_str(r, "id")));
+    }
+    crate::source_cache::cleanup_orphaned(&state.cfg.data_dir, &active_ids).await;
 }
 
 pub async fn create_build(
@@ -835,7 +869,7 @@ pub async fn create_job_build(
     let jd = json!({
         "steps": job.steps, "toolchain": job.toolchain, "env": job.env, "artifacts": job.artifacts,
         "target_kind": target_kind, "target_server": target_server, "needs": job.needs,
-        "checkout": job.checkout
+        "checkout": job.checkout, "checkout_mode": job.checkout_mode
     });
     sqlx::query("UPDATE build SET run_id = $1, job_key = $2, job_name = $3, job_def_json = $4, target_kind_snap = $5 WHERE id = $6")
         .bind(run_id).bind(&job.key).bind(&job.name).bind(jd.to_string()).bind(target_kind).bind(&id)
@@ -905,14 +939,164 @@ async fn run_scheduler_loop(state: Arc<AppState>, run_id: String) {
             if !is_final { all_terminal = false; }
         }
         refresh_run_status(&state, &run_id).await;
-        if all_terminal { return; }
+        if all_terminal {
+            state.run_sources.cleanup(&run_id, &state.cfg.data_dir).await;
+            return;
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
+async fn prepare_server_source(
+    ctx: &BCtx,
+    cache_key: &str,
+    repo_url: &str,
+    local_dir: &str,
+    branch: &str,
+    git_cred_id: &str,
+) -> Result<crate::source_cache::PreparedSource, String> {
+    let repo_url = repo_url.to_string();
+    let local_dir = local_dir.to_string();
+    let branch = branch.to_string();
+    let git_cred_id = git_cred_id.to_string();
+    let (prepared, reused) = ctx.state.run_sources.ensure_source(
+        cache_key,
+        || async {
+            ctx.log("stdout", "等待本轮工作流主服务端源码准备完成…").await;
+        },
+        || async {
+            if !repo_url.is_empty() {
+                let src_dir = crate::source_cache::run_source_root(&ctx.state.cfg.data_dir, cache_key).join("src");
+                if src_dir.exists() {
+                    let _ = tokio::fs::remove_dir_all(&src_dir).await;
+                }
+                if let Some(parent) = src_dir.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建源码缓存目录失败: {e}"))?;
+                }
+                let src_dir_shell = crate::ssh::msys_path(&src_dir.display().to_string());
+                ctx.log("stdout", &format!(
+                    "主服务端拉取源码（本轮工作流共享，只拉一次）：git clone --depth 1 --branch {} {} -> {}",
+                    branch, redact_url_credentials(&repo_url), src_dir.display()
+                )).await;
+                let c = format!(
+                    "git clone --depth 1 --branch {} -- {} {}",
+                    shell_quote(&branch), shell_quote(&repo_url), shell_quote(&src_dir_shell)
+                );
+                let mut clone_env = crate::git_auth::plain_git_env();
+                let mut ap_guard = None;
+                let mut mask_secrets = ctx.secrets.as_ref().clone();
+                if !git_cred_id.is_empty() {
+                    if let Ok(tok) = decrypt_credential(&ctx.state, &ctx.tenant_id, &git_cred_id).await {
+                        if let Ok(ap) = crate::git_auth::make_askpass(&tok) {
+                            mask_secrets.push(tok);
+                            clone_env = ap.env.clone();
+                            ap_guard = Some(ap);
+                        }
+                    }
+                }
+                let code = run_streaming_local(
+                    &ctx.state, &ctx.tenant_id, &ctx.build_id, &ctx.seq, &mask_secrets, "",
+                    &ctx.state.cfg.data_dir.display().to_string(), &c, &clone_env, 180, &ctx.cancel,
+                ).await?;
+                drop(ap_guard);
+                if code != 0 {
+                    return Err(format!("git clone 失败 exit={code}（若为私有仓库请在项目里配置有效的 Git 访问令牌）"));
+                }
+                let (commit_sha, short_sha) = crate::source_cache::read_git_head(&src_dir).await;
+                Ok(crate::source_cache::PreparedSource {
+                    src_dir, commit_sha, short_sha, branch, is_git: true,
+                })
+            } else if !local_dir.is_empty() {
+                let src_dir = PathBuf::from(&local_dir);
+                let (commit_sha, short_sha) = crate::source_cache::read_git_head(&src_dir).await;
+                ctx.log("stdout", &format!("准备本地源码快照（来源 {local_dir}）")).await;
+                Ok(crate::source_cache::PreparedSource {
+                    src_dir, commit_sha, short_sha, branch, is_git: false,
+                })
+            } else {
+                Err("项目未配置 Git 仓库或本地源码目录".into())
+            }
+        },
+    ).await?;
+
+    if reused {
+        let info = if !prepared.short_sha.is_empty() {
+            format!("commit {}", prepared.short_sha)
+        } else {
+            prepared.src_dir.display().to_string()
+        };
+        ctx.log("stdout", &format!("复用本轮工作流主服务端源码快照（{info}，免重复拉取）")).await;
+    }
+    Ok(prepared)
+}
+
+pub fn format_bytes(size: u64) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+async fn ensure_run_tarball(ctx: &BCtx, cache_key: &str) -> Result<PathBuf, String> {
+    let tar_dest = crate::source_cache::run_source_root(&ctx.state.cfg.data_dir, cache_key).join("source.tar.gz");
+    let (tar_path, size, reused) = ctx.state.run_sources.ensure_tarball(cache_key, tar_dest).await?;
+    let sz_text = format_bytes(size);
+    if reused {
+        ctx.log("stdout", &format!("复用本轮工作流共享源码包 source.tar.gz（{sz_text}）")).await;
+    } else {
+        ctx.log("stdout", &format!("已打包本轮工作流共享源码包 source.tar.gz（{sz_text}）")).await;
+    }
+    Ok(tar_path)
+}
+
+async fn run_ssh_git_clone(
+    ctx: &BCtx,
+    sid: &str,
+    rwd: &str,
+    repo_url: &str,
+    branch: &str,
+    git_token: Option<&str>,
+) -> Result<(), String> {
+    let conn = crate::ssh::load_server(&ctx.state, &ctx.tenant_id, sid).await?;
+    let ap = crate::ssh::make_askpass(&ctx.state, &conn)?;
+    let clone_part = format!(
+        "rm -rf {rwd} && mkdir -p \"$(dirname {rwd})\" && git clone --depth 1 --branch {branch} -- {repo} {rwd}",
+        rwd = crate::ssh::quote(rwd),
+        branch = crate::ssh::quote(branch),
+        repo = crate::ssh::quote(repo_url),
+    );
+    let mut env = ctx.env.clone();
+    env.extend(ap.env.clone());
+    let mut secrets = ctx.secrets.as_ref().clone();
+    secrets.push(conn.password.clone());
+    let remote_script = if let Some(tok) = git_token.filter(|s| !s.is_empty()) {
+        secrets.push(tok.to_string());
+        let user = crate::git_auth::username_for_token(tok);
+        format!(
+            "_kf_tmp=$(mktemp -d); trap 'rm -rf \"$_kf_tmp\"' EXIT; printf '#!/bin/sh\\ncase \"$1\" in *Username*|*username*) printf \"%%s\\\\n\" \"$KF_GIT_USER\";; *) printf \"%%s\\\\n\" \"$KF_GIT_TOKEN\";; esac\\n' > \"$_kf_tmp/askpass.sh\"; chmod 700 \"$_kf_tmp/askpass.sh\"; export GIT_ASKPASS=\"$_kf_tmp/askpass.sh\" GIT_TERMINAL_PROMPT=0 KF_GIT_USER={} KF_GIT_TOKEN={}; {clone_part}",
+            crate::ssh::quote(&user),
+            crate::ssh::quote(tok),
+        )
+    } else {
+        format!("export GIT_TERMINAL_PROMPT=0; {clone_part}")
+    };
+    let script = crate::ssh::ssh_cmd(&ap.dir, &conn, &remote_script);
+    let code = run_streaming_local(
+        &ctx.state, &ctx.tenant_id, &ctx.build_id, &ctx.seq, &secrets, "",
+        &ctx.state.cfg.data_dir.display().to_string(), &script, &env, 180, &ctx.cancel,
+    ).await?;
+    if code != 0 {
+        return Err(format!("SSH 节点直接 git clone 失败 exit={code}"));
+    }
+    Ok(())
+}
+
 pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), String> {
     let _permit = state.sem.acquire().await.map_err(|e| e.to_string())?;
-    let row = sqlx::query("SELECT b.*, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, p.target_server, p.repo_workflow_path, pr.repo_url, pr.git_cred_id, pr.local_dir, pr.default_branch FROM build b JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE b.id = $1")
+    let row = sqlx::query("SELECT b.*, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, p.target_server, p.repo_workflow_path, pr.repo_url, pr.git_cred_id, pr.local_dir, pr.default_branch, pr.checkout_mode FROM build b JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE b.id = $1")
         .bind(&build_id).fetch_one(&state.db).await.map_err(|e| e.to_string())?;
     let get_s = |c: &str| db::col_str(&row, c);
     let local_workdir = get_s("workdir");
@@ -995,14 +1179,30 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let mut agent_id_ctx: Option<String> = None;
     // 是否需要代码工作区：job 级 checkout 显式指定优先；否则按步骤类型自动判断（只有需要工作区文件的步骤才拉代码）；读仓库 YAML 的兜底路径必须拉
     let job_checkout = job_def.get("checkout").and_then(|v| v.as_bool());
+    let job_cm = job_def
+        .get("checkout_mode")
+        .and_then(|v| v.as_str())
+        .and_then(|s| crate::workflow::normalize_checkout_mode_opt(Some(s)));
+    let proj_cm = crate::workflow::normalize_checkout_mode_opt(Some(&get_s("checkout_mode")));
+    let checkout_mode = job_cm.or(proj_cm).unwrap_or_else(|| "server".to_string());
+    let run_id_for_cache = get_s("run_id");
+    let source_cache_key = if !run_id_for_cache.is_empty() {
+        run_id_for_cache.clone()
+    } else {
+        format!("build-{build_id}")
+    };
     let repo_wf_driven = job_def_json.trim().is_empty() && !get_s("repo_workflow_path").trim().is_empty();
     let need_code = repo_wf_driven || job_checkout.unwrap_or_else(|| pipeline_steps.iter().any(|s| step_needs_code(&s.kind)));
+    let mut server_src_dir: Option<PathBuf> = None;
     let run_result: Result<(), String> = async {
         // 0. 若目标为探针节点（agent），先解析在线节点并锁定本轮构建使用的 agent
         if ctx.target_kind == "agent" {
             let selector = ctx.target_server.clone().unwrap_or_default();
             let has_shell = pipeline_steps.iter().any(|s| matches!(s.kind.as_str(), "shell" | "deploy"));
-            let resolved = state.agents.resolve_agent(&state.db, &tenant_id, &selector, has_shell).await?;
+            let resolved = state.agents.resolve_agent(
+                &state.db, &tenant_id, &selector, has_shell,
+                |msg| { let c = ctx.clone(); async move { c.log("stdout", &msg).await; } },
+            ).await?;
             ctx.resolved_agent_id = Some(resolved.id.clone());
             ctx.agent_os = Some(resolved.os.clone());
             ctx.agent_security_mode = Some(resolved.security_mode.as_str().to_string());
@@ -1024,92 +1224,111 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
             ctx.log("stdout", "当前任务无需拉取代码，跳过 git clone").await;
         }
         let is_fresh_workdir = Path::new(&ctx.workdir).read_dir().map(|mut i| i.next().is_none()).unwrap_or(true);
-        if need_code && start_index == 0 && is_fresh_workdir && ctx.target_kind != "remote" && (ctx.target_kind != "agent" || repo_wf_driven) {
-            let repo_url = get_s("repo_url");
-            let local_dir = get_s("local_dir");
-            if !repo_url.is_empty() {
-                let branch = if get_s("branch").is_empty() { get_s("default_branch") } else { get_s("branch") };
-                ctx.log("stdout", &format!("git clone --branch {} --depth 1 {} -> {}", branch, redact_url_credentials(&repo_url), ctx.workdir)).await;
-                let c = format!("git clone --depth 1 --branch {} -- {}", shell_quote(&branch), shell_quote(&repo_url)) + &format!(" {}", shell_quote(&ctx.workdir));
-                let mut clone_env = crate::git_auth::plain_git_env();
-                let mut ap_guard = None;
-                let mut mask_secrets = ctx.secrets.as_ref().clone();
-                let cred_id = get_s("git_cred_id");
-                if !cred_id.is_empty() {
-                    if let Ok(tok) = decrypt_credential(&state, &tenant_id, &cred_id).await {
-                        if let Ok(ap) = crate::git_auth::make_askpass(&tok) {
-                            mask_secrets.push(tok);
-                            clone_env = ap.env.clone();
-                            ap_guard = Some(ap);
+        let repo_url = get_s("repo_url");
+        let local_dir = get_s("local_dir");
+        let branch = ctx.branch.clone();
+        let git_cred_id = get_s("git_cred_id");
+        let has_repo = !repo_url.is_empty();
+        let has_local = !local_dir.is_empty();
+        let use_node_pull = checkout_mode == "node" && has_repo && matches!(ctx.target_kind.as_str(), "agent" | "ssh");
+        let need_server_source = (has_repo || has_local) && ctx.target_kind != "remote" && (!use_node_pull || repo_wf_driven);
+
+        if need_code && start_index == 0 && is_fresh_workdir {
+            if need_server_source {
+                let prepared = prepare_server_source(&ctx, &source_cache_key, &repo_url, &local_dir, &branch, &git_cred_id).await?;
+                if !prepared.branch.is_empty() {
+                    ctx.env.entry("GIT_BRANCH".into()).or_insert_with(|| prepared.branch.clone());
+                }
+                if !prepared.commit_sha.is_empty() {
+                    ctx.env.entry("GIT_COMMIT".into()).or_insert_with(|| prepared.commit_sha.clone());
+                    if !prepared.short_sha.is_empty() {
+                        ctx.env.entry("GIT_SHORT_SHA".into()).or_insert_with(|| prepared.short_sha.clone());
+                    }
+                    let _ = sqlx::query("UPDATE build SET commit_sha = $1 WHERE id = $2 AND (commit_sha IS NULL OR commit_sha = '')")
+                        .bind(&prepared.commit_sha).bind(&build_id).execute(&state.db).await;
+                }
+                server_src_dir = Some(prepared.src_dir.clone());
+
+                match ctx.target_kind.as_str() {
+                    "local" | "docker" => {
+                        let src_clone = prepared.src_dir.clone();
+                        let dst_clone = PathBuf::from(&ctx.workdir);
+                        let exclude_build_dirs = !prepared.is_git;
+                        ctx.log("stdout", &format!("复制源码快照到构建工作区 -> {}", ctx.workdir)).await;
+                        tokio::task::spawn_blocking(move || crate::source_cache::copy_dir_all(&src_clone, &dst_clone, exclude_build_dirs))
+                            .await.map_err(|e| format!("复制源码线程失败: {e}"))??;
+                    }
+                    "agent" if !use_node_pull => {
+                        if checkout_mode == "node" && !has_repo {
+                            ctx.log("stdout", "项目为本地目录源码，自动由主服务端打包下发").await;
+                        }
+                        let aid = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+                        let tar_path = ensure_run_tarball(&ctx, &source_cache_key).await?;
+                        let tid = db::new_id();
+                        let task_token = state.agents.grant_source_download_shared(&tid, tar_path).await;
+                        ctx.log("stdout", "源码拉取模式：主服务端下发（通知探针拉取共享源码包）").await;
+                        let res = state.agents.dispatch_task(
+                            &state.db, &tenant_id, &aid, &build_id, "fetch-source", &build_id,
+                            BTreeMap::new(), vec![], 300,
+                            kunai_agent_proto::TaskKind::FetchSource {
+                                download_url: format!("/api/agent/tasks/{tid}/source.tar.gz"),
+                                task_token: task_token.clone(),
+                            },
+                            &cancel, Some(tid),
+                            |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+                        ).await;
+                        state.agents.revoke_transfer(&task_token).await;
+                        let res = res?;
+                        if res.exit_code != 0 {
+                            return Err(format!("探针拉取源码包失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
                         }
                     }
-                }
-                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &mask_secrets, "", &state.cfg.data_dir.display().to_string(), &c, &clone_env, 180, &cancel).await?;
-                drop(ap_guard);
-                if code != 0 { return Err(format!("git clone 失败 exit={code}（若为私有仓库请在项目里配置有效的 Git 访问令牌）")); }
-            } else if !local_dir.is_empty() {
-                // 同步本地目录到本次构建独立工作区，保证回滚可复现原构建产物
-                ctx.log("stdout", &format!("准备构建工作区（来源 {local_dir}）")).await;
-                let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(&ctx.workdir));
-                let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &ctx.secrets, "", &state.cfg.data_dir.display().to_string(), &c, &BTreeMap::new(), 120, &cancel).await?;
-                if code != 0 { return Err(format!("本地源码同步失败 exit={code}")); }
-            }
-        }
-        if need_code && ctx.target_kind == "agent" {
-            let aid = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
-            let repo_url = get_s("repo_url");
-            let local_dir = get_s("local_dir");
-            if !repo_url.is_empty() {
-                let branch = if get_s("branch").is_empty() { get_s("default_branch") } else { get_s("branch") };
-                let cred_id = get_s("git_cred_id");
-                let git_token = if !cred_id.is_empty() { decrypt_credential(&state, &tenant_id, &cred_id).await.ok() } else { None };
-                let secrets_vec = git_token.iter().cloned().collect::<Vec<_>>();
-                ctx.log("stdout", &format!("通知探针拉取仓库 {} ({})", redact_url_credentials(&repo_url), branch)).await;
-                let res = state.agents.dispatch_task(
-                    &state.db, &tenant_id, &aid, &build_id, "git-checkout", &build_id,
-                    BTreeMap::new(), secrets_vec, 180,
-                    kunai_agent_proto::TaskKind::GitCheckout { repo_url, branch, git_token },
-                    &cancel, None,
-                    |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
-                ).await?;
-                if res.exit_code != 0 {
-                    return Err(format!("探针 git clone 失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
-                }
-            } else if !local_dir.is_empty() {
-                let tid = db::new_id();
-                let tar_path = state.cfg.data_dir.join("tmp-agent").join(format!("{tid}.tar.gz"));
-                let src_clone = PathBuf::from(&local_dir);
-                let tp_clone = tar_path.clone();
-                ctx.log("stdout", &format!("打包本地源码并推送给探针拉取（来源 {local_dir}）")).await;
-                tokio::task::spawn_blocking(move || crate::agent::pack_dir_tar_gz(&src_clone, &tp_clone))
-                    .await.map_err(|e| format!("打包线程失败: {e}"))??;
-                let task_token = state.agents.grant_source_download(&tid, tar_path).await;
-                let res = state.agents.dispatch_task(
-                    &state.db, &tenant_id, &aid, &build_id, "fetch-source", &build_id,
-                    BTreeMap::new(), vec![], 300,
-                    kunai_agent_proto::TaskKind::FetchSource {
-                        download_url: format!("/api/agent/tasks/{tid}/source.tar.gz"),
-                        task_token: task_token.clone(),
-                    },
-                    &cancel, Some(tid),
-                    |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
-                ).await;
-                state.agents.revoke_transfer(&task_token).await;
-                let res = res?;
-                if res.exit_code != 0 {
-                    return Err(format!("探针拉取源码包失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
+                    "ssh" if !use_node_pull => {
+                        let sid = ctx.target_server.clone().ok_or("执行位置为 SSH 服务器，但工作流未指定服务器")?;
+                        let tar_path = ensure_run_tarball(&ctx, &source_cache_key).await?;
+                        let conn = crate::ssh::load_server(&state, &tenant_id, &sid).await?;
+                        let base = if conn.remote_dir.trim().is_empty() { "/tmp".to_string() } else { conn.remote_dir.trim_end_matches('/').to_string() };
+                        let rwd = format!("{base}/kunai-flow-builds/{build_id}");
+                        ctx.log("stdout", &format!("主服务端下发源码包到 SSH 服务器 {}@{}:{} -> {}", conn.username, conn.host, conn.port, rwd)).await;
+                        crate::ssh::push_tar_gz(&state, &tenant_id, &sid, &tar_path, &rwd).await?;
+                        ctx.workdir = rwd.clone();
+                        ssh_ctx = Some((sid, rwd));
+                    }
+                    _ => {}
                 }
             }
-        }
-        if need_code && ctx.target_kind == "ssh" {
-            let sid = ctx.target_server.clone().ok_or("执行位置为 SSH 服务器，但工作流未指定服务器")?;
-            let conn = crate::ssh::load_server(&state, &tenant_id, &sid).await?;
-            let base = if conn.remote_dir.trim().is_empty() { "/tmp".to_string() } else { conn.remote_dir.trim_end_matches('/').to_string() };
-            let rwd = format!("{base}/kunai-flow-builds/{build_id}");
-            ctx.log("stdout", &format!("准备 SSH 构建目录 {}@{}:{} -> {}", conn.username, conn.host, conn.port, rwd)).await;
-            crate::ssh::sync_dir(&state, &tenant_id, &sid, &local_workdir, &rwd, true).await?;
-            ctx.workdir = rwd.clone();
-            ssh_ctx = Some((sid, rwd));
+
+            if use_node_pull {
+                let git_token = if !git_cred_id.is_empty() { decrypt_credential(&state, &tenant_id, &git_cred_id).await.ok() } else { None };
+                match ctx.target_kind.as_str() {
+                    "agent" => {
+                        let aid = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+                        let secrets_vec = git_token.iter().cloned().collect::<Vec<_>>();
+                        ctx.log("stdout", &format!("源码拉取模式：节点层自拉（通知探针拉取 {} ({})）", redact_url_credentials(&repo_url), branch)).await;
+                        let res = state.agents.dispatch_task(
+                            &state.db, &tenant_id, &aid, &build_id, "git-checkout", &build_id,
+                            BTreeMap::new(), secrets_vec, 180,
+                            kunai_agent_proto::TaskKind::GitCheckout { repo_url: repo_url.clone(), branch: branch.clone(), git_token },
+                            &cancel, None,
+                            |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+                        ).await?;
+                        if res.exit_code != 0 {
+                            return Err(format!("探针 git clone 失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
+                        }
+                    }
+                    "ssh" => {
+                        let sid = ctx.target_server.clone().ok_or("执行位置为 SSH 服务器，但工作流未指定服务器")?;
+                        let conn = crate::ssh::load_server(&state, &tenant_id, &sid).await?;
+                        let base = if conn.remote_dir.trim().is_empty() { "/tmp".to_string() } else { conn.remote_dir.trim_end_matches('/').to_string() };
+                        let rwd = format!("{base}/kunai-flow-builds/{build_id}");
+                        ctx.log("stdout", &format!("源码拉取模式：节点层自拉（SSH 服务器 {}@{}:{} 直接 git clone {} ({}) -> {}）", conn.username, conn.host, conn.port, redact_url_credentials(&repo_url), branch, rwd)).await;
+                        run_ssh_git_clone(&ctx, &sid, &rwd, &repo_url, &branch, git_token.as_deref()).await?;
+                        ctx.workdir = rwd.clone();
+                        ssh_ctx = Some((sid, rwd));
+                    }
+                    _ => {}
+                }
+            }
         }
         if ctx.target_kind == "remote" {
             if let Some(srv) = &ctx.target_server {
@@ -1123,7 +1342,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         if job_def_json.trim().is_empty() && !repo_wf.trim().is_empty() {
             let clean = repo_wf.trim().trim_start_matches('/');
             if clean.contains("..") { return Err("仓库工作流路径不允许包含 ..".into()); }
-            let p = Path::new(&local_workdir).join(clean);
+            let p = server_src_dir.as_deref().unwrap_or_else(|| Path::new(&local_workdir)).join(clean);
             let content = tokio::fs::read_to_string(&p).await.map_err(|e| format!("读取仓库工作流文件 {clean} 失败: {e}"))?;
             let spec = crate::workflow::yaml_to_spec(&content).map_err(|e| format!("仓库工作流 YAML 解析失败 ({clean}): {e}"))?;
             let steps: Vec<Step> = serde_json::from_value(spec.get("steps").cloned().unwrap_or(json!([]))).map_err(|e| format!("工作流步骤格式错误: {e}"))?;
@@ -1298,6 +1517,9 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
             ).await;
         }
     }
+    if run_id_for_cache.is_empty() {
+        state.run_sources.cleanup(&source_cache_key, &state.cfg.data_dir).await;
+    }
     let ws_root = state.cfg.data_dir.join("workspaces");
     if need_code && Path::new(&local_workdir).starts_with(&ws_root) {
         match tokio::fs::remove_dir_all(&local_workdir).await {
@@ -1385,32 +1607,28 @@ async fn run_approval_gate(ctx: &BCtx, step_index: usize, timeout_secs: i64, app
     }
 }
 
-pub async fn dry_run_toolchain(workdir: &str, tc: &Value) -> Vec<Value> {
-    let jdk = tc.get("jdk").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    let node = tc.get("node").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    let maven = tc.get("maven").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    let rust = tc.get("rust").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    let go = tc.get("go").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    let m = probe_toolchain_versions_local(workdir, &BTreeMap::new()).await;
+pub async fn dry_run_toolchain(state: &Arc<AppState>, tenant_id: &str, tc: &Value) -> Vec<Value> {
+    let installs = crate::toolchain::detect_installs_cached(state, tenant_id, false).await;
     let mut out = Vec::new();
-    let mut push = |name: &str, want: Option<&str>, raw: &str, got: Option<String>, ok: bool| {
-        if let Some(w) = want { out.push(json!({ "tool": name, "want": w, "got": got.unwrap_or_else(|| "未安装".into()), "raw": raw, "ok": ok })); }
-    };
-    let jraw = m.get("JAVA_VER").map(String::as_str).unwrap_or("");
-    let jgot = parse_major_of_version_line(jraw, "jdk");
-    push("JDK", jdk, jraw, jgot.clone(), jgot.as_deref() == jdk);
-    let nraw = m.get("NODE_VER").map(String::as_str).unwrap_or("");
-    let ngot = parse_major_of_version_line(nraw, "node");
-    push("Node", node, nraw, ngot.clone(), ngot.as_deref() == node);
-    let mraw = m.get("MVN_VER").map(String::as_str).unwrap_or("");
-    let mgot = parse_maven_minor(mraw);
-    push("Maven", maven, mraw, mgot.clone(), mgot.as_deref() == maven || (maven == Some("3.9") && mgot.as_deref() == Some("3.8")));
-    let rraw = m.get("RUST_VER").map(String::as_str).unwrap_or("");
-    let rv = rraw.strip_prefix("rustc ").unwrap_or(rraw).split_whitespace().next().unwrap_or("");
-    push("Rust", rust, rraw, if rv.is_empty() { None } else { Some(rv.to_string()) }, rust.map(|w| if w == "stable" { !rv.is_empty() } else { rv == w || rv.starts_with(&format!("{w}.")) }).unwrap_or(false));
-    let graw = m.get("GO_VER").map(String::as_str).unwrap_or("");
-    let gg = parse_go_version(graw);
-    push("Go", go, graw, gg.clone(), gg.map(|v| go.map(|w| v == w || v.starts_with(&format!("{w}."))).unwrap_or(false)).unwrap_or(false));
+    let Some(obj) = tc.as_object() else { return out; };
+    for (k, v) in obj {
+        let Some(want) = v.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "system") else { continue };
+        let tool = if k == "jdk" { "java" } else { k.as_str() };
+        let mut matching: Vec<_> = installs.iter().filter(|i| {
+            i.version != "?" && i.tool == tool && crate::toolchain::version_matches(tool, want, &i.version)
+        }).collect();
+        matching.sort_by_key(|i| if i.source == "custom" { 0 } else if i.default { 1 } else { 2 });
+        let first_any = installs.iter().find(|i| i.version != "?" && i.tool == tool);
+        let (ok, got, raw) = match matching.first() {
+            Some(inst) => (true, inst.version.clone(), inst.path.clone()),
+            None => (
+                false,
+                first_any.map(|i| i.version.clone()).unwrap_or_else(|| "未安装".into()),
+                first_any.map(|i| i.raw.clone()).unwrap_or_default(),
+            ),
+        };
+        out.push(json!({ "tool": k, "want": want, "got": got, "raw": raw, "ok": ok, "target": "local" }));
+    }
     out
 }
 
@@ -2140,5 +2358,12 @@ mod tests {
             format_command_preview("agent", Some("powershell"), "echo 1\necho 2"),
             vec!["[执行命令] (agent · powershell)", "$ echo 1", "  echo 2"]
         );
+    }
+
+    #[test]
+    fn format_bytes_scales_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(12 * 1024 + 410), "12.4 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.00 MB");
     }
 }

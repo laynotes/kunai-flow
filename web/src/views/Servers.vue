@@ -21,7 +21,7 @@ const saving = ref(false)
 const testing = ref<string | null>(null)
 const testResult = ref<{ name: string; detail: string } | null>(null)
 const showTest = ref(false)
-const form = ref({ name: '', protocol: 'sftp', host: '', port: 22 as number | null, username: '', password: '', remote_dir: '' })
+const form = ref({ name: '', protocol: 'ssh', host: '', port: 22 as number | null, username: '', password: '', remote_dir: '' })
 
 // ---- 探针节点（Agent）----
 const agents = ref<any[]>([])
@@ -68,12 +68,12 @@ function refreshCurrent() {
 
 function openNew() {
   editId.value = null
-  form.value = { name: '', protocol: 'sftp', host: '', port: 22, username: '', password: '', remote_dir: '' }
+  form.value = { name: '', protocol: 'ssh', host: '', port: 22, username: '', password: '', remote_dir: '' }
   showModal.value = true
 }
 function openEdit(s: any) {
   editId.value = s.id
-  form.value = { name: s.name, protocol: s.protocol, host: s.host, port: s.port, username: s.username, password: '', remote_dir: s.remote_dir || '' }
+  form.value = { name: s.name, protocol: s.protocol === 'sftp' ? 'ssh' : s.protocol, host: s.host, port: s.port, username: s.username, password: '', remote_dir: s.remote_dir || '' }
   showModal.value = true
 }
 async function save() {
@@ -213,7 +213,7 @@ onMounted(() => { loadServers(); loadAgents() })
     </div>
 
     <n-tabs v-model:value="activeTab" type="line" style="margin-bottom:12px">
-      <n-tab name="servers">主机凭据（SSH / SFTP / FTP）</n-tab>
+      <n-tab name="servers">主机凭据（SSH/SFTP · FTP）</n-tab>
       <n-tab name="agents">
         探针节点（Agent）
         <n-tag v-if="agents.filter(a => a.online).length" size="tiny" :bordered="false" type="success" style="margin-left:6px">
@@ -228,7 +228,7 @@ onMounted(() => { loadServers(); loadAgents() })
         <tbody>
           <tr v-for="s in servers" :key="s.id">
             <td><b>{{ s.name }}</b></td>
-            <td><n-tag size="tiny" :bordered="false" :type="s.protocol === 'sftp' ? 'success' : 'info'">{{ s.protocol.toUpperCase() }}</n-tag></td>
+            <td><n-tag size="tiny" :bordered="false" :type="s.protocol === 'ftp' ? 'info' : 'success'">{{ s.protocol === 'ftp' ? 'FTP' : 'SSH / SFTP' }}</n-tag></td>
             <td class="kf-mono">{{ s.host }}:{{ s.port }}</td>
             <td>{{ s.username }}</td>
             <td class="kf-mono kf-muted">{{ s.remote_dir || '—' }}</td>
@@ -310,13 +310,14 @@ onMounted(() => { loadServers(); loadAgents() })
     <n-modal v-model:show="showModal" style="width:520px">
       <n-card :title="editId ? '编辑服务器' : '新建服务器'" :bordered="false" size="small">
         <n-form label-width="110" size="small">
-          <n-form-item label="名称"><n-input v-model:value="form.name" placeholder="如：测试环境 FTP" /></n-form-item>
+          <n-form-item label="名称"><n-input v-model:value="form.name" placeholder="如：测试应用服务器" /></n-form-item>
           <n-form-item label="协议">
             <n-radio-group v-model:value="form.protocol" @update:value="(v: string) => { if (!editId) form.port = v === 'ftp' ? 21 : 22 }">
-              <n-radio value="sftp">SFTP（SSH）</n-radio><n-radio value="ssh">SSH（命令执行）</n-radio><n-radio value="ftp">FTP</n-radio>
+              <n-radio value="ssh">SSH / SFTP（命令执行 + 文件上传）</n-radio>
+              <n-radio value="ftp">FTP（仅文件上传）</n-radio>
             </n-radio-group>
           </n-form-item>
-          <n-form-item label="主机地址"><n-input v-model:value="form.host" placeholder="192.168.1.10 或 sftp.example.com" class="kf-mono" /></n-form-item>
+          <n-form-item label="主机地址"><n-input v-model:value="form.host" placeholder="192.168.1.10 或 server.example.com" class="kf-mono" /></n-form-item>
           <n-form-item label="端口"><n-input-number v-model:value="form.port" :min="1" :max="65535" style="width:140px" /></n-form-item>
           <n-form-item label="用户名"><n-input v-model:value="form.username" /></n-form-item>
           <n-form-item label="登录密码">

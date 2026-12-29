@@ -81,6 +81,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS approval_gate (build_id VARCHAR(36) NOT NULL, step_index BIGINT NOT NULL, status VARCHAR(24) NOT NULL, approver VARCHAR(128), created_at VARCHAR(32) NOT NULL, decided_at VARCHAR(32), required_approvers TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (build_id, step_index))",
         "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS required_approvers TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE toolchain_install ADD COLUMN IF NOT EXISTS server_id VARCHAR(36) NOT NULL DEFAULT ''",
+        "ALTER TABLE project ADD COLUMN IF NOT EXISTS checkout_mode VARCHAR(16) NOT NULL DEFAULT 'server'",
     ] {
         let _ = sqlx::query(alter).execute(pool).await;
     }

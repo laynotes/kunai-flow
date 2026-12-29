@@ -446,7 +446,7 @@ pub fn init_plugin_scaffold(plugins_dir: &Path, name: &str) -> Result<(PathBuf, 
     let (script_name, script_body, entry) = (
         "run.ps1",
         "param()\n$req = [Console]::In.ReadToEnd()\nWrite-Output \"[plugin] action=$env:KF_ACTION target=$env:KF_PARAM_TARGET\"\n$res = @{ jsonrpc = \"2.0\"; id = 1; result = @{ exit_code = 0; outputs = @{ status = \"ok\" } } } | ConvertTo-Json -Compress\nWrite-Output $res\n",
-        vec!["powershell".to_string(), "-NoProfile".to_string(), "-File".to_string(), "./run.ps1".to_string()],
+        vec!["powershell".to_string(), "-NoProfile".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-File".to_string(), "./run.ps1".to_string()],
     );
     #[cfg(not(windows))]
     let (script_name, script_body, entry) = (

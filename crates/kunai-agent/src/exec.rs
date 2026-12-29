@@ -119,6 +119,61 @@ pub fn build_env_prelude(env: &BTreeMap<String, String>, shell_opt: Option<&str>
     }
 }
 
+pub fn resolve_shell_for(
+    shell_opt: Option<&str>,
+    cmd: &str,
+    is_windows: bool,
+    has_pwsh: bool,
+) -> &'static str {
+    let choice = shell_opt.unwrap_or("").trim().to_ascii_lowercase();
+    match choice.as_str() {
+        "powershell" => "powershell",
+        "pwsh" => "pwsh",
+        "cmd" => "cmd",
+        "bash" => "bash",
+        "sh" => "sh",
+        _ => {
+            let line = cmd
+                .lines()
+                .map(str::trim)
+                .find(|t| !t.is_empty() && (!t.starts_with('#') || t.starts_with("#!")))
+                .unwrap_or("");
+            let low = line.to_ascii_lowercase();
+            if !is_windows {
+                let first = line.split_whitespace().next().unwrap_or("").trim_matches(|c| matches!(c, '"' | '\''));
+                if first.to_ascii_lowercase().ends_with(".ps1") && has_pwsh {
+                    "pwsh"
+                } else {
+                    "bash"
+                }
+            } else {
+                let mut is_posix = low.starts_with("#!/bin/bash")
+                    || low.starts_with("#!/bin/sh")
+                    || low.starts_with("#!/usr/bin/env bash")
+                    || low.starts_with("#!/usr/bin/env sh")
+                    || [
+                        "bash ", "sh ", "export ", "set -e", "set -u", "set -o ", "set -x",
+                        "source ", "chmod ", "mkdir -p ", "rm -rf ",
+                    ].iter().any(|p| low.starts_with(p));
+                if !is_posix && line.starts_with("./") {
+                    let first = line.split_whitespace().next().unwrap_or("").trim_matches(|c| matches!(c, '"' | '\''));
+                    let fl = first.to_ascii_lowercase();
+                    if !(fl.ends_with(".ps1") || fl.ends_with(".bat") || fl.ends_with(".cmd")) {
+                        is_posix = true;
+                    }
+                }
+                if is_posix {
+                    "bash"
+                } else if has_pwsh {
+                    "pwsh"
+                } else {
+                    "powershell"
+                }
+            }
+        }
+    }
+}
+
 pub fn build_shell_command(cmd: &str, shell_opt: Option<&str>) -> Command {
     let choice = shell_opt.unwrap_or("auto").trim().to_ascii_lowercase();
     #[cfg(windows)]
@@ -134,7 +189,7 @@ pub fn build_shell_command(cmd: &str, shell_opt: Option<&str>) -> Command {
                 let script = format!(
                     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); $OutputEncoding = [System.Text.UTF8Encoding]::new(); {cmd}"
                 );
-                c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+                c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
                 c
             }
             "powershell" => {
@@ -142,7 +197,7 @@ pub fn build_shell_command(cmd: &str, shell_opt: Option<&str>) -> Command {
                 let script = format!(
                     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); $OutputEncoding = [System.Text.UTF8Encoding]::new(); {cmd}"
                 );
-                c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+                c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
                 c
             }
             "cmd" => {
@@ -275,9 +330,15 @@ pub async fn exec_shell(
         };
     }
 
-    let prelude = build_env_prelude(env, shell_opt, cfg!(windows));
+    let resolved = resolve_shell_for(
+        shell_opt,
+        cmd,
+        cfg!(windows),
+        crate::probe::find_in_path("pwsh").is_some(),
+    );
+    let prelude = build_env_prelude(env, Some(resolved), cfg!(windows));
     let full_cmd = if prelude.is_empty() { cmd.to_string() } else { format!("{prelude}{cmd}") };
-    let mut command = build_shell_command(&full_cmd, shell_opt);
+    let mut command = build_shell_command(&full_cmd, Some(resolved));
     command.current_dir(workdir).envs(env.iter()).stdin(Stdio::null());
     if let Some(new_path) = build_child_path(env) {
         command.env("PATH", new_path);

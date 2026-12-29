@@ -3,9 +3,10 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
+    io::AsyncWriteExt,
     process::Command,
     sync::{mpsc, watch},
 };
@@ -74,7 +75,22 @@ pub async fn git_checkout(
         }
     }
 
-    run_command_streaming(task_id, cmd, None, &secrets, 180, cancel_rx, log_tx).await
+    let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let out_tx = log_tx.clone();
+    let fwd = tokio::spawn(async move {
+        while let Some((stream, line)) = proxy_rx.recv().await {
+            let mapped = if stream == "stderr" && line.trim_start().starts_with("Cloning into ") {
+                "stdout".to_string()
+            } else {
+                stream
+            };
+            let _ = out_tx.send((mapped, line));
+        }
+    });
+    let res = run_command_streaming(task_id, cmd, None, &secrets, 180, cancel_rx, &proxy_tx).await;
+    drop(proxy_tx);
+    let _ = fwd.await;
+    res
 }
 
 pub async fn fetch_source(
@@ -87,8 +103,25 @@ pub async fn fetch_source(
 ) -> TaskResultPayload {
     let t0 = Instant::now();
     let full = join_server_url(server_url, download_url);
-    let client = reqwest::Client::new();
-    let resp = match client.get(&full).bearer_auth(task_token).send().await {
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("初始化 HTTP 客户端失败: {e}");
+            let _ = log_tx.send(("stderr".into(), msg.clone()));
+            return TaskResultPayload {
+                task_id: task_id.to_string(),
+                exit_code: 1,
+                error: Some(msg),
+                outputs: BTreeMap::new(),
+                duration_ms: t0.elapsed().as_millis() as i64,
+            };
+        }
+    };
+    let mut resp = match client.get(&full).bearer_auth(task_token).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let msg = format!("下载源码包失败: HTTP {}", r.status());
@@ -113,8 +146,37 @@ pub async fn fetch_source(
             };
         }
     };
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
+
+    let tmp_dir = std::env::temp_dir().join(format!("kf-fetch-{}", uuid::Uuid::new_v4()));
+    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
+        let msg = format!("创建临时下载目录失败: {e}");
+        let _ = log_tx.send(("stderr".into(), msg.clone()));
+        return TaskResultPayload {
+            task_id: task_id.to_string(),
+            exit_code: 1,
+            error: Some(msg),
+            outputs: BTreeMap::new(),
+            duration_ms: t0.elapsed().as_millis() as i64,
+        };
+    }
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+    let tar_path = tmp_dir.join("source.tar.gz");
+    let mut file = match tokio::fs::File::create(&tar_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("创建临时源码包文件失败: {e}");
+            let _ = log_tx.send(("stderr".into(), msg.clone()));
+            return TaskResultPayload {
+                task_id: task_id.to_string(),
+                exit_code: 1,
+                error: Some(msg),
+                outputs: BTreeMap::new(),
+                duration_ms: t0.elapsed().as_millis() as i64,
+            };
+        }
+    };
+    while let Some(chunk) = match resp.chunk().await {
+        Ok(c) => c,
         Err(e) => {
             return TaskResultPayload {
                 task_id: task_id.to_string(),
@@ -124,9 +186,31 @@ pub async fn fetch_source(
                 duration_ms: t0.elapsed().as_millis() as i64,
             };
         }
-    };
+    } {
+        if let Err(e) = file.write_all(&chunk).await {
+            return TaskResultPayload {
+                task_id: task_id.to_string(),
+                exit_code: 1,
+                error: Some(format!("写入临时源码包失败: {e}")),
+                outputs: BTreeMap::new(),
+                duration_ms: t0.elapsed().as_millis() as i64,
+            };
+        }
+    }
+    if let Err(e) = file.flush().await {
+        return TaskResultPayload {
+            task_id: task_id.to_string(),
+            exit_code: 1,
+            error: Some(format!("刷新临时源码包失败: {e}")),
+            outputs: BTreeMap::new(),
+            duration_ms: t0.elapsed().as_millis() as i64,
+        };
+    }
+    drop(file);
+
     let wd = workdir.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || unpack_tar_gz_safe(&bytes, &wd)).await;
+    let tp = tar_path.clone();
+    let res = tokio::task::spawn_blocking(move || unpack_tar_gz_file_safe(&tp, &wd)).await;
     match res {
         Ok(Ok(count)) => {
             let _ = log_tx.send(("stdout".into(), format!("已解压源码包（{count} 个文件）到 {}", workdir.display())));
@@ -276,13 +360,14 @@ fn pack_glob_files(workdir: &Path, patterns: &[String]) -> Result<(Vec<u8>, usiz
     Ok((buf, files.len()))
 }
 
-fn unpack_tar_gz_safe(bytes: &[u8], dst_dir: &Path) -> Result<usize, String> {
+fn unpack_tar_gz_file_safe(tar_path: &Path, dst_dir: &Path) -> Result<usize, String> {
     if dst_dir.exists() {
         let _ = std::fs::remove_dir_all(dst_dir);
     }
     std::fs::create_dir_all(dst_dir).map_err(|e| format!("创建工作目录失败: {e}"))?;
     let canon_dst = dst_dir.canonicalize().map_err(|e| e.to_string())?;
-    let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+    let f = std::fs::File::open(tar_path).map_err(|e| format!("打开源码包失败: {e}"))?;
+    let dec = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
     let mut archive = tar::Archive::new(dec);
     let mut count = 0usize;
     for entry in archive.entries().map_err(|e| format!("解压源码包失败: {e}"))? {

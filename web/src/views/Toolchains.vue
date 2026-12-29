@@ -22,6 +22,9 @@ const projects = ref<any[]>([])
 const addingTool = ref('')
 const addPath = ref('')
 const adding = ref(false)
+const localServerOs = ref('linux')
+const localProbeLoading = ref(false)
+const localLoaded = ref(false)
 
 const TOOL_META = [
   { key: 'java', label: 'Java', note: 'JDK 大版本：8 / 11 / 17 / 21' },
@@ -46,7 +49,7 @@ const serverProbeError = ref<Record<string, string>>({})
 const agentInstalls = ref<Record<string, any[]>>({})
 const agentProbeLoading = ref<Record<string, boolean>>({})
 const agentProbeError = ref<Record<string, string>>({})
-const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh'))
+const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh' || s.protocol === 'sftp'))
 const selectedTarget = ref('local')
 const selectedServer = computed(() => sshServers.value.find((s: any) => s.id === selectedTarget.value) || null)
 const selectedAgent = computed(() => agents.value.find((a: any) => a.id === selectedTarget.value) || null)
@@ -119,6 +122,25 @@ for (const s of Object.values(stackPresets)) {
 }
 const stacks = computed(() => Object.values(stackPresets))
 
+const currentTargetLoading = computed(() => {
+  if (selectedTarget.value === 'local') return localProbeLoading.value
+  if (selectedAgent.value) return !!agentProbeLoading.value[selectedAgent.value.id]
+  if (selectedServer.value) return !!serverProbeLoading.value[selectedServer.value.id]
+  return loading.value
+})
+
+async function probeLocal(force = false) {
+  localProbeLoading.value = true
+  try {
+    const t = await api.get(force ? '/targets?refresh=1' : '/targets')
+    installs.value = t.local_toolchains || []
+    localLoaded.value = true
+    if (t.server_os) localServerOs.value = String(t.server_os).toLowerCase()
+    if (!autoSelected) { autoSelected = true; autoPickDefaults() }
+  } catch (e) { message.error(errMsg(e)) }
+  finally { localProbeLoading.value = false }
+}
+
 let autoSelected = false
 async function load() {
   loading.value = true
@@ -134,10 +156,6 @@ async function load() {
     customTypes.value = ct || []
     creds.value = c || []; projects.value = p || []; servers.value = sv || []; agents.value = ag || []
     metaLoaded.value = true
-    serverInstalls.value = {}
-    serverProbeError.value = {}
-    agentInstalls.value = {}
-    agentProbeError.value = {}
     const qAgent = String(route.query.agent || '')
     if (qAgent && agents.value.some((a: any) => a.id === qAgent) && !autoSelected) {
       selectedTarget.value = qAgent
@@ -151,12 +169,14 @@ async function load() {
     if (selectedServer.value) probeServer(selectedServer.value)
     else if (selectedAgent.value) probeAgent(selectedAgent.value)
 
-    const t = await api.get('/targets')
-    installs.value = t.local_toolchains || []
-    if (!autoSelected) { autoSelected = true; autoPickDefaults() }
+    await probeLocal(false)
   } catch (e) { message.error(errMsg(e)) } finally { loading.value = false }
 }
-async function refreshProbe() { await load() }
+async function refreshProbe() {
+  if (selectedTarget.value === 'local') await probeLocal(true)
+  else if (selectedAgent.value) await probeAgent(selectedAgent.value)
+  else if (selectedServer.value) await probeServer(selectedServer.value)
+}
 function autoPickDefaults() {
   for (const s of Object.values(stackPresets)) {
     for (const pl of s.plugins) {
@@ -184,6 +204,32 @@ function matchState(p: PluginSpec, stackKey: string) {
 
 function startAdd(tool: string) { addingTool.value = tool; addPath.value = '' }
 function cancelAdd() { addingTool.value = ''; addPath.value = '' }
+function customPathPlaceholder(tool: string): string {
+  const os = selectedTarget.value === 'local'
+    ? localServerOs.value
+    : selectedAgent.value
+      ? String(selectedAgent.value.os || 'linux').toLowerCase()
+      : 'linux'
+  if (os === 'windows') {
+    if (tool === 'java') return '如 C:\\Program Files\\Eclipse Adoptium\\jdk-21'
+    if (tool === 'maven') return '如 C:\\apache-maven-3.9.9\\bin\\mvn.cmd'
+    if (tool === 'node') return '如 C:\\Program Files\\nodejs\\node.exe'
+    if (tool === 'go') return '如 C:\\Program Files\\Go\\bin\\go.exe'
+    if (tool === 'rust') return '如 C:\\Users\\Administrator\\.cargo\\bin\\rustc.exe'
+    return '可执行文件或安装目录，如 C:\\tools\\bin'
+  }
+  if (os === 'darwin') {
+    if (tool === 'java') return '如 /Library/Java/JavaVirtualMachines/zulu-21.jdk/Contents/Home'
+    if (tool === 'maven') return '如 /opt/homebrew/opt/maven/bin/mvn'
+    return '可执行文件或安装目录，如 /opt/homebrew/bin'
+  }
+  if (tool === 'java') return '如 /home/user/opt/jdk21/bin/java'
+  if (tool === 'maven') return '如 /home/user/opt/maven/bin/mvn'
+  if (tool === 'node') return '如 /opt/node22/bin/node'
+  if (tool === 'go') return '如 /usr/local/go/bin/go'
+  if (tool === 'rust') return '如 /home/user/.cargo/bin/rustc'
+  return '可执行文件或安装目录，如 /opt/tool/bin'
+}
 async function submitAdd() {
   if (!addPath.value.trim()) return message.warning('请填写路径')
   adding.value = true
@@ -193,7 +239,7 @@ async function submitAdd() {
     const r = await api.post('/toolchain-installs', payload)
     message.success(`已添加自定义路径（${r.version}）`)
     cancelAdd()
-    if (selectedTarget.value === 'local') load()
+    if (selectedTarget.value === 'local') probeLocal(true)
     else if (selectedAgent.value) probeAgent(selectedAgent.value)
     else if (selectedServer.value) probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) } finally { adding.value = false }
@@ -202,7 +248,7 @@ async function delInstall(inst: any) {
   try {
     await api.del(`/toolchain-installs/${inst.id}`)
     message.success('已删除自定义路径')
-    if (selectedTarget.value === 'local') load()
+    if (selectedTarget.value === 'local') probeLocal(true)
     else if (selectedAgent.value) probeAgent(selectedAgent.value)
     else if (selectedServer.value) probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) }
@@ -222,12 +268,22 @@ async function saveType() {
     await api.post('/toolchain-types', newType.value)
     message.success('自定义插件类型已添加')
     showAddType.value = false
-    load()
+    serverInstalls.value = {}
+    agentInstalls.value = {}
+    await load()
+    await probeLocal(true)
   } catch (e) { message.error(errMsg(e)) } finally { savingType.value = false }
 }
 async function delType(t: any) {
   if (!await confirmDialog(dialog, { title: '删除自定义插件', content: `确认删除自定义插件「${t.label}（${t.key}）」？它的自定义路径也会一起删除。`, positiveText: '确认删除', negativeText: '取消' })) return
-  try { await api.del(`/toolchain-types/${t.id}`); message.success('已删除'); load() }
+  try {
+    await api.del(`/toolchain-types/${t.id}`)
+    message.success('已删除')
+    serverInstalls.value = {}
+    agentInstalls.value = {}
+    await load()
+    await probeLocal(true)
+  }
   catch (e) { message.error(errMsg(e)) }
 }
 
@@ -265,7 +321,7 @@ onMounted(load)
     <div class="kf-head">
       <div><h1 class="kf-title">环境插件</h1></div>
       <div class="kf-flex">
-        <n-button size="small" :loading="loading" @click="refreshProbe">刷新探测</n-button>
+        <n-button size="small" :loading="currentTargetLoading" @click="refreshProbe">刷新探测</n-button>
         <n-button size="small" type="primary" @click="createWithStack(stackPresets[activeTab])">按当前环境新建流水线</n-button>
       </div>
     </div>
@@ -277,13 +333,13 @@ onMounted(load)
           <div class="env-item" :class="{ active: selectedTarget === 'local' }" @click="selectLocal">
             <span class="dot ok"></span>
             <span class="env-name">本机</span>
-            <span class="mini kf-num">{{ installs.length }} 个版本</span>
+            <span class="mini kf-num">{{ !localLoaded && localProbeLoading ? '探测中…' : `${installs.length} 个版本` }}</span>
           </div>
           <div class="env-group">服务器</div>
           <div v-for="srv in sshServers" :key="srv.id" class="env-item" :class="{ active: selectedTarget === srv.id }" @click="selectServer(srv)">
             <span class="dot" :class="serverProbeError[srv.id] ? 'bad' : serverInstalls[srv.id] ? 'ok' : 'wait'"></span>
             <span class="env-name">{{ srv.name }}</span>
-            <span class="mini">{{ srv.protocol.toUpperCase() }}</span>
+            <span class="mini">{{ srv.protocol === 'ftp' ? 'FTP' : 'SSH' }}</span>
           </div>
           <div v-if="!metaLoaded" class="kf-muted" style="padding:8px 10px;font-size:12px">加载中…</div>
           <div v-else-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH 服务器</div>
@@ -299,7 +355,9 @@ onMounted(load)
       <section class="env-detail">
         <n-card v-if="selectedTarget === 'local'" size="small" style="margin-bottom:14px">
           <template #header><div class="kf-flex"><b>本机工具链（多版本）</b><n-tag size="tiny" :bordered="false" type="info">自动检测 + 自定义路径</n-tag></div></template>
-          <div class="tc-grid">
+          <template #header-extra><n-button size="tiny" text type="primary" :loading="localProbeLoading" @click="probeLocal(true)">重新探测</n-button></template>
+          <div v-if="localProbeLoading && !localLoaded" class="kf-muted">探测中…</div>
+          <div v-else class="tc-grid">
             <div v-for="t in TOOL_META" :key="t.key" class="tc-row">
               <div class="tc-label">
                 <b>{{ t.label }}</b>
@@ -313,10 +371,13 @@ onMounted(load)
                   <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
                 </div>
                 <div v-if="!installsByTool[t.key].length" class="kf-muted" style="font-size:12px">未检测到可用版本，可添加自定义路径</div>
-                <div v-if="addingTool === t.key" class="tc-add-form">
-                  <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home" @keydown.enter="submitAdd" />
-                  <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
-                  <n-button size="small" @click="cancelAdd">取消</n-button>
+                <div v-if="addingTool === t.key" class="tc-add-form" style="flex-direction:column;align-items:stretch;gap:4px">
+                  <div class="kf-flex" style="gap:6px">
+                    <n-input v-model:value="addPath" size="small" class="kf-mono" :placeholder="customPathPlaceholder(t.key)" @keydown.enter="submitAdd" />
+                    <n-button size="small" type="primary" :loading="adding" @click="submitAdd">{{ adding ? '探测验证中…' : '添加' }}</n-button>
+                    <n-button size="small" @click="cancelAdd">取消</n-button>
+                  </div>
+                  <span v-if="t.key === 'maven' && !installsByTool['java']?.length" class="kf-muted" style="font-size:11px">提示：Maven 版本探测依赖 Java，建议先确认或添加 JDK 路径。</span>
                 </div>
               </div>
               <div>
@@ -342,10 +403,13 @@ onMounted(load)
                   <n-button v-if="inst.source === 'custom'" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
                 </div>
                 <div v-if="!installsOf(selectedServer.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到，可添加服务器上的自定义路径</div>
-                <div v-if="addingTool === t.key" class="tc-add-form">
-                  <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="服务器上的可执行文件或安装目录，如 /opt/dev/jdk-21.0.13.1+2" @keydown.enter="submitAdd" />
-                  <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
-                  <n-button size="small" @click="cancelAdd">取消</n-button>
+                <div v-if="addingTool === t.key" class="tc-add-form" style="flex-direction:column;align-items:stretch;gap:4px">
+                  <div class="kf-flex" style="gap:6px">
+                    <n-input v-model:value="addPath" size="small" class="kf-mono" :placeholder="customPathPlaceholder(t.key)" @keydown.enter="submitAdd" />
+                    <n-button size="small" type="primary" :loading="adding" @click="submitAdd">{{ adding ? '探测验证中…' : '添加' }}</n-button>
+                    <n-button size="small" @click="cancelAdd">取消</n-button>
+                  </div>
+                  <span v-if="t.key === 'maven' && !installsOf(selectedServer.id, 'java').length" class="kf-muted" style="font-size:11px">提示：Maven 版本探测依赖 Java，建议先确认或添加 JDK 路径。</span>
                 </div>
               </div>
               <div>
@@ -377,10 +441,13 @@ onMounted(load)
                   <n-button v-if="inst.source === 'custom' && inst.id" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
                 </div>
                 <div v-if="!installsOfAgent(selectedAgent.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到，可添加探针机器上的自定义路径</div>
-                <div v-if="addingTool === t.key" class="tc-add-form">
-                  <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="探针上的可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/azul-21.0.4/Contents/Home" @keydown.enter="submitAdd" />
-                  <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
-                  <n-button size="small" @click="cancelAdd">取消</n-button>
+                <div v-if="addingTool === t.key" class="tc-add-form" style="flex-direction:column;align-items:stretch;gap:4px">
+                  <div class="kf-flex" style="gap:6px">
+                    <n-input v-model:value="addPath" size="small" class="kf-mono" :placeholder="customPathPlaceholder(t.key)" @keydown.enter="submitAdd" />
+                    <n-button size="small" type="primary" :loading="adding" @click="submitAdd">{{ adding ? '探测验证中…' : '添加' }}</n-button>
+                    <n-button size="small" @click="cancelAdd">取消</n-button>
+                  </div>
+                  <span v-if="t.key === 'maven' && !installsOfAgent(selectedAgent.id, 'java').length" class="kf-muted" style="font-size:11px">提示：Maven 版本探测依赖 Java，建议先确认或添加 JDK 路径。</span>
                 </div>
               </div>
               <div>
@@ -409,8 +476,8 @@ onMounted(load)
           </div>
           <div v-if="!installsForCurrent(ct.key).length" class="kf-muted" style="font-size:12px">{{ targetLabel }}未检测到可用版本，可添加自定义路径</div>
           <div v-if="addingTool === ct.key" class="tc-add-form">
-            <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="可执行文件或安装目录，如 /opt/python/bin" @keydown.enter="submitAdd" />
-            <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+            <n-input v-model:value="addPath" size="small" class="kf-mono" :placeholder="customPathPlaceholder(ct.key)" @keydown.enter="submitAdd" />
+            <n-button size="small" type="primary" :loading="adding" @click="submitAdd">{{ adding ? '探测验证中…' : '添加' }}</n-button>
             <n-button size="small" @click="cancelAdd">取消</n-button>
           </div>
         </div>

@@ -11,6 +11,7 @@ mod mcp;
 mod routes;
 mod scheduler;
 mod shell;
+mod source_cache;
 mod workflow;
 mod ssh;
 mod state;
@@ -34,10 +35,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mcp = mcp::McpClient::new(cfg.mcp_bin.clone(), cfg.mcp_args.clone());
     let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
     let agents = Arc::new(agent::AgentHub::new());
+    let run_sources = Arc::new(source_cache::RunSourceCache::new());
     let state = Arc::new(state::AppState {
         db: pool, key, cfg: cfg.clone(), http, mcp, log_tx,
         cancel: Mutex::new(Default::default()), sem: Semaphore::new(cfg.max_concurrent_builds),
         agents,
+        run_sources,
+        local_tc_cache: tokio::sync::RwLock::new(Default::default()),
     });
     let sched_state = state.clone();
     tokio::spawn(scheduler::run_scheduler_loop(sched_state));

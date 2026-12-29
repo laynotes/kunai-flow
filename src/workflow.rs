@@ -185,6 +185,16 @@ pub struct WorkflowJob {
     pub needs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_mode: Option<String>,
+}
+
+pub fn normalize_checkout_mode_opt(raw: Option<&str>) -> Option<String> {
+    match raw.map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("server") => Some("server".into()),
+        Some("node") | Some("agent") => Some("node".into()),
+        _ => None,
+    }
 }
 
 fn matrix_sub_str(s: &str, vars: &[(String, String)]) -> String {
@@ -312,6 +322,13 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
                 }
                 let has_matrix = matrix.is_some();
                 let job_checkout = j.get("checkout").and_then(|v| v.as_bool());
+                let job_checkout_mode = j
+                    .get("checkout_mode")
+                    .or_else(|| j.get("checkout-mode"))
+                    .or_else(|| obj.get("checkout_mode"))
+                    .or_else(|| obj.get("checkout-mode"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| normalize_checkout_mode_opt(Some(s)));
                 let get_t = |name: &str, combo: &Vec<(String, String)>| -> String {
                     combo.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
                         .or_else(|| j.get(name).and_then(yaml_as_str))
@@ -360,6 +377,7 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
                         toolchain: toolchain.clone(), env: env.clone(), artifacts: artifacts.clone(),
                         target, server, needs: Vec::new(),
                         checkout: job_checkout,
+                        checkout_mode: job_checkout_mode.clone(),
                     });
                 }
             }
@@ -392,6 +410,11 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
         server: obj.get("server").and_then(yaml_as_str).unwrap_or_default(),
         needs: Vec::new(),
         checkout: None,
+        checkout_mode: obj
+            .get("checkout_mode")
+            .or_else(|| obj.get("checkout-mode"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| normalize_checkout_mode_opt(Some(s))),
     }])
 }
 
@@ -420,6 +443,9 @@ pub fn jobs_to_yaml(name: &str, jobs: &[Value], inputs: &[Value]) -> Result<Stri
         if let Some(sv) = j.get("server").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { jm.insert("server".into(), json!(sv)); }
         if let Some(needs) = j.get("needs").and_then(|n| n.as_array()).filter(|a| !a.is_empty()) { jm.insert("needs".into(), Value::Array(needs.clone())); }
         if let Some(c) = j.get("checkout").and_then(|v| v.as_bool()) { jm.insert("checkout".into(), json!(c)); }
+        if let Some(cm) = normalize_checkout_mode_opt(j.get("checkout_mode").and_then(|v| v.as_str())) {
+            jm.insert("checkout_mode".into(), json!(cm));
+        }
         if let Some(tc) = j.get("toolchain").and_then(|t| t.as_object()).filter(|m| !m.is_empty()) { jm.insert("toolchain".into(), Value::Object(tc.clone())); }
         if let Some(env) = j.get("env").and_then(|t| t.as_object()).filter(|m| !m.is_empty()) { jm.insert("env".into(), Value::Object(env.clone())); }
         if let Some(arts) = j.get("artifacts").and_then(|a| a.as_array()).filter(|a| !a.is_empty()) { jm.insert("artifacts".into(), Value::Array(arts.clone())); }
@@ -785,6 +811,35 @@ pub fn yaml_dispatch_inputs(yaml: &str) -> Vec<Value> {
     validate_inputs(&Value::Array(raw)).unwrap_or_default()
 }
 
+/// 非交互触发（Webhook / Cron）补全手动触发参数默认值，不因必填无默认值而中断
+pub fn fill_dispatch_defaults(inputs: &[Value], params: &Value) -> Value {
+    let mut out: Map<String, Value> = match params {
+        Value::Object(m) => m.iter().map(|(k, v)| {
+            let sv = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => scalar_to_string(other),
+            };
+            (k.clone(), Value::String(sv))
+        }).collect(),
+        _ => Map::new(),
+    };
+    for inp in inputs {
+        let Some(o) = inp.as_object() else { continue };
+        let key = o.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if key.is_empty() || out.contains_key(key) { continue; }
+        let ty = o.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+        let def = o.get("default").map(scalar_to_string).unwrap_or_default();
+        if ty == "boolean" {
+            let v = if matches!(def.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on") { "true" } else { "false" };
+            out.insert(key.to_string(), Value::String(v.to_string()));
+        } else if !def.is_empty() {
+            out.insert(key.to_string(), Value::String(def));
+        }
+    }
+    Value::Object(out)
+}
+
 /// 运行前校验/补全手动触发参数：填默认值、校验必填/选项/数字/布尔；未声明的额外参数原样保留。
 /// 返回值统一为字符串键值对象（与现有 params → env 链路一致）。
 pub fn validate_dispatch_params(inputs: &[Value], params: &Value) -> Result<Value, String> {
@@ -988,12 +1043,30 @@ jobs:
     #[test]
     fn editor_saved_jobs_json_parses_checkout() {
         // FlowEditor 保存的 jobs_json 只有 key/target/target_server，没有 job_key/server
-        let raw = r#"[{"key":"prepare","name":"前置准备","target":"local","target_server":"","needs":[],"checkout":false,"steps":[{"id":"n0","name":"前置环境检查","kind":"shell","cmd":"echo ok","next":[]}],"toolchain":{},"env":{},"artifacts":[]}]"#;
+        let raw = r#"[{"key":"prepare","name":"前置准备","target":"local","target_server":"","needs":[],"checkout":false,"checkout_mode":"node","steps":[{"id":"n0","name":"前置环境检查","kind":"shell","cmd":"echo ok","next":[]}],"toolchain":{},"env":{},"artifacts":[]}]"#;
         let jobs: Vec<WorkflowJob> = serde_json::from_str(raw).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].key, "prepare");
         assert_eq!(jobs[0].checkout, Some(false));
+        assert_eq!(jobs[0].checkout_mode.as_deref(), Some("node"));
         assert_eq!(jobs[0].server, "");
+    }
+
+    #[test]
+    fn job_checkout_mode_yaml_roundtrip() {
+        let y = "name: cm\ncheckout_mode: server\njobs:\n  build_a:\n    checkout_mode: node\n    steps:\n      - { name: a, run: echo a }\n  build_b:\n    checkout-mode: agent\n    steps:\n      - { name: b, run: echo b }\n  build_c:\n    steps:\n      - { name: c, run: echo c }\n";
+        let jobs = yaml_to_workflow_jobs(y).unwrap();
+        let get = |k: &str| jobs.iter().find(|j| j.key == k).unwrap();
+        assert_eq!(get("build_a").checkout_mode.as_deref(), Some("node"));
+        assert_eq!(get("build_b").checkout_mode.as_deref(), Some("node"));
+        assert_eq!(get("build_c").checkout_mode.as_deref(), Some("server"));
+        let jobs_val = serde_json::to_value(&jobs).unwrap();
+        let back = jobs_to_yaml("cm", jobs_val.as_array().unwrap(), &[]).unwrap();
+        assert!(back.contains("checkout_mode: node"));
+        assert!(back.contains("checkout_mode: server"));
+        let again = yaml_to_workflow_jobs(&back).unwrap();
+        assert_eq!(again.iter().find(|j| j.key == "build_a").unwrap().checkout_mode.as_deref(), Some("node"));
+        assert_eq!(again.iter().find(|j| j.key == "build_c").unwrap().checkout_mode.as_deref(), Some("server"));
     }
 
     #[test]
