@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：指定发布标签（留空则仅打包上传 Artifact，不创建 Release）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    name: Build Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Install dependencies & build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: build-web
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            os: ubuntu-22.04
+            ext: ''
+            archive: tar.gz
+          - platform: linux-arm64
+            os: ubuntu-22.04-arm
+            ext: ''
+            archive: tar.gz
+          - platform: windows-amd64
+            os: windows-latest
+            ext: '.exe'
+            archive: zip
+          - platform: darwin-arm64
+            os: macos-latest
+            ext: ''
+            archive: tar.gz
+          - platform: darwin-amd64
+            os: macos-15-intel
+            ext: ''
+            archive: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.platform }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Build server and agent binaries (native)
+        run: cargo build --release -p kunai-flow -p kunai-agent
+
+      - name: Package artifacts (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          PKG_DIR="kunai-flow-${VERSION}-${PLATFORM}"
+          rm -rf stage release-out
+          mkdir -p "stage/${PKG_DIR}/web" release-out
+          cp target/release/kunai-flow "stage/${PKG_DIR}/kunai-flow"
+          chmod +x "stage/${PKG_DIR}/kunai-flow"
+          cp -R web/dist "stage/${PKG_DIR}/web/dist"
+          COPYFILE_DISABLE=1 tar -czf "release-out/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
+          cp target/release/kunai-agent "release-out/kunai-agent-${PLATFORM}"
+          chmod +x "release-out/kunai-agent-${PLATFORM}"
+          ls -lh release-out
+
+      - name: Package artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PkgDir = "kunai-flow-$env:VERSION-$env:PLATFORM"
+          Remove-Item -Recurse -Force stage, release-out -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "stage/$PkgDir/web" | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          Copy-Item "target/release/kunai-flow.exe" "stage/$PkgDir/kunai-flow.exe"
+          Copy-Item -Recurse "web/dist" "stage/$PkgDir/web/dist"
+          Compress-Archive -Path "stage/$PkgDir" -DestinationPath "release-out/$PkgDir.zip" -Force
+          Copy-Item "target/release/kunai-agent.exe" "release-out/kunai-agent-$env:PLATFORM.exe"
+          Get-ChildItem release-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release-out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum kunai-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload combined bundle artifact (manual dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: KunAIFlow ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
