@@ -50,10 +50,12 @@ jobs:
         include:
           - platform: linux-amd64
             os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
             ext: ''
             archive: tar.gz
           - platform: linux-arm64
             os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
             ext: ''
             archive: tar.gz
           - platform: windows-amd64
@@ -73,6 +75,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target || '' }}
+
+      - name: Install musl toolchain
+        if: matrix.target != ''
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -83,8 +91,9 @@ jobs:
           name: web-dist
           path: web/dist
 
-      - name: Build server and agent binaries (native)
-        run: cargo build --release -p kunai-flow -p kunai-agent
+      - name: Build server and agent binaries
+        shell: bash
+        run: cargo build --release ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -p kunai-flow -p kunai-agent
 
       - name: Package artifacts (Unix)
         if: runner.os != 'Windows'
@@ -92,16 +101,17 @@ jobs:
         env:
           VERSION: ${{ inputs.tag || github.ref_name }}
           PLATFORM: ${{ matrix.platform }}
+          BIN_DIR: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
         run: |
           set -euo pipefail
           PKG_DIR="kunai-flow-${VERSION}-${PLATFORM}"
           rm -rf stage release-out
           mkdir -p "stage/${PKG_DIR}/web" release-out
-          cp target/release/kunai-flow "stage/${PKG_DIR}/kunai-flow"
+          cp "${BIN_DIR}/kunai-flow" "stage/${PKG_DIR}/kunai-flow"
           chmod +x "stage/${PKG_DIR}/kunai-flow"
           cp -R web/dist "stage/${PKG_DIR}/web/dist"
           COPYFILE_DISABLE=1 tar -czf "release-out/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
-          cp target/release/kunai-agent "release-out/kunai-agent-${PLATFORM}"
+          cp "${BIN_DIR}/kunai-agent" "release-out/kunai-agent-${PLATFORM}"
           chmod +x "release-out/kunai-agent-${PLATFORM}"
           ls -lh release-out
 

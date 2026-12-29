@@ -165,7 +165,7 @@ DATABASE_URL='postgres://postgres:密码@127.0.0.1:5432/kunaiflow' ./target/rele
 
 ## 多平台打包与发布（GitHub Actions）
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) 采用**原生编译**（不使用交叉编译），在推送 `v*` 标签时自动构建并发布 GitHub Release（也支持 `workflow_dispatch` 手动触发）：
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签时自动构建并发布 GitHub Release（也支持 `workflow_dispatch` 手动触发）：Windows/macOS 采用原生编译，Linux 采用 **musl 静态编译**（不依赖系统 glibc，兼容 CentOS 7 / glibc 2.17+）：
 
 | 平台 | Runner | 服务端产物 | 探针产物 |
 |---|---|---|---|
