@@ -170,11 +170,13 @@ function runDurationText(r: any) {
 }
 function jobTargetLabel(j: any) {
   if (j.target === 'ssh') return j.server ? `SSH · ${j.server}` : 'SSH'
+  if (j.target === 'agent') return j.server ? `探针 · ${j.server}` : '探针'
   if (j.target === 'docker') return 'Docker'
   return '本机'
 }
 function jobTargetShort(j: any) {
   if (j.target === 'ssh') return 'SSH'
+  if (j.target === 'agent') return 'AG'
   if (j.target === 'docker') return 'DK'
   return ''
 }
@@ -809,7 +811,7 @@ async function rerunBuild(p: any, b: any) {
                   <Workflow :size="13" :stroke-width="1.75" class="tree-ico wf-ico" />
                   <span class="w-title" :title="pl.name"><template v-for="(part, i) in hlParts(pl.name)" :key="i"><mark v-if="part.hit" class="hl">{{ part.t }}</mark><template v-else>{{ part.t }}</template></template></span>
                   <span v-if="workflowJobs(pl).length > 1" class="ex-badge kf-num">{{ workflowJobs(pl).length }}</span>
-                  <span v-else-if="pl.target_kind && pl.target_kind !== 'local'" class="ex-badge">{{ pl.target_kind === 'docker' ? 'DK' : 'SSH' }}</span>
+                  <span v-else-if="pl.target_kind && pl.target_kind !== 'local'" class="ex-badge">{{ pl.target_kind === 'docker' ? 'DK' : pl.target_kind === 'agent' ? 'AG' : 'SSH' }}</span>
                   <span class="dot wf-dot" :class="statusDot(pl.id)"></span>
                   <span class="row-actions">
                     <button type="button" class="row-act" title="手动触发" @click.stop="openRun(pl)"><Play :size="11.5" /></button>
@@ -894,7 +896,7 @@ async function rerunBuild(p: any, b: any) {
                   <tr v-for="pl in pipelines.filter((p: any) => p.project_id === selectedProject.id)" :key="pl.id">
                     <td><span class="link" tabindex="0" role="button" @click="selectWorkflow(pl.id, selectedProject.id)" @keydown.enter="selectWorkflow(pl.id, selectedProject.id)">{{ pl.name }}</span> <n-tag v-if="pl.repo_workflow_path" size="tiny" :bordered="false" type="warning">仓库 YAML</n-tag></td>
                     <td><span class="kf-flex" style="gap:6px"><n-switch :value="pl.enabled" :loading="toggling.includes(pl.id)" size="small" @update:value="(v: boolean) => toggleEnabled(pl, v)" /><span class="kf-muted">{{ pl.enabled ? '已启用' : '已停用' }}</span></span></td>
-                    <td><span class="kf-muted">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</span></td>
+                    <td><span class="kf-muted">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : pl.target_kind === 'agent' ? '探针' : '异机' }}</span></td>
                     <td><span class="dot" :class="statusDot(pl.id)" style="display:inline-block;margin-right:6px"></span>{{ buildStatusMap[pipelineBuilds(pl.id)[0]?.status]?.label || '未运行' }}</td>
                     <td style="text-align:right"><n-button size="tiny" text type="primary" @click="selectWorkflow(pl.id, selectedProject.id)">详情</n-button></td>
                   </tr>
@@ -998,7 +1000,7 @@ async function rerunBuild(p: any, b: any) {
                 <span>·</span>
                 <span class="inline-state"><span class="dot" :class="selectedWorkflow.enabled ? 'ok' : 'idle'"></span>{{ selectedWorkflow.enabled ? '已启用' : '已停用' }}</span>
                 <span>·</span>
-                <span>{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : selectedWorkflow.target_kind === 'ssh' ? 'SSH 服务器' : '异机' }}</span>
+                <span>{{ selectedWorkflow.target_kind === 'local' ? '本机' : selectedWorkflow.target_kind === 'docker' ? 'Docker' : selectedWorkflow.target_kind === 'ssh' ? 'SSH 服务器' : selectedWorkflow.target_kind === 'agent' ? '探针' : '异机' }}</span>
                 <span>·</span>
                 <span>最近 {{ buildStatusMap[workflowStats(selectedWorkflow).last?.status]?.label || '无' }}</span>
                 <span>·</span>

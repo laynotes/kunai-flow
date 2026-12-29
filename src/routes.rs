@@ -1,6 +1,6 @@
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -40,6 +40,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/servers/{id}", put(update_server).delete(delete_server))
         .route("/api/servers/{id}/test", post(test_server))
         .route("/api/servers/{id}/toolchains", get(server_toolchains))
+        .route("/api/agents", get(crate::agent::list_agents))
+        .route("/api/agents/enroll-token", post(crate::agent::create_enroll_token))
+        .route("/api/agents/{id}", put(crate::agent::update_agent).delete(crate::agent::delete_agent))
+        .route("/api/agents/{id}/probe", post(crate::agent::probe_agent))
+        .route("/api/agents/{id}/toolchains", get(crate::agent::agent_toolchains))
+        .route("/api/agent/register", post(crate::agent::register_agent))
+        .route("/api/agent/ws", get(crate::agent::agent_ws))
+        .route("/api/agent/tasks/{task_id}/source.tar.gz", get(crate::agent::download_task_source))
+        .route("/api/agent/tasks/{task_id}/files", post(crate::agent::upload_task_files).layer(DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/api/workflows/dry-run", post(workflow_dry_run))
         .route("/api/builds/{id}/approval", post(decide_step_approval))
         .route("/api/approvals/pending", get(pending_approvals))
@@ -417,7 +426,7 @@ async fn create_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Json(req): 
     let id = db::new_id();
     let trig = req.trigger_kind.clone().or(req.trigger.clone()).unwrap_or_else(|| "manual".into());
     let target = req.target_kind.clone().or(req.target.clone()).unwrap_or_else(|| "local".into());
-    if !["local", "remote", "docker", "ssh"].contains(&target.as_str()) { return Err(AppError::bad("target 仅支持 local / remote / docker / ssh")); }
+    if !["local", "remote", "docker", "ssh", "agent"].contains(&target.as_str()) { return Err(AppError::bad("target 仅支持 local / remote / docker / ssh / agent")); }
     let inputs = crate::workflow::validate_inputs(req.inputs.as_ref().unwrap_or(&json!([]))).map_err(AppError::bad)?;
     sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path, inputs_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)")
         .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(&req.name).bind(&trig).bind(&target)
@@ -583,12 +592,16 @@ async fn run_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path
     for job in &jobs {
         let mut tk = if job.target.trim().is_empty() { inherited_tk.clone() } else { job.target.trim().to_lowercase() };
         if tk.is_empty() { tk = "local".into(); }
-        let ts = if !job.server.trim().is_empty() {
+        let ts = if tk == "agent" {
+            let sel = if !job.server.trim().is_empty() { job.server.trim().to_string() } else { inherited_ts.clone() };
+            if sel.is_empty() { return Err(AppError::bad(format!("job「{}」target 为 agent 但未指定探针或标签", job.name))); }
+            sel
+        } else if !job.server.trim().is_empty() {
             let srow = sqlx::query("SELECT id FROM server WHERE tenant_id = $1 AND (id = $2 OR name = $2) LIMIT 1")
                 .bind(&auth.tenant_id).bind(job.server.trim()).fetch_optional(&s.db).await?;
             db::col_str(&srow.ok_or_else(|| AppError::bad(format!("服务器「{}」不存在", job.server)))?, "id")
         } else if tk == "ssh" { inherited_ts.clone() } else { String::new() };
-        if !["local", "docker", "ssh"].contains(&tk.as_str()) { return Err(AppError::bad(format!("不支持的 target: {tk}"))); }
+        if !["local", "docker", "ssh", "agent", "remote"].contains(&tk.as_str()) { return Err(AppError::bad(format!("不支持的 target: {tk}"))); }
         if tk == "ssh" && ts.is_empty() { return Err(AppError::bad(format!("job「{}」target 为 ssh 但未指定 server", job.name))); }
         let bid = engine::create_job_build(&s, &auth.tenant_id, &id, &project_id, &branch, &commit_sha, &auth.actor(), &params, &run_id, job, &tk, &ts).await?;
         build_ids.push(bid);
@@ -946,12 +959,16 @@ async fn retry_build(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<
         let inherited_ts = db::col_str(&prow, "target_server");
         let mut tk = if job.target.trim().is_empty() { inherited_tk.clone() } else { job.target.trim().to_lowercase() };
         if tk.is_empty() { tk = "local".into(); }
-        let ts = if !job.server.trim().is_empty() {
+        let ts = if tk == "agent" {
+            let sel = if !job.server.trim().is_empty() { job.server.trim().to_string() } else { inherited_ts.clone() };
+            if sel.is_empty() { return Err(AppError::bad(format!("job「{}」target 为 agent 但未指定探针或标签", job.name))); }
+            sel
+        } else if !job.server.trim().is_empty() {
             let srow = sqlx::query("SELECT id FROM server WHERE tenant_id = $1 AND (id = $2 OR name = $2) LIMIT 1")
                 .bind(&auth.tenant_id).bind(job.server.trim()).fetch_optional(&s.db).await?;
             db::col_str(&srow.ok_or_else(|| AppError::bad(format!("服务器「{}」不存在", job.server)))?, "id")
         } else if tk == "ssh" { inherited_ts.clone() } else { String::new() };
-        if !["local", "docker", "ssh"].contains(&tk.as_str()) { return Err(AppError::bad(format!("不支持的 target: {tk}"))); }
+        if !["local", "docker", "ssh", "agent", "remote"].contains(&tk.as_str()) { return Err(AppError::bad(format!("不支持的 target: {tk}"))); }
         if tk == "ssh" && ts.is_empty() { return Err(AppError::bad(format!("job「{}」target 为 ssh 但未指定 server", job.name))); }
         let jd = json!({
             "steps": job.steps, "toolchain": job.toolchain, "env": job.env, "artifacts": job.artifacts,
@@ -1298,13 +1315,38 @@ async fn add_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Json(
         (ct.bin, ct.version_args, false)
     };
     if !server_id.is_empty() {
-        // 服务器上的自定义路径：路径是远端 POSIX 路径，不能用本机文件系统校验，改为插入后经 SSH 探测验证
+        // 服务器或探针节点上的自定义路径：不能用本机文件系统校验，改为插入后通过 SSH 或探针探测验证
         let srv_ok = sqlx::query("SELECT id FROM server WHERE id = $1 AND tenant_id = $2")
             .bind(&server_id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.is_some();
-        if !srv_ok { return Err(AppError::bad("服务器不存在或不属于当前团队")); }
+        let agent_ok = if srv_ok {
+            false
+        } else {
+            sqlx::query("SELECT id FROM agent WHERE id = $1 AND tenant_id = $2")
+                .bind(&server_id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.is_some()
+        };
+        if !srv_ok && !agent_ok { return Err(AppError::bad("服务器或探针不存在或不属于当前团队")); }
+        if agent_ok && !s.agents.is_online(&server_id).await {
+            return Err(AppError::bad("探针当前离线，无法校验自定义路径"));
+        }
         let id = db::new_id();
         sqlx::query("INSERT INTO toolchain_install (id, tenant_id, tool, path, server_id, created_at) VALUES ($1,$2,$3,$4,$5,$6)")
             .bind(&id).bind(&auth.tenant_id).bind(&tool).bind(&path).bind(&server_id).bind(db::now_ts()).execute(&s.db).await?;
+        if agent_ok {
+            let list = match crate::agent::probe_agent_toolchains(&s, &auth.tenant_id, &server_id).await {
+                Ok(l) => l,
+                Err(e) => {
+                    sqlx::query("DELETE FROM toolchain_install WHERE id = $1").bind(&id).execute(&s.db).await.ok();
+                    return Err(AppError::bad(format!("探针探测失败: {e}")));
+                }
+            };
+            if let Some(inst) = list.iter().find(|i| i.id.as_deref() == Some(id.as_str()) && i.version != "?") {
+                db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.install.add", "toolchain_install", &id, "ok", &format!("{tool} {path} agent={server_id}")).await;
+                return Ok(Json(json!({ "id": id, "tool": tool, "version": inst.version, "raw": inst.raw, "path": inst.path, "source": "custom" })));
+            }
+            sqlx::query("DELETE FROM toolchain_install WHERE id = $1").bind(&id).execute(&s.db).await.ok();
+            crate::agent::trigger_agent_probe_best_effort(&s, &auth.tenant_id, &server_id).await;
+            return Err(AppError::bad("探针该路径下未找到可执行文件或无法识别版本（可填可执行文件本身或安装目录）"));
+        }
         let list = match crate::toolchain::detect_remote_installs(&s, &auth.tenant_id, &server_id).await {
             Ok(l) => l,
             Err(e) => {
@@ -1331,8 +1373,14 @@ async fn add_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Json(
 
 async fn delete_toolchain_install(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
-    let r = sqlx::query("DELETE FROM toolchain_install WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
-    if r.rows_affected() == 0 { return Err(AppError::not_found("自定义路径不存在")); }
+    let row = sqlx::query("SELECT server_id FROM toolchain_install WHERE id = $1 AND tenant_id = $2")
+        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?
+        .ok_or_else(|| AppError::not_found("自定义路径不存在"))?;
+    let server_id = db::col_str(&row, "server_id");
+    sqlx::query("DELETE FROM toolchain_install WHERE id = $1 AND tenant_id = $2").bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    if !server_id.is_empty() && s.agents.is_online(&server_id).await {
+        crate::agent::trigger_agent_probe_best_effort(&s, &auth.tenant_id, &server_id).await;
+    }
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "toolchain.install.delete", "toolchain_install", &id, "ok", "").await;
     Ok(Json(json!({ "ok": true })))
 }

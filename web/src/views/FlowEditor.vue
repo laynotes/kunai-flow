@@ -61,7 +61,7 @@ const NODE_META: Record<string, NodeMeta> = {
   ui_test: { label: 'UI 自动化', group: '测试', color: 'var(--kf-node-test)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'tests/e2e.spec.ts' },
   deploy: { label: '部署脚本', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'bash deploy.sh' },
   health_check: { label: '健康检查', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'http://127.0.0.1:8080/healthz' },
-  remote_action: { label: '预授权动作', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'restart_service' },
+  remote_action: { label: '探针插件 / 预授权动作', group: '部署', color: 'var(--kf-node-deploy)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: 'restart_service' },
   approval: { label: '人工审批', group: '门禁', color: 'var(--kf-node-gate)', bg: 'transparent', border: 'var(--kf-border)', defaultCmd: '等待负责人放行' },
 }
 
@@ -142,7 +142,7 @@ const repoReadOnly = ref(true)
 const inspectorTab = ref<'global' | 'job' | 'step'>('step')
 const selectedJobId = ref<string>('')
 const selectedStepId = ref<string>('')
-const lastFocusedField = ref<'cmd' | 'if' | 'upload_local' | 'upload_remote'>('cmd')
+const lastFocusedField = ref<'cmd' | 'if' | 'upload_local' | 'upload_remote' | string>('cmd')
 
 const inspectorContextLabel = computed(() => {
   if (inspectorTab.value === 'global') return '工作流全局'
@@ -1111,7 +1111,11 @@ function stepSummary(s: FlowStepModel): string {
   if (s.kind === 'health_check') return s.base_url || s.services || '（未配置探活目标）'
   if (s.kind === 'run_tests') return s.base_url || '（未配置测试目标）'
   if (s.kind === 'ai_api_test') return s.openapi || s.base_url || '（未配置 OpenAPI）'
-  if (s.kind === 'remote_action') return s.action_id || '（未配置 action_id）'
+  if (s.kind === 'remote_action') {
+    if (!s.action_id) return '（未配置动作）'
+    const pk = Object.keys(s.plugin_params || {})
+    return pk.length ? `${s.action_id} (${pk.length} 参数)` : s.action_id
+  }
   if (s.kind === 'ui_test') return s.script || '（未配置脚本）'
   if (s.kind === 'approval') return s.approvers?.length ? `审批人：${s.approvers.join(', ')}` : '任意管理员审批'
   if (s.kind === 'upload') return s.local ? `${s.local} → ${s.remote_dir || '默认目录'}` : '（未配置上传路径）'
@@ -1146,6 +1150,14 @@ function insertVarToken(token: string) {
     message.success(`已插入到条件表达式：${token}`)
     return
   }
+  if (lastFocusedField.value.startsWith('plugin_param:')) {
+    const pk = lastFocusedField.value.slice('plugin_param:'.length)
+    if (!s.plugin_params) s.plugin_params = {}
+    const cur = String(s.plugin_params[pk] ?? '')
+    s.plugin_params[pk] = cur ? `${cur}${token}` : token
+    message.success(`已插入到参数 ${pk}：${token}`)
+    return
+  }
   const field: keyof FlowStepModel =
     s.kind === 'shell' || s.kind === 'deploy' ? 'cmd'
       : s.kind === 'health_check' || s.kind === 'run_tests' || s.kind === 'ai_api_test' ? 'base_url'
@@ -1171,8 +1183,33 @@ function serializeJobSteps(list: FlowStepModel[]) {
 const tcFromForm = () => Object.fromEntries(
   Object.entries({ jdk: form.jdk, maven: form.maven, node: form.node, rust: form.rust, go: form.go, ...(form.customTc || {}) }).filter(([, v]) => v)
 )
+function cleanJobTc(tc?: Record<string, any>) {
+  if (!tc || typeof tc !== 'object') return {}
+  return Object.fromEntries(Object.entries(tc).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== ''))
+}
+function getJobTc(key: string): string | null {
+  const v = selectedJob.value?.toolchain?.[key]
+  return v !== undefined && v !== null && String(v).trim() !== '' ? String(v) : null
+}
+function setJobTc(key: string, val: string | null) {
+  if (!selectedJob.value) return
+  const next = { ...(selectedJob.value.toolchain || {}) }
+  if (val && val.trim()) next[key] = val.trim()
+  else delete next[key]
+  selectedJob.value.toolchain = next
+}
 function tcOpts(tool: string, base: string[]) {
-  return [...new Set([...base, ...(detectedByTool.value[tool] || [])])].map(v => ({ label: v, value: v }))
+  const fromAgent: string[] = []
+  if (selectedJob.value?.target === 'agent') {
+    for (const a of matchedAgentsForSelectedJob.value) {
+      for (const t of (a.capabilities?.toolchains || [])) {
+        if (t.version && t.version !== '?' && (t.tool === tool || (tool === 'java' && t.tool === 'jdk'))) {
+          fromAgent.push(String(t.version))
+        }
+      }
+    }
+  }
+  return [...new Set([...base, ...(detectedByTool.value[tool] || []), ...fromAgent])].map(v => ({ label: v, value: v }))
 }
 function tcPlaceholder(probeKey: string) {
   return localProbe.value[probeKey] ? `本机 ${localProbe.value[probeKey]}` : '留空不校验'
@@ -1269,7 +1306,7 @@ async function refreshYaml(forceGenerate = false) {
         target: j.target || form.target || 'local',
         target_server: j.target_server || '',
         needs: j.needs || [],
-        toolchain: j.toolchain || tcFromForm(),
+        toolchain: { ...tcFromForm(), ...cleanJobTc(j.toolchain) },
         env: j.env || envObjFromForm(),
         artifacts: j.artifacts || form.artifacts,
         steps: serializeJobSteps(j.steps),
@@ -1494,7 +1531,7 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
         target: j.target || form.target || 'local',
         target_server: (j.target_server || '').trim(),
         needs: j.needs || [],
-        toolchain: j.toolchain || tcFromForm(),
+        toolchain: { ...tcFromForm(), ...cleanJobTc(j.toolchain) },
         env: j.env || envObjFromForm(),
         artifacts: j.artifacts || form.artifacts,
         steps: serializeJobSteps(j.steps),
@@ -1528,18 +1565,130 @@ async function saveAndOpenRun() {
 }
 
 // 列表与选项
+const agents = ref<any[]>([])
+const agentPluginJson = ref('')
 async function loadLists() {
-  const [p, pr, c, m, sv, ct] = await Promise.all([
+  const [p, pr, c, m, sv, ct, ag] = await Promise.all([
     api.get('/pipelines'), api.get('/projects'), api.get('/credentials'),
     api.get('/members'), api.get('/servers'), api.get('/toolchain-types'),
+    api.get('/agents').catch(() => []),
   ])
   pipelines.value = p || []; projects.value = pr || []; creds.value = c || []
   members.value = m || []; servers.value = sv || []; customTypes.value = ct || []
+  agents.value = ag || []
 }
 
 function roleLabel(r: string) { return r === 'admin' ? '管理员' : r === 'member' ? '成员' : r === 'viewer' ? '只读' : r }
 const memberOptions = computed(() => members.value.filter((m: any) => m.role !== 'viewer').map((m: any) => ({ label: `${m.username}（${roleLabel(m.role)}）`, value: m.username })))
 const sshServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh').map((s: any) => ({ label: `${s.name}（${s.host}:${s.port}）`, value: s.id })))
+const agentOptions = computed(() => agents.value.map((a: any) => ({
+  label: `${a.name}（${a.online ? '在线' : a.status === 'disabled' ? '已禁用' : '离线'} · ${a.os || '?'}/${a.arch || '?'} · ${a.security_mode === 'plugin_only' ? '仅插件' : '完整'}）`,
+  value: a.id,
+})))
+const allAgentLabels = computed(() => {
+  const set = new Set<string>()
+  for (const a of agents.value) {
+    for (const l of (a.labels || [])) set.add(String(l))
+    if (a.os) set.add(String(a.os))
+  }
+  return Array.from(set)
+})
+const agentSelectMode = computed<'id' | 'label'>(() => (selectedJob.value?.target_server || '').startsWith('label:') ? 'label' : 'id')
+function setAgentSelectMode(mode: 'id' | 'label') {
+  if (!selectedJob.value) return
+  if (mode === 'label') {
+    if (!selectedJob.value.target_server.startsWith('label:')) {
+      selectedJob.value.target_server = allAgentLabels.value.length ? `label:${allAgentLabels.value[0]}` : 'label:'
+    }
+  } else if (selectedJob.value.target_server.startsWith('label:')) {
+    selectedJob.value.target_server = agents.value[0]?.id || ''
+  }
+}
+const agentLabelText = computed({
+  get: () => (selectedJob.value?.target_server || '').startsWith('label:') ? selectedJob.value!.target_server.slice(6) : '',
+  set: (v: string) => { if (selectedJob.value) selectedJob.value.target_server = `label:${v.replace(/，/g, ',')}` },
+})
+function appendAgentLabel(lb: string) {
+  if (!selectedJob.value) return
+  const cur = agentLabelText.value.split(',').map(s => s.trim()).filter(Boolean)
+  if (!cur.includes(lb)) cur.push(lb)
+  agentLabelText.value = cur.join(',')
+}
+const matchedAgentsForSelectedJob = computed(() => {
+  const j = selectedJob.value
+  if (!j || j.target !== 'agent') return []
+  const sel = (j.target_server || '').trim()
+  if (!sel) return []
+  if (sel.startsWith('label:')) {
+    const wanted = sel.slice(6).split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+    if (!wanted.length) return []
+    return agents.value.filter(a => {
+      const have = new Set([...(a.labels || []).map((x: string) => x.toLowerCase()), String(a.os || '').toLowerCase(), String(a.arch || '').toLowerCase()])
+      return wanted.every(w => have.has(w))
+    })
+  }
+  return agents.value.filter(a => a.id === sel || a.name === sel)
+})
+const selectedAgentIsPluginOnly = computed(() => {
+  const matched = matchedAgentsForSelectedJob.value
+  if (!matched.length) return false
+  return matched.every(a => a.security_mode === 'plugin_only')
+})
+const jobHasShellStep = computed(() => (selectedJob.value?.steps || []).some(s => s.kind === 'shell' || s.kind === 'deploy'))
+const availableAgentActions = computed(() => {
+  const out: Array<{ label: string; value: string; params: any[]; plugin: string; action: any }> = []
+  const seen = new Set<string>()
+  for (const a of matchedAgentsForSelectedJob.value) {
+    for (const p of (a.capabilities?.plugins || [])) {
+      for (const act of (p.actions || [])) {
+        const val = `${p.name}:${act.id}`
+        if (seen.has(val)) continue
+        seen.add(val)
+        out.push({ label: `${p.name}:${act.id}（${act.label || act.id}）`, value: val, params: act.params || [], plugin: p.name, action: act })
+      }
+    }
+  }
+  return out
+})
+const selectedPluginActionMeta = computed(() => {
+  const aid = selectedStep.value?.action_id || ''
+  return availableAgentActions.value.find(x => x.value === aid) || null
+})
+function onSelectPluginAction(val: string) {
+  if (!selectedStep.value) return
+  selectedStep.value.action_id = val
+  const meta = availableAgentActions.value.find(x => x.value === val)
+  if (meta) {
+    const pp = { ...(selectedStep.value.plugin_params || {}) }
+    for (const p of (meta.params || [])) {
+      if (!(p.key in pp) && p.default !== undefined && p.default !== null) pp[p.key] = p.default
+    }
+    selectedStep.value.plugin_params = pp
+  }
+}
+function ensurePluginParam(key: string) {
+  if (!selectedStep.value) return
+  if (!selectedStep.value.plugin_params) selectedStep.value.plugin_params = {}
+  return selectedStep.value.plugin_params[key]
+}
+function setPluginParam(key: string, val: any) {
+  if (!selectedStep.value) return
+  if (!selectedStep.value.plugin_params) selectedStep.value.plugin_params = {}
+  selectedStep.value.plugin_params[key] = val
+}
+watch(() => selectedStep.value?.id, () => {
+  const pp = selectedStep.value?.plugin_params
+  agentPluginJson.value = pp && Object.keys(pp).length ? JSON.stringify(pp, null, 2) : ''
+})
+function applyPluginJson() {
+  if (!selectedStep.value) return
+  const txt = agentPluginJson.value.trim()
+  if (!txt) { selectedStep.value.plugin_params = {}; return }
+  try {
+    const obj = JSON.parse(txt)
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) selectedStep.value.plugin_params = obj
+  } catch { /* ignore until valid */ }
+}
 const uploadServerOptions = computed(() => servers.value.filter((s: any) => s.protocol === 'sftp' || s.protocol === 'ftp').map((s: any) => ({ label: `${s.name}（${s.protocol.toUpperCase()} ${s.host}:${s.port}）`, value: s.id })))
 const credOptions = computed(() => creds.value.map((c: any) => ({ label: `${c.name}（${c.kind || 'secret'}）`, value: c.id || c.name })))
 const projectName = computed(() => projects.value.find((p: any) => p.id === form.project_id)?.name || '未指定')
@@ -2162,6 +2311,25 @@ onBeforeUnmount(() => {
                       @focus="lastFocusedField = 'cmd'"
                     />
                   </n-form-item>
+                  <n-form-item v-if="(selectedStep.kind === 'shell' || selectedStep.kind === 'deploy') && selectedJob.target === 'agent'" label="Shell 解释器">
+                    <n-select
+                      v-model:value="selectedStep.shell"
+                      :disabled="isReadOnly"
+                      clearable
+                      size="small"
+                      placeholder="自动（Windows 默认 PowerShell，Linux/macOS 默认 Bash）"
+                      :options="[
+                        { label: '自动 (auto)', value: '' },
+                        { label: 'Bash', value: 'bash' },
+                        { label: 'PowerShell', value: 'powershell' },
+                        { label: 'PowerShell 7 (pwsh)', value: 'pwsh' },
+                        { label: 'CMD（仅 Windows）', value: 'cmd' },
+                      ]"
+                    />
+                  </n-form-item>
+                  <n-alert v-if="(selectedStep.kind === 'shell' || selectedStep.kind === 'deploy') && selectedJob.target === 'agent' && selectedAgentIsPluginOnly" type="warning" size="small" style="margin-bottom:10px">
+                    目标探针处于「仅插件白名单」模式，禁止执行 Shell/部署脚本，请改用「探针插件 / 预授权动作」节点。
+                  </n-alert>
                   <n-form-item v-if="selectedStep.kind === 'health_check'" label="健康检查 URL">
                     <n-input v-model:value="selectedStep.base_url" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
                   </n-form-item>
@@ -2179,9 +2347,32 @@ onBeforeUnmount(() => {
                       <n-input v-model:value="selectedStep.base_url" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
                     </n-form-item>
                   </template>
-                  <n-form-item v-if="selectedStep.kind === 'remote_action'" label="预授权 action_id">
-                    <n-input v-model:value="selectedStep.action_id" :disabled="isReadOnly" size="small" />
-                  </n-form-item>
+                  <template v-if="selectedStep.kind === 'remote_action'">
+                    <n-form-item label="探针插件动作 / action_id">
+                      <n-select
+                        v-if="selectedJob.target === 'agent' && availableAgentActions.length"
+                        :value="selectedStep.action_id"
+                        :disabled="isReadOnly"
+                        size="small"
+                        filterable
+                        tag
+                        :options="availableAgentActions"
+                        placeholder="选择探针插件动作或手动输入"
+                        @update:value="onSelectPluginAction"
+                      />
+                      <n-input v-else v-model:value="selectedStep.action_id" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="如：demo-deploy:deploy" />
+                    </n-form-item>
+                    <template v-if="selectedPluginActionMeta && selectedPluginActionMeta.params.length">
+                      <n-form-item v-for="p in selectedPluginActionMeta.params" :key="p.key" :label="`${p.label || p.key}${p.required ? ' *' : ''}`">
+                        <n-switch v-if="p.type === 'boolean'" :value="!!ensurePluginParam(p.key)" :disabled="isReadOnly" @update:value="(v: boolean) => setPluginParam(p.key, v)" />
+                        <n-input-number v-else-if="p.type === 'number'" :value="ensurePluginParam(p.key) !== undefined ? Number(ensurePluginParam(p.key)) : null" :disabled="isReadOnly" size="small" style="width:100%" @update:value="(v: number | null) => setPluginParam(p.key, v)" />
+                        <n-input v-else :value="String(ensurePluginParam(p.key) ?? '')" :disabled="isReadOnly" size="small" class="kf-mono" :placeholder="p.description || p.key" @focus="lastFocusedField = 'plugin_param:' + p.key" @update:value="(v: string) => setPluginParam(p.key, v)" />
+                      </n-form-item>
+                    </template>
+                    <n-form-item v-else-if="selectedJob.target === 'agent'" label="插件参数 JSON（可选）">
+                      <n-input v-model:value="agentPluginJson" :disabled="isReadOnly" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" class="kf-mono" size="small" placeholder='{"target": "api"}' @blur="applyPluginJson" />
+                    </n-form-item>
+                  </template>
                   <n-form-item v-if="selectedStep.kind === 'ui_test'" label="Playwright 脚本">
                     <n-input v-model:value="selectedStep.script" :disabled="isReadOnly" size="small" @focus="lastFocusedField = 'cmd'" />
                   </n-form-item>
@@ -2217,7 +2408,7 @@ onBeforeUnmount(() => {
                         <span>变量快捷插入</span>
                         <span class="var-count kf-num">{{ inputVarChips.length + envAndSecretChips.length + upstreamVarChips.length }}</span>
                       </span>
-                      <span class="var-target-tip">目标: {{ lastFocusedField === 'if' ? 'if 条件' : lastFocusedField === 'upload_remote' ? '远端目录' : lastFocusedField === 'upload_local' ? '本地文件' : '执行内容' }}</span>
+                      <span class="var-target-tip">目标: {{ lastFocusedField === 'if' ? 'if 条件' : lastFocusedField === 'upload_remote' ? '远端目录' : lastFocusedField === 'upload_local' ? '本地文件' : lastFocusedField.startsWith('plugin_param:') ? '参数 ' + lastFocusedField.slice(13) : '执行内容' }}</span>
                     </button>
                     <div v-if="varTrayOpen" class="var-tray-body">
                       <div class="var-row">
@@ -2317,12 +2508,35 @@ onBeforeUnmount(() => {
                         { label: '本机执行 (local)', value: 'local' },
                         { label: 'Docker 容器隔离 (docker)', value: 'docker' },
                         { label: 'SSH 远程服务器 (ssh)', value: 'ssh' },
+                        { label: '探针节点 (agent)', value: 'agent' },
                       ]"
                     />
                   </n-form-item>
                   <n-form-item v-if="selectedJob.target === 'ssh'" label="目标 SSH 服务器">
                     <n-select v-model:value="selectedJob.target_server" :disabled="isReadOnly" size="small" filterable :options="sshServerOptions" placeholder="选择 SSH 服务器" />
                   </n-form-item>
+                  <template v-if="selectedJob.target === 'agent'">
+                    <n-form-item label="探针调度方式">
+                      <n-radio-group :value="agentSelectMode" :disabled="isReadOnly" size="small" @update:value="setAgentSelectMode">
+                        <n-radio-button value="id">指定探针</n-radio-button>
+                        <n-radio-button value="label">按标签调度</n-radio-button>
+                      </n-radio-group>
+                    </n-form-item>
+                    <n-form-item v-if="agentSelectMode === 'id'" label="目标探针">
+                      <n-select v-model:value="selectedJob.target_server" :disabled="isReadOnly" size="small" filterable :options="agentOptions" placeholder="选择探针节点（到「服务器与探针」接入）" />
+                    </n-form-item>
+                    <n-form-item v-else label="匹配标签（逗号分隔）">
+                      <div style="width:100%">
+                        <n-input v-model:value="agentLabelText" :disabled="isReadOnly" size="small" class="kf-mono" placeholder="如：windows, vs2022" />
+                        <div v-if="allAgentLabels.length" class="kf-flex" style="flex-wrap:wrap;gap:4px;margin-top:6px">
+                          <button v-for="lb in allAgentLabels" :key="lb" type="button" class="var-chip" :disabled="isReadOnly" @click="appendAgentLabel(lb)">+ {{ lb }}</button>
+                        </div>
+                      </div>
+                    </n-form-item>
+                    <n-alert v-if="selectedAgentIsPluginOnly && jobHasShellStep" type="warning" size="small" style="margin-bottom:10px">
+                      该探针处于「仅插件白名单」模式，禁止执行 Shell/部署脚本步骤，请改用「探针插件 / 预授权动作」节点。
+                    </n-alert>
+                  </template>
                   <n-form-item label="拉取代码（needCode）">
                     <n-checkbox
                       :checked="selectedJob.checkout === true"
@@ -2336,6 +2550,19 @@ onBeforeUnmount(() => {
                       {{ selectedJob.checkout === undefined ? '自动：按步骤类型判断' : selectedJob.checkout ? '总是拉取' : '不拉取代码' }}
                     </span>
                   </n-form-item>
+
+                  <div class="sec-title">工具链版本 <span class="kf-muted">留空继承工作流全局</span></div>
+                  <div class="tc-grid" style="margin-bottom:12px">
+                    <div class="tc-item"><label>JDK</label><n-select :value="getJobTc('jdk')" :disabled="isReadOnly" size="small" clearable filterable tag :placeholder="form.jdk ? `继承 ${form.jdk}` : '默认'" :options="tcOpts('java', ['8', '11', '17', '21'])" @update:value="(v: string | null) => setJobTc('jdk', v)" /></div>
+                    <div class="tc-item"><label>Maven</label><n-select :value="getJobTc('maven')" :disabled="isReadOnly" size="small" clearable filterable tag :placeholder="form.maven ? `继承 ${form.maven}` : '默认'" :options="tcOpts('maven', ['3.9', '3.8'])" @update:value="(v: string | null) => setJobTc('maven', v)" /></div>
+                    <div class="tc-item"><label>Node.js</label><n-select :value="getJobTc('node')" :disabled="isReadOnly" size="small" clearable filterable tag :placeholder="form.node ? `继承 ${form.node}` : '默认'" :options="tcOpts('node', ['20', '22', '24', '26'])" @update:value="(v: string | null) => setJobTc('node', v)" /></div>
+                    <div class="tc-item"><label>Rust</label><n-select :value="getJobTc('rust')" :disabled="isReadOnly" size="small" clearable filterable tag :placeholder="form.rust ? `继承 ${form.rust}` : '默认'" :options="tcOpts('rust', ['stable', '1.85'])" @update:value="(v: string | null) => setJobTc('rust', v)" /></div>
+                    <div class="tc-item"><label>Go</label><n-select :value="getJobTc('go')" :disabled="isReadOnly" size="small" clearable filterable tag :placeholder="form.go ? `继承 ${form.go}` : '默认'" :options="tcOpts('go', ['1.24', '1.23', '1.22'])" @update:value="(v: string | null) => setJobTc('go', v)" /></div>
+                    <div v-for="ct in customTypes" :key="ct.id" class="tc-item">
+                      <label>{{ ct.label }}</label>
+                      <n-select :value="getJobTc(ct.key)" :disabled="isReadOnly" size="small" clearable filterable tag :placeholder="form.customTc[ct.key] ? `继承 ${form.customTc[ct.key]}` : `${ct.key} 版本`" :options="tcOpts(ct.key, [])" @update:value="(v: string | null) => setJobTc(ct.key, v)" />
+                    </div>
+                  </div>
 
                   <div class="sec-title">上游依赖（needs · 自动触发分列与 SVG 连线）</div>
                   <div v-if="jobs.length > 1" class="needs-list">

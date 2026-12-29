@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
-import { ChevronRight, ChevronDown, RefreshCw, Search, ExternalLink } from 'lucide-vue-next'
+import { ChevronRight, ChevronDown, RefreshCw, Search, ExternalLink, Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-vue-next'
 import KfTable from '@/components/KfTable.vue'
 import { api, errMsg, tokenQuery } from '@/api'
 import { toLocal, timeAgo } from '@/time'
@@ -14,10 +14,15 @@ const message = useMessage()
 const builds = ref<any[]>([])
 const filterStatus = ref<string | null>(null)
 const showDrawer = ref(false)
+const drawerTab = ref<'status' | 'logs'>('status')
 const detail = ref<any>(null)
-const logs = ref<any[]>([])
+const logs = ref<LogLine[]>([])
 const artifacts = ref<any[]>([])
 const selectedId = ref('')
+const sseConnected = ref(false)
+const logSearch = ref('')
+const expandedLogKeys = ref<Record<string, boolean>>({})
+const focusedLogKey = ref('')
 const showDep = ref(false)
 const envList = ref<any[]>([])
 const depEnvId = ref<string | null>(null)
@@ -40,6 +45,24 @@ watch([searchKw, filterProject, filterBranch, filterStatus, pageSize, groupByRun
 
 let timer: number | undefined
 let es: EventSource | null = null
+
+interface LogLine {
+  seq: number
+  ts: string
+  stream: string
+  line: string
+  step_name?: string
+}
+interface LogTimelineNode {
+  key: string
+  title: string
+  kind: string
+  status: string
+  duration_ms: number
+  startTs: string
+  totalLines: number
+  lines: LogLine[]
+}
 
 const statusType: Record<string, 'success' | 'error' | 'info' | 'primary' | 'warning'> = {
   queued: 'info', running: 'primary', succeeded: 'success', failed: 'error', canceled: 'warning',
@@ -193,6 +216,166 @@ function approverText(s: any): string {
 const canApproveAny = computed(() => pendingApprovalSteps.value.some(s => canApproveStep(s)))
 const stepChips = computed(() => stepRows.value.filter(s => s.status !== 'skipped'))
 
+const logTimelineNodes = computed<LogTimelineNode[]>(() => {
+  const steps = stepRows.value
+  const allLogs = logs.value
+  const q = logSearch.value.trim().toLowerCase()
+  const filterLines = (raw: LogLine[]) => q ? raw.filter(l => String(l.line || '').toLowerCase().includes(q)) : raw
+  const firstTime = (raw: LogLine[]) => raw.length ? toLocal(raw[0].ts).slice(11) : ''
+
+  const stepNameSet = new Set(steps.map(s => s.name).filter(Boolean))
+  const hasExplicitStepNames = allLogs.some(l => l.step_name && stepNameSet.has(l.step_name))
+  const preLogs: LogLine[] = []
+  const postLogs: LogLine[] = []
+  const stepBuckets = new Map<string, LogLine[]>()
+  for (const s of steps) {
+    if (s.name) stepBuckets.set(s.name, [])
+  }
+
+  if (steps.length > 0) {
+    if (hasExplicitStepNames) {
+      let seenStep = false
+      for (const item of allLogs) {
+        if (item.step_name && stepBuckets.has(item.step_name)) {
+          seenStep = true
+          stepBuckets.get(item.step_name)!.push(item)
+        } else if (!item.step_name) {
+          const m = String(item.line || '').match(/^\[([^\]]+)\]\s/)
+          if (m && stepBuckets.has(m[1])) {
+            seenStep = true
+            stepBuckets.get(m[1])!.push(item)
+          } else if (!seenStep) {
+            preLogs.push(item)
+          } else {
+            postLogs.push(item)
+          }
+        } else {
+          ;(seenStep ? postLogs : preLogs).push(item)
+        }
+      }
+    } else {
+      let currentStep = ''
+      for (const item of allLogs) {
+        const line = String(item.line || '')
+        const matched = steps.find(s => s.name && line.includes(s.name))
+        if (matched) currentStep = matched.name
+        if (currentStep && stepBuckets.has(currentStep)) {
+          stepBuckets.get(currentStep)!.push(item)
+        } else {
+          preLogs.push(item)
+        }
+      }
+    }
+  } else {
+    preLogs.push(...allLogs)
+  }
+
+  const nodes: LogTimelineNode[] = []
+  if (preLogs.length > 0 || (steps.length === 0 && allLogs.length > 0)) {
+    const anyStepStarted = steps.some(s => s.status && s.status !== 'pending')
+    const initStatus = anyStepStarted
+      ? 'succeeded'
+      : detail.value?.status === 'failed'
+        ? 'failed'
+        : detail.value?.status === 'canceled'
+          ? 'canceled'
+          : detail.value?.status === 'succeeded'
+            ? 'succeeded'
+            : 'running'
+    nodes.push({
+      key: '__init__',
+      title: steps.length ? '初始化与准备' : '构建日志',
+      kind: 'init',
+      status: initStatus,
+      duration_ms: 0,
+      startTs: firstTime(preLogs),
+      totalLines: preLogs.length,
+      lines: filterLines(preLogs)
+    })
+  }
+
+  steps.forEach((s, idx) => {
+    const raw = (s.name && stepBuckets.get(s.name)) || []
+    nodes.push({
+      key: 'step:' + (s.index ?? idx),
+      title: s.name || `步骤 ${idx + 1}`,
+      kind: s.kind || 'step',
+      status: s.kind === 'approval' && detail.value?.status === 'waiting_approval' ? 'waiting_approval' : (s.status || 'pending'),
+      duration_ms: Number(s.duration_ms || 0),
+      startTs: firstTime(raw),
+      totalLines: raw.length,
+      lines: filterLines(raw)
+    })
+  })
+
+  if (postLogs.length > 0) {
+    const postStatus = detail.value?.status === 'failed'
+      ? 'failed'
+      : detail.value?.status === 'canceled'
+        ? 'canceled'
+        : activeStatuses.includes(detail.value?.status)
+          ? 'running'
+          : 'succeeded'
+    nodes.push({
+      key: '__post__',
+      title: '产物归档与收尾',
+      kind: 'finish',
+      status: postStatus,
+      duration_ms: 0,
+      startTs: firstTime(postLogs),
+      totalLines: postLogs.length,
+      lines: filterLines(postLogs)
+    })
+  }
+
+  return nodes
+})
+
+function kindLabel(kind: string) {
+  if (kind === 'init') return '准备'
+  if (kind === 'finish') return '收尾'
+  return kind
+}
+function fmtStepMs(ms: number) {
+  if (!ms) return ''
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`
+}
+function isLogNodeOpen(node: LogTimelineNode, idx: number) {
+  if (logSearch.value.trim()) return node.lines.length > 0
+  if (node.key in expandedLogKeys.value) return expandedLogKeys.value[node.key]
+  return idx === 0
+}
+function toggleLogNode(node: LogTimelineNode, idx: number) {
+  expandedLogKeys.value[node.key] = !isLogNodeOpen(node, idx)
+}
+function expandAllLogNodes(open: boolean) {
+  const next: Record<string, boolean> = {}
+  for (const n of logTimelineNodes.value) next[n.key] = open
+  expandedLogKeys.value = next
+}
+function jumpToStepLog(stepIndex: number) {
+  const key = 'step:' + stepIndex
+  drawerTab.value = 'logs'
+  focusedLogKey.value = key
+  const next: Record<string, boolean> = {}
+  for (const n of logTimelineNodes.value) next[n.key] = n.key === key
+  next[key] = true
+  expandedLogKeys.value = next
+  nextTick(() => {
+    document.getElementById('tl-node-' + key)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  })
+}
+async function copyAllLogs() {
+  if (!logs.value.length) return message.warning('暂无可复制的日志')
+  try {
+    const text = logs.value.map(l => `${toLocal(l.ts)} ${l.line}`).join('\n')
+    await navigator.clipboard.writeText(text)
+    message.success('已复制全部日志')
+  } catch {
+    message.error('复制失败，请手动选择日志')
+  }
+}
+
 async function decideStep(stepIndex: number, approve: boolean) {
   if (!detail.value) return
   try {
@@ -209,10 +392,14 @@ async function loadDetail(id: string) {
   const r = await api.get(`/builds/${id}`)
   detail.value = r.build; logs.value = r.logs; artifacts.value = r.artifacts.map((a: any) => ({ ...a, shortSha: a.sha256.slice(0, 12) + '…' }))
 }
-function closeStream() { if (es) { es.close(); es = null } }
+function closeStream() {
+  if (es) { es.close(); es = null }
+  sseConnected.value = false
+}
 function openStream(id: string) {
   closeStream()
   es = new EventSource(`/api/builds/${id}/logs/stream?token=${tokenQuery()}`)
+  sseConnected.value = true
   es.onmessage = (ev) => {
     try {
       const item = JSON.parse(ev.data)
@@ -224,8 +411,12 @@ function openStream(id: string) {
     } catch { /* ignore */ }
   }
 }
-function openBuild(row: any) {
+function openBuild(row: any, initialTab: 'status' | 'logs' = 'status') {
   selectedId.value = row.id
+  drawerTab.value = initialTab
+  logSearch.value = ''
+  expandedLogKeys.value = {}
+  focusedLogKey.value = ''
   detail.value = null; logs.value = []; artifacts.value = []
   showDrawer.value = true
   liveCount.value = 0
@@ -356,10 +547,10 @@ async function doDeploy() {
                   <td class="kf-num kf-muted">{{ jb.duration }}</td>
                   <td class="kf-muted">{{ jb.trigger_by }}</td>
                   <td class="kf-num kf-muted" :title="timeAgo(jb.started_at)">{{ toLocal(jb.started_at) }}</td>
-                  <td style="text-align:right"><n-button size="tiny" text type="primary" @click.stop="openBuild(jb)">日志</n-button></td>
+                  <td style="text-align:right"><n-button size="tiny" text type="primary" @click.stop="openBuild(jb, 'logs')">日志</n-button></td>
                 </tr>
               </template>
-              <tr v-else-if="!entry.isGroup" class="bt-row" @click="openBuild(entry.build)">
+              <tr v-else-if="!entry.isGroup" class="bt-row" @click="openBuild(entry.build, 'status')">
                 <td class="kf-mono">{{ entry.build.shortId }}</td>
                 <td>{{ entry.build.project_name }}</td>
                 <td :class="{ 'kf-muted': entry.build.pipeline_name === '已删除的流水线' }">{{ entry.build.displayName }}</td>
@@ -368,7 +559,7 @@ async function doDeploy() {
                 <td class="kf-num kf-muted">{{ entry.build.duration }}</td>
                 <td class="kf-muted">{{ entry.build.trigger_by }}</td>
                 <td class="kf-num kf-muted" :title="timeAgo(entry.build.started_at)">{{ toLocal(entry.build.started_at) }}</td>
-                <td style="text-align:right"><n-button size="tiny" text type="primary" @click.stop="openBuild(entry.build)">详情</n-button></td>
+                <td style="text-align:right"><n-button size="tiny" text type="primary" @click.stop="openBuild(entry.build, 'status')">详情</n-button></td>
               </tr>
             </template>
             <tr v-if="!pagedEntries.length">
@@ -407,40 +598,127 @@ async function doDeploy() {
             <div style="font-size:12px;color:var(--kf-warn-ink);margin-top:6px">{{ canApproveAny ? '审批通过后工作流将继续执行后续节点；审批人为节点指定成员或团队管理员。' : '当前账号不在该节点的审批人名单内，仅可查看进度。' }}</div>
           </n-alert>
 
-          <n-card size="small" title="工作流执行状态" style="margin-bottom:14px">
-            <div class="status-flow" v-if="stepChips.length">
-              <template v-for="(c, i) in stepChips" :key="i">
-                <span class="sf-chip" :class="'sf-' + c.status" :title="`${c.name} · ${statusText[c.status] || c.status}`">{{ c.name }}</span>
-                <span v-if="i < stepChips.length - 1" class="sf-arrow">→</span>
-              </template>
-            </div>
-            <div v-for="(s, i) in stepRows" :key="i" class="step-row">
-              <span class="kf-muted kf-num" style="width:22px">{{ i + 1 }}.</span>
-              <b style="width:210px">{{ s.name }}</b>
-              <n-tag size="tiny" :bordered="false">{{ s.kind }}</n-tag>
-              <n-tag size="small" :bordered="false" :type="statusType[s.status] || 'info'">{{ s.kind === 'approval' && detail.status === 'waiting_approval' ? '待审批' : (statusText[s.status] || s.status) }}</n-tag>
-              <span v-if="s.kind === 'approval'" class="kf-muted" style="font-size:11px;margin-left:6px">审批人：{{ approverText(s) }}</span>
-              <span v-if="s.meta?.if_expr" class="kf-muted kf-mono" style="font-size:11px;color:var(--kf-purple-ink)">if: {{ s.meta.if_expr }}</span>
-              <span v-if="s.meta?.retries" class="kf-muted" style="font-size:11px">重试×{{ s.meta.retries }}</span>
-              <span class="kf-muted kf-num" style="margin-left:auto">{{ (s.duration_ms / 1000).toFixed(1) }}s</span>
-            </div>
-          </n-card>
+          <n-tabs v-model:value="drawerTab" type="line" size="small" class="drawer-tabs">
+            <n-tab-pane name="status" tab="执行状态">
+              <n-card size="small" title="工作流执行状态" style="margin-bottom:14px">
+                <div class="status-flow" v-if="stepChips.length">
+                  <template v-for="(c, i) in stepChips" :key="c.index ?? i">
+                    <span
+                      class="sf-chip clickable"
+                      :class="'sf-' + c.status"
+                      :title="`${c.name} · ${statusText[c.status] || c.status}（点击查看日志）`"
+                      @click="jumpToStepLog(c.index ?? i)"
+                    >{{ c.name }}</span>
+                    <span v-if="i < stepChips.length - 1" class="sf-arrow">→</span>
+                  </template>
+                </div>
+                <div
+                  v-for="(s, i) in stepRows"
+                  :key="s.index ?? i"
+                  class="step-row clickable"
+                  title="点击查看该步骤日志"
+                  @click="jumpToStepLog(s.index ?? i)"
+                >
+                  <span class="kf-muted kf-num" style="width:22px">{{ i + 1 }}.</span>
+                  <b style="width:210px">{{ s.name }}</b>
+                  <n-tag size="tiny" :bordered="false">{{ s.kind }}</n-tag>
+                  <n-tag size="small" :bordered="false" :type="statusType[s.status] || 'info'">{{ s.kind === 'approval' && detail.status === 'waiting_approval' ? '待审批' : (statusText[s.status] || s.status) }}</n-tag>
+                  <span v-if="s.kind === 'approval'" class="kf-muted" style="font-size:11px;margin-left:6px">审批人：{{ approverText(s) }}</span>
+                  <span v-if="s.meta?.if_expr" class="kf-muted kf-mono" style="font-size:11px;color:var(--kf-purple-ink)">if: {{ s.meta.if_expr }}</span>
+                  <span v-if="s.meta?.retries" class="kf-muted" style="font-size:11px">重试×{{ s.meta.retries }}</span>
+                  <span class="kf-muted kf-num" style="margin-left:auto">{{ (s.duration_ms / 1000).toFixed(1) }}s</span>
+                </div>
+              </n-card>
 
-          <n-card size="small" style="margin-bottom:14px">
-            <template #header><div class="kf-flex"><b>实时日志</b><n-tag v-if="es" size="tiny" :bordered="false" type="success">SSE 已连接</n-tag></div></template>
-            <div class="kf-log" style="max-height:420px">
-              <div v-for="l in logs" :key="l.seq" :class="{ err: l.stream === 'stderr' }">{{ toLocal(l.ts) }} {{ l.line }}</div>
-              <div v-if="!logs.length" style="color:#94a3b8">（暂无日志输出）</div>
-            </div>
-          </n-card>
+              <n-card size="small" title="制品">
+                <KfTable :columns="artifactCols" :data="artifacts" empty="未收集到制品（可在流水线配置制品路径，如 target/*.jar）">
+                  <template #cell-dl="{ row }">
+                    <a :href="`/api/artifacts/${row.id}/download?token=${tokenQuery()}`" style="color:var(--kf-primary)">下载</a>
+                  </template>
+                </KfTable>
+              </n-card>
+            </n-tab-pane>
 
-          <n-card size="small" title="制品">
-            <KfTable :columns="artifactCols" :data="artifacts" empty="未收集到制品（可在流水线配置制品路径，如 target/*.jar）">
-              <template #cell-dl="{ row }">
-                <a :href="`/api/artifacts/${row.id}/download?token=${tokenQuery()}`" style="color:var(--kf-primary)">下载</a>
+            <n-tab-pane name="logs">
+              <template #tab>
+                <span class="drawer-tab-label">
+                  执行日志
+                  <n-tag v-if="sseConnected" size="tiny" :bordered="false" type="success">实时</n-tag>
+                  <span v-if="logs.length" class="kf-muted kf-num tab-count">{{ logs.length }}</span>
+                </span>
               </template>
-            </KfTable>
-          </n-card>
+
+              <div class="tl-toolbar">
+                <div class="kf-flex" style="gap:8px">
+                  <n-input v-model:value="logSearch" size="small" clearable placeholder="搜索日志关键字（自动展开命中节点）" style="width:240px">
+                    <template #prefix><Search :size="13" style="color:var(--kf-muted)" /></template>
+                  </n-input>
+                  <n-tag v-if="sseConnected" size="tiny" :bordered="false" type="success">SSE 已连接</n-tag>
+                </div>
+                <div class="kf-flex" style="gap:6px">
+                  <n-button v-if="logTimelineNodes.length" size="small" @click="expandAllLogNodes(true)">
+                    <template #icon><ChevronsUpDown :size="13" /></template>
+                    展开全部
+                  </n-button>
+                  <n-button v-if="logTimelineNodes.length" size="small" @click="expandAllLogNodes(false)">
+                    <template #icon><ChevronsDownUp :size="13" /></template>
+                    折叠全部
+                  </n-button>
+                  <n-button size="small" @click="copyAllLogs">
+                    <template #icon><Copy :size="13" /></template>
+                    复制日志
+                  </n-button>
+                </div>
+              </div>
+
+              <div v-if="logTimelineNodes.length" class="tl-list">
+                <div
+                  v-for="(node, idx) in logTimelineNodes"
+                  :id="'tl-node-' + node.key"
+                  :key="node.key"
+                  class="tl-item"
+                  :class="['st-' + node.status, { open: isLogNodeOpen(node, idx), focused: focusedLogKey === node.key }]"
+                >
+                  <div class="tl-rail">
+                    <span class="tl-dot kf-num">{{ idx + 1 }}</span>
+                    <span v-if="idx < logTimelineNodes.length - 1" class="tl-line" />
+                  </div>
+                  <div class="tl-card">
+                    <div class="tl-head" @click="toggleLogNode(node, idx)">
+                      <div class="tl-head-left">
+                        <ChevronDown v-if="isLogNodeOpen(node, idx)" :size="14" class="tl-chev" />
+                        <ChevronRight v-else :size="14" class="tl-chev" />
+                        <span class="tl-title">{{ node.title }}</span>
+                        <n-tag size="tiny" :bordered="false">{{ kindLabel(node.kind) }}</n-tag>
+                        <n-tag size="tiny" :bordered="false" :type="statusType[node.status] || 'info'">{{ statusText[node.status] || node.status }}</n-tag>
+                      </div>
+                      <div class="tl-head-right kf-num">
+                        <span v-if="node.startTs" class="kf-mono kf-muted">{{ node.startTs }}</span>
+                        <span class="kf-muted">{{ logSearch.trim() ? `${node.lines.length}/${node.totalLines} 行` : `${node.totalLines} 行` }}</span>
+                        <span v-if="fmtStepMs(node.duration_ms)" class="tl-dur">{{ fmtStepMs(node.duration_ms) }}</span>
+                      </div>
+                    </div>
+                    <div v-if="isLogNodeOpen(node, idx)" class="tl-body">
+                      <template v-if="node.lines.length">
+                        <div
+                          v-for="(row, li) in node.lines"
+                          :key="row.seq ?? li"
+                          class="tl-log-row"
+                          :class="{ 'is-err': row.stream === 'stderr', 'is-meta': row.line?.startsWith('[上下文]') || row.line?.startsWith('[执行命令]') }"
+                        >
+                          <span class="tl-ln">{{ li + 1 }}</span>
+                          <span class="tl-ts">{{ toLocal(row.ts) }}</span>
+                          <span class="tl-txt">{{ row.line }}</span>
+                        </div>
+                      </template>
+                      <div v-else class="tl-empty-body">{{ logSearch.trim() ? '（无匹配日志）' : '（暂无日志输出）' }}</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="kf-log tl-empty-box">（暂无日志输出）</div>
+            </n-tab-pane>
+          </n-tabs>
         </template>
       </n-drawer-content>
     </n-drawer>
@@ -487,15 +765,100 @@ async function doDeploy() {
 .bt-empty { text-align: center; padding: 36px 12px; color: var(--kf-muted); }
 .bt-pager { display: flex; justify-content: flex-end; align-items: center; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--kf-border); }
 
-.step-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px dashed var(--kf-border); font-size: 12.5px; }
+.drawer-tabs { margin-top: 2px; }
+.drawer-tab-label { display: inline-flex; align-items: center; gap: 6px; }
+.tab-count { font-size: 11px; }
+
+.step-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 6px; border-bottom: 1px dashed var(--kf-border); font-size: 12.5px; border-radius: 4px; transition: background-color 0.12s ease; }
 .step-row:last-child { border-bottom: none; }
+.step-row.clickable { cursor: pointer; }
+.step-row.clickable:hover { background: var(--kf-surface-soft); }
 
 .status-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--kf-border); }
-.sf-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--kf-border); background: var(--kf-surface-soft); color: var(--kf-ink-2); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sf-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--kf-border); background: var(--kf-surface-soft); color: var(--kf-ink-2); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: filter 0.12s ease, border-color 0.12s ease; }
+.sf-chip.clickable { cursor: pointer; }
+.sf-chip.clickable:hover { border-color: var(--kf-primary); filter: brightness(0.97); }
 .sf-arrow { color: var(--kf-muted); font-size: 11px; }
 .sf-succeeded { background: var(--kf-success-bg); border-color: var(--kf-success-border); color: var(--kf-success-ink); }
 .sf-failed { background: var(--kf-danger-bg); border-color: var(--kf-danger-border); color: var(--kf-danger-ink); }
 .sf-running { background: var(--kf-info-bg); border-color: var(--kf-info-border); color: var(--kf-info-ink); font-weight: 600; }
 .sf-warning, .sf-waiting_approval { background: var(--kf-warn-bg); border-color: var(--kf-warn-border); color: var(--kf-warn-ink); font-weight: 600; }
 .sf-pending { background: var(--kf-surface-soft); border-color: var(--kf-border); color: var(--kf-muted); }
+
+.tl-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.tl-list { display: flex; flex-direction: column; }
+.tl-item { display: flex; gap: 12px; align-items: stretch; }
+.tl-rail { display: flex; flex-direction: column; align-items: center; flex-shrink: 0; width: 22px; }
+.tl-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kf-muted);
+  background: var(--kf-surface);
+  border: 1.5px solid var(--kf-border-strong);
+  margin-top: 9px;
+  flex-shrink: 0;
+}
+.tl-item.st-succeeded .tl-dot { color: #fff; background: #16a34a; border-color: #16a34a; }
+.tl-item.st-failed .tl-dot { color: #fff; background: #ef4444; border-color: #ef4444; }
+.tl-item.st-running .tl-dot { color: var(--kf-primary); background: var(--kf-surface); border-color: var(--kf-primary); box-shadow: 0 0 0 3px var(--kf-primary-soft); }
+.tl-item.st-warning .tl-dot,
+.tl-item.st-waiting_approval .tl-dot { color: #fff; background: #f59e0b; border-color: #f59e0b; }
+.tl-item.st-skipped .tl-dot,
+.tl-item.st-canceled .tl-dot { opacity: 0.6; }
+.tl-line { flex: 1; width: 1.5px; background: var(--kf-border-strong); margin: 4px 0 -9px; min-height: 12px; }
+
+.tl-card {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 10px;
+  border: 1px solid var(--kf-border);
+  border-radius: var(--kf-radius-sm);
+  background: var(--kf-surface);
+  overflow: hidden;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.tl-item.open .tl-card { border-color: var(--kf-border-strong); }
+.tl-item.focused .tl-card { border-color: var(--kf-primary); box-shadow: 0 0 0 2px var(--kf-primary-soft); }
+.tl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  user-select: none;
+  background: var(--kf-surface);
+  transition: background-color 0.12s ease;
+}
+.tl-head:hover { background: var(--kf-surface-soft); }
+.tl-head-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
+.tl-chev { color: var(--kf-muted); flex-shrink: 0; }
+.tl-title { font-size: 13px; font-weight: 600; color: var(--kf-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-head-right { display: flex; align-items: center; gap: 10px; font-size: 11.5px; flex-shrink: 0; }
+.tl-dur { color: var(--kf-ink-2); font-weight: 500; }
+
+.tl-body {
+  background: #0b1120;
+  border-top: 1px solid #1e293b;
+  padding: 8px 10px;
+  max-height: 400px;
+  overflow: auto;
+  font-family: 'JetBrains Mono', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.tl-log-row { display: flex; gap: 10px; color: #cbd5e1; padding: 0 4px; border-radius: 3px; }
+.tl-log-row.is-err { color: #fda4af; background: rgba(225, 29, 72, 0.14); }
+.tl-log-row.is-meta { color: #93c5fd; }
+.tl-ln { width: 28px; text-align: right; color: #475569; user-select: none; flex-shrink: 0; }
+.tl-ts { color: #64748b; user-select: none; flex-shrink: 0; white-space: nowrap; }
+.tl-txt { white-space: pre-wrap; word-break: break-all; }
+.tl-empty-body { color: #94a3b8; padding: 6px 8px; }
+.tl-empty-box { color: #94a3b8; padding: 14px; }
 </style>

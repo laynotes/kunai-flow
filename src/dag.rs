@@ -260,7 +260,7 @@ mod tests {
             next: next.map(|v| v.into_iter().map(String::from).collect()),
             if_expr: None, timeout_secs: None, retries: None, continue_on_error: None, position: None,
             group: None, target: None, cmd: Some("echo".into()), action_id: None, openapi: None, services: None, base_url: None, script: None, image: None, approvers: None,
-            server_id: None, local: None, remote_dir: None,
+            server_id: None, local: None, remote_dir: None, shell: None, plugin_params: None,
         }
     }
 

@@ -9,3 +9,5 @@ secret.key
 data/
 .kunai-flow/
 .idea/
+dist/
+.openidea/

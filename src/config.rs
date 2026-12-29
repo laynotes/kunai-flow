@@ -12,6 +12,7 @@ pub struct Config {
     pub mcp_args: Vec<String>,
     pub max_concurrent_builds: usize,
     pub web_dir: PathBuf,
+    pub public_url: String,
 }
 
 impl Config {
@@ -41,6 +42,7 @@ impl Config {
             mcp_args,
             max_concurrent_builds: std::env::var("KUNAIFLOW_MAX_CONCURRENT_BUILDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4),
             web_dir: std::env::var("KUNAIFLOW_WEB_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("web/dist")),
+            public_url: std::env::var("KUNAIFLOW_PUBLIC_URL").unwrap_or_default().trim().trim_end_matches('/').to_string(),
         }
     }
 }

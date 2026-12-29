@@ -1,3 +1,4 @@
+mod agent;
 mod auth;
 mod config;
 mod crypto;
@@ -27,12 +28,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = crypto::load_or_create_key(&cfg.data_dir);
     let pool = db::init_pool(&cfg.db_url).await?;
     db::seed_admin(&pool).await?;
+    // 服务重启后把遗留 online 探针重置为 offline，等探针自动重连上报
+    let _ = sqlx::query("UPDATE agent SET status = 'offline' WHERE status = 'online'").execute(&pool).await;
     let (log_tx, _) = broadcast::channel(4096);
     let mcp = mcp::McpClient::new(cfg.mcp_bin.clone(), cfg.mcp_args.clone());
     let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let agents = Arc::new(agent::AgentHub::new());
     let state = Arc::new(state::AppState {
         db: pool, key, cfg: cfg.clone(), http, mcp, log_tx,
         cancel: Mutex::new(Default::default()), sem: Semaphore::new(cfg.max_concurrent_builds),
+        agents,
     });
     let sched_state = state.clone();
     tokio::spawn(scheduler::run_scheduler_loop(sched_state));

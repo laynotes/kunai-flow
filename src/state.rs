@@ -13,6 +13,7 @@ pub struct AppState {
     pub log_tx: broadcast::Sender<String>,
     pub cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub sem: Semaphore,
+    pub agents: Arc<crate::agent::AgentHub>,
 }
 
 impl AppState {

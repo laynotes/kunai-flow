@@ -49,6 +49,9 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS toolchain_install (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, tool VARCHAR(16) NOT NULL, path VARCHAR(512) NOT NULL, created_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS toolchain_type (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, key VARCHAR(32) NOT NULL, label VARCHAR(64) NOT NULL, bin VARCHAR(128) NOT NULL, version_args VARCHAR(128) NOT NULL DEFAULT '--version', created_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS workflow_run (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, pipeline_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, branch VARCHAR(128), trigger_by VARCHAR(128) NOT NULL, params_json TEXT NOT NULL, status VARCHAR(24) NOT NULL, job_count BIGINT NOT NULL DEFAULT 0, created_at VARCHAR(32) NOT NULL, started_at VARCHAR(32), finished_at VARCHAR(32), pipeline_name_snap VARCHAR(255) NOT NULL DEFAULT '', project_name_snap VARCHAR(255) NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS agent (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, token_hash VARCHAR(128) NOT NULL, token_hint VARCHAR(32) NOT NULL, status VARCHAR(24) NOT NULL, os VARCHAR(32) NOT NULL DEFAULT '', arch VARCHAR(32) NOT NULL DEFAULT '', hostname VARCHAR(255) NOT NULL DEFAULT '', ip VARCHAR(64) NOT NULL DEFAULT '', agent_version VARCHAR(32) NOT NULL DEFAULT '', labels_json TEXT NOT NULL DEFAULT '[]', security_mode VARCHAR(24) NOT NULL DEFAULT 'full', max_concurrency BIGINT NOT NULL DEFAULT 2, capabilities_json TEXT NOT NULL DEFAULT '{}', last_heartbeat_at VARCHAR(32) NOT NULL DEFAULT '', created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS agent_enroll_token (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, labels_json TEXT NOT NULL DEFAULT '[]', token_hash VARCHAR(128) NOT NULL, expires_at VARCHAR(32) NOT NULL, used_at VARCHAR(32) NOT NULL DEFAULT '', created_at VARCHAR(32) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS agent_task (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, agent_id VARCHAR(36) NOT NULL, build_id VARCHAR(36) NOT NULL, step_name VARCHAR(255) NOT NULL DEFAULT '', kind VARCHAR(32) NOT NULL, status VARCHAR(24) NOT NULL, started_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32) NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '')",
     ];
     for t in tables {
         sqlx::query(t).execute(pool).await?;
@@ -57,6 +60,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_build_tenant ON build (tenant_id, started_at)",
         "CREATE INDEX IF NOT EXISTS idx_build_log ON build_log (build_id, seq)",
         "CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_log (tenant_id, ts)",
+        "CREATE INDEX IF NOT EXISTS idx_agent_tenant ON agent (tenant_id, status)",
     ] {
         let _ = sqlx::query(idx).execute(pool).await;
     }

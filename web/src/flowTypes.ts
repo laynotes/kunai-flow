@@ -20,12 +20,14 @@ export interface FlowStepModel {
   server_id: string
   local: string
   remote_dir: string
+  shell: string
+  plugin_params: Record<string, any>
 }
 
 export const NODE_KINDS: Record<string, { label: string; color: string; bg: string }> = {
   shell: { label: 'Shell 命令', color: '#2563eb', bg: '#eff6ff' },
   deploy: { label: '部署脚本', color: '#7c3aed', bg: '#f5f3ff' },
-  remote_action: { label: '预授权动作', color: '#d97706', bg: '#fffbeb' },
+  remote_action: { label: '探针插件 / 预授权动作', color: '#d97706', bg: '#fffbeb' },
   health_check: { label: '健康检查', color: '#059669', bg: '#ecfdf5' },
   run_tests: { label: 'API 用例测试', color: '#16a34a', bg: '#f0fdf4' },
   ai_api_test: { label: 'AI 接口测试', color: '#0891b2', bg: '#ecfeff' },
@@ -39,7 +41,7 @@ export function uid() { return 'n_' + Math.random().toString(36).slice(2, 9) }
 export function newStep(kind = 'shell'): FlowStepModel {
   const base: FlowStepModel = {
     id: uid(), name: '', kind, next: [], if_expr: '', timeout_secs: null, retries: 0, continue_on_error: false,
-    position: { x: 120, y: 120 }, cmd: '', action_id: '', openapi: '', base_url: '', services: '', script: '', approvers: [], server_id: '', local: '', remote_dir: ''
+    position: { x: 120, y: 120 }, cmd: '', action_id: '', openapi: '', base_url: '', services: '', script: '', approvers: [], server_id: '', local: '', remote_dir: '', shell: '', plugin_params: {}
   }
   switch (kind) {
     case 'shell': base.name = 'Shell 命令'; base.cmd = 'echo hello'; break
@@ -76,7 +78,9 @@ export function fromBackendSteps(raw: any[]): FlowStepModel[] {
     approvers: Array.isArray(s.approvers) ? s.approvers.map(String) : [],
     server_id: s.server_id || '',
     local: s.local || '',
-    remote_dir: s.remote_dir || ''
+    remote_dir: s.remote_dir || '',
+    shell: s.shell || '',
+    plugin_params: s.plugin_params && typeof s.plugin_params === 'object' ? { ...s.plugin_params } : {}
   }))
   // 旧数据无显式 next：处理 legacy group 并行组或线性串联
   if (list.every((s: any) => s.next === undefined || s.next === null)) {
@@ -116,6 +120,8 @@ export function toBackendSteps(steps: FlowStepModel[]) {
     if (s.server_id) o.server_id = s.server_id
     if (s.local) o.local = s.local
     if (s.remote_dir) o.remote_dir = s.remote_dir
+    if (s.shell) o.shell = s.shell
+    if (s.plugin_params && Object.keys(s.plugin_params).length) o.plugin_params = { ...s.plugin_params }
     return o
   })
 }

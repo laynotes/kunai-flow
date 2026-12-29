@@ -68,11 +68,28 @@ pub fn yaml_to_spec(yaml: &str) -> Result<Value, String> {
                 let c = run_cmd.or_else(|| wstr("cmd")).or_else(|| wstr("script"))
                     .ok_or_else(|| format!("第 {} 个 step（{}）缺少 run 命令", idx + 1, kind))?;
                 step.insert("cmd".into(), Value::String(c));
+                if let Some(sh) = o.get("shell").and_then(as_str).or_else(|| wstr("shell")) {
+                    step.insert("shell".into(), Value::String(sh));
+                }
             }
             "remote_action" => {
                 let aid = o.get("action_id").and_then(as_str).or_else(|| wstr("action_id"))
                     .ok_or_else(|| format!("第 {} 个 remote-action 缺少 action_id", idx + 1))?;
                 step.insert("action_id".into(), Value::String(aid));
+                let mut pp = Map::new();
+                if let Some(wo) = with.as_object() {
+                    for (k, v) in wo {
+                        if k != "action_id" && k != "group" {
+                            pp.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Some(explicit) = o.get("plugin_params").or_else(|| o.get("pluginParams")).and_then(|v| v.as_object()) {
+                    for (k, v) in explicit { pp.insert(k.clone(), v.clone()); }
+                }
+                if !pp.is_empty() {
+                    step.insert("plugin_params".into(), Value::Object(pp));
+                }
             }
             "health_check" => {
                 if let Some(u) = o.get("base_url").and_then(as_str).or_else(|| wstr("url")).or_else(|| wstr("base_url")) {
@@ -309,11 +326,39 @@ pub fn yaml_to_workflow_jobs(yaml: &str) -> Result<Vec<WorkflowJob>, String> {
                         format!("{}[{}]", jk, vars.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>().join(","))
                     } else { jk.clone() };
                     expanded_by_base.entry(jk.clone()).or_default().push(key.clone());
+                    let mut target = get_t("target", combo);
+                    let mut server = get_t("server", combo);
+                    if target.is_empty() {
+                        if let Some(ro) = j.get("runs-on") {
+                            match ro {
+                                Value::Array(arr) => {
+                                    let raw_labels: Vec<String> = arr.iter().filter_map(yaml_as_str).map(|s| matrix_sub_str(&s, &vars)).collect();
+                                    let labels: Vec<String> = raw_labels.into_iter().filter(|s| !s.eq_ignore_ascii_case("self-hosted")).collect();
+                                    if !labels.is_empty() {
+                                        target = "agent".into();
+                                        if server.is_empty() { server = format!("label:{}", labels.join(",")); }
+                                    } else {
+                                        target = "agent".into();
+                                    }
+                                }
+                                Value::String(s) => {
+                                    let rs = matrix_sub_str(s, &vars).trim().to_string();
+                                    if matches!(rs.as_str(), "local" | "docker" | "ssh" | "remote" | "agent") {
+                                        target = rs;
+                                    } else if !rs.is_empty() {
+                                        target = "agent".into();
+                                        if server.is_empty() { server = format!("label:{rs}"); }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     out.push(WorkflowJob {
                         key, job_key: jk.clone(), name,
                         steps: steps_sub.as_array().cloned().unwrap_or_default(),
                         toolchain: toolchain.clone(), env: env.clone(), artifacts: artifacts.clone(),
-                        target: get_t("target", combo), server: get_t("server", combo), needs: Vec::new(),
+                        target, server, needs: Vec::new(),
                         checkout: job_checkout,
                     });
                 }
@@ -417,8 +462,19 @@ pub fn spec_to_yaml(spec: &Value) -> Result<String, String> {
             if s.get("continue_on_error").or_else(|| s.get("continueOnError")).and_then(|v| v.as_bool()).unwrap_or(false) { y.insert("continueOnError".into(), json!(true)); }
             let mut with = Map::new();
             match kind {
-                "shell" => { y.insert("run".into(), json!(s.get("cmd").and_then(|v| v.as_str()).unwrap_or(""))); }
-                "deploy" => { y.insert("uses".into(), json!("deploy")); with.insert("cmd".into(), json!(s.get("cmd").and_then(|v| v.as_str()).unwrap_or(""))); }
+                "shell" => {
+                    y.insert("run".into(), json!(s.get("cmd").and_then(|v| v.as_str()).unwrap_or("")));
+                    if let Some(sh) = s.get("shell").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                        y.insert("shell".into(), json!(sh));
+                    }
+                }
+                "deploy" => {
+                    y.insert("uses".into(), json!("deploy"));
+                    with.insert("cmd".into(), json!(s.get("cmd").and_then(|v| v.as_str()).unwrap_or("")));
+                    if let Some(sh) = s.get("shell").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                        y.insert("shell".into(), json!(sh));
+                    }
+                }
                 "health_check" => {
                     y.insert("uses".into(), json!("health-check"));
                     if let Some(u) = s.get("base_url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { with.insert("url".into(), json!(u)); }
@@ -436,6 +492,11 @@ pub fn spec_to_yaml(spec: &Value) -> Result<String, String> {
                 "remote_action" => {
                     y.insert("uses".into(), json!("remote-action"));
                     with.insert("action_id".into(), json!(s.get("action_id").and_then(|v| v.as_str()).unwrap_or("")));
+                    if let Some(pp) = s.get("plugin_params").or_else(|| s.get("pluginParams")).and_then(|v| v.as_object()) {
+                        for (k, v) in pp {
+                            if k != "action_id" && k != "group" { with.insert(k.clone(), v.clone()); }
+                        }
+                    }
                 }
                 "ui_test" => {
                     y.insert("uses".into(), json!("ui-test"));
@@ -1014,5 +1075,43 @@ jobs:
         let num_inputs = validate_inputs(&json!([{ "key": "PORT", "type": "number" }])).unwrap();
         assert!(validate_dispatch_params(&num_inputs, &json!({ "PORT": "abc" })).is_err());
         assert!(validate_dispatch_params(&num_inputs, &json!({ "PORT": "8080" })).is_ok());
+    }
+
+    #[test]
+    fn agent_runs_on_shell_and_plugin_params_roundtrip() {
+        let y = r#"
+name: win-ci
+jobs:
+  build:
+    runs-on: [self-hosted, windows]
+    steps:
+      - name: 编译
+        shell: powershell
+        run: echo hi
+      - name: 发布站点
+        uses: remote-action
+        with:
+          action_id: iis:deploy
+          site_name: demo
+          graceful: true
+"#;
+        let jobs = yaml_to_workflow_jobs(y).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target, "agent");
+        assert_eq!(jobs[0].server, "label:windows");
+        assert_eq!(jobs[0].steps[0]["shell"], "powershell");
+        assert_eq!(jobs[0].steps[1]["action_id"], "iis:deploy");
+        assert_eq!(jobs[0].steps[1]["plugin_params"]["site_name"], "demo");
+        assert_eq!(jobs[0].steps[1]["plugin_params"]["graceful"], json!(true));
+
+        let spec = json!({
+            "name": "win-ci",
+            "target": "agent",
+            "steps": jobs[0].steps
+        });
+        let back = spec_to_yaml(&spec).unwrap();
+        assert!(back.contains("shell: powershell"));
+        assert!(back.contains("site_name: demo"));
+        assert!(back.contains("runs-on: agent"));
     }
 }

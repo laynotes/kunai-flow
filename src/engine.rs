@@ -29,6 +29,8 @@ pub struct Step {
     #[serde(default)] pub server_id: Option<String>,
     #[serde(default)] pub local: Option<String>,
     #[serde(default)] pub remote_dir: Option<String>,
+    #[serde(default)] pub shell: Option<String>,
+    #[serde(default, alias = "pluginParams")] pub plugin_params: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -48,6 +50,7 @@ struct BCtx {
     build_id: String,
     seq: Arc<AtomicI64>,
     secrets: Arc<Vec<String>>,
+    secret_keys: Arc<std::collections::HashSet<String>>,
     workdir: String,
     env: BTreeMap<String, String>,
     params: BTreeMap<String, String>,
@@ -57,6 +60,9 @@ struct BCtx {
     target_server: Option<String>,
     local_workdir: String,
     step_name: String,
+    resolved_agent_id: Option<String>,
+    agent_os: Option<String>,
+    agent_security_mode: Option<String>,
 }
 
 impl BCtx {
@@ -74,6 +80,12 @@ impl BCtx {
     }
 
     fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+
+    async fn log_exec_context(&self) {
+        for line in format_exec_context(&self.branch, &self.params, &self.env, &self.secret_keys) {
+            self.log("stdout", &line).await;
+        }
+    }
 
     fn substitute(&self, s: &str) -> String {
         // 展开平台变量：${inputs.X} / ${params.X} / ${env.X} / ${secrets.X}（兼容 ${{ ... }}；inputs.BRANCH 取构建分支）
@@ -93,6 +105,15 @@ impl BCtx {
             out = out.replace(&format!("{{{{{k}}}}}"), v);
         }
         out
+    }
+
+    fn substitute_json_plain(&self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(self.substitute_plain(s)),
+            Value::Array(a) => Value::Array(a.iter().map(|x| self.substitute_json_plain(x)).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), self.substitute_json_plain(x))).collect()),
+            _ => v.clone(),
+        }
     }
 
     async fn run_local(&self, cmd: &str, timeout_secs: u64) -> Result<i32, String> {
@@ -118,8 +139,32 @@ impl BCtx {
         Ok(self.run_remote_output(cmd, true).await?.0)
     }
 
-    async fn run_shell_on_target(&self, target: &str, cmd: &str) -> Result<i32, String> {
+    async fn run_shell_on_target(&self, target: &str, cmd: &str, shell_opt: Option<&str>) -> Result<i32, String> {
+        if target == "agent" {
+            if self.agent_security_mode.as_deref() == Some("plugin_only") {
+                return Err("目标探针处于 plugin_only 安全模式，禁止执行任意 Shell 命令（请改用「探针插件 / 预授权动作」节点）".into());
+            }
+            let aid = self.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+            let cmd = self.substitute_plain(cmd);
+            for line in format_command_preview("agent", shell_opt, &cmd) {
+                self.log("stdout", &line).await;
+            }
+            let res = self.state.agents.dispatch_task(
+                &self.state.db, &self.tenant_id, &aid, &self.build_id, &self.step_name, &self.build_id,
+                self.env.clone(), self.secrets.as_ref().clone(), 600,
+                kunai_agent_proto::TaskKind::Shell { cmd, shell: shell_opt.map(str::to_string) },
+                &self.cancel, None,
+                |stream, line| { let c = self.clone(); async move { c.log(&stream, &line).await; } },
+            ).await?;
+            if let Some(err) = res.error.filter(|s| !s.is_empty()) {
+                if res.exit_code != 0 { self.log("stderr", &err).await; }
+            }
+            return Ok(res.exit_code);
+        }
         let cmd = self.substitute(cmd);
+        for line in format_command_preview(target, shell_opt, &cmd) {
+            self.log("stdout", &line).await;
+        }
         match target {
             "local" => self.run_local(&cmd, 600).await,
             "docker" => self.run_docker(&cmd).await,
@@ -174,6 +219,53 @@ fn redact_url_credentials(u: &str) -> String {
         if let Some((_, host_part)) = rest.split_once('@') { return format!("{scheme}://***@{host_part}"); }
     }
     u.to_string()
+}
+
+fn format_exec_context(
+    branch: &str,
+    params: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    secret_keys: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut param_parts = Vec::new();
+    if !branch.is_empty() && !params.contains_key("BRANCH") {
+        param_parts.push(format!("BRANCH={branch}"));
+    }
+    for (k, v) in params {
+        let shown = if secret_keys.contains(k) { "***" } else { v.as_str() };
+        param_parts.push(format!("{k}={shown}"));
+    }
+    if param_parts.is_empty() {
+        lines.push("[上下文] 触发参数: （无）".to_string());
+    } else {
+        lines.push(format!("[上下文] 触发参数: {}", param_parts.join(", ")));
+    }
+    if !env.is_empty() {
+        lines.push("[上下文] 环境变量:".to_string());
+        for (k, v) in env {
+            let shown = if secret_keys.contains(k) { "***" } else { v.as_str() };
+            lines.push(format!("  {k}={shown}"));
+        }
+    }
+    lines
+}
+
+fn format_command_preview(target: &str, shell_opt: Option<&str>, cmd: &str) -> Vec<String> {
+    let sh = shell_opt.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let header = match sh {
+        Some(s) => format!("[执行命令] ({target} · {s})"),
+        None => format!("[执行命令] ({target})"),
+    };
+    let mut lines = vec![header];
+    let mut iter = cmd.lines();
+    if let Some(first) = iter.next() {
+        lines.push(format!("$ {first}"));
+        for rest in iter {
+            lines.push(format!("  {rest}"));
+        }
+    }
+    lines
 }
 
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
@@ -511,9 +603,70 @@ async fn preflight_toolchain(ctx: &mut BCtx, toolchain: &Value) -> Result<(), St
         .collect()).unwrap_or_default();
     if jdk.is_none() && node.is_none() && maven.is_none() && rust.is_none() && go.is_none() && custom_wants.is_empty() { return Ok(()); }
 
-    let target = if ctx.target_kind == "remote" { "remote" } else if ctx.target_kind == "ssh" { "ssh" } else { "local" };
+    let target = if ctx.target_kind == "remote" { "remote" } else if ctx.target_kind == "ssh" { "ssh" } else if ctx.target_kind == "agent" { "agent" } else { "local" };
     let mut errs = Vec::new();
-    if target == "local" {
+    if target == "agent" {
+        let aid = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+        let caps = ctx.state.agents.get_capabilities(&aid).await.ok_or("探针节点已离线")?;
+        let is_win = caps.os.eq_ignore_ascii_case("windows");
+        let sep = if is_win { ";" } else { ":" };
+        let parent_dir = |p: &str| -> Option<String> {
+            let trimmed = p.replace('\\', "/");
+            let (dir, _) = trimmed.rsplit_once('/')?;
+            if dir.is_empty() { None } else if is_win { Some(dir.replace('/', "\\")) } else { Some(dir.to_string()) }
+        };
+        let norm_ver = |tool: &str, v: &str, raw: &str| -> String {
+            let trimmed = v.trim();
+            if tool == "java" {
+                if let Some(rest) = trimmed.strip_prefix("1.") { return rest.split('.').next().unwrap_or(trimmed).to_string(); }
+                if let Some(major) = trimmed.split('.').next().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) {
+                    return major.to_string();
+                }
+                if let Some(n) = crate::toolchain::version_from_raw("java", raw) { return n; }
+            } else if tool == "node" {
+                let s = trimmed.trim_start_matches('v');
+                if let Some(major) = s.split('.').next().filter(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit())) {
+                    return major.to_string();
+                }
+            } else if tool == "maven" {
+                let parts: Vec<&str> = trimmed.split('.').collect();
+                if parts.len() >= 2 && parts[0].chars().all(|c| c.is_ascii_digit()) && parts[1].chars().all(|c| c.is_ascii_digit()) {
+                    return format!("{}.{}", parts[0], parts[1]);
+                }
+            }
+            trimmed.to_string()
+        };
+        let mut wants: Vec<(String, &str)> = Vec::new();
+        for (tool, want) in [("java", jdk), ("node", node), ("maven", maven), ("rust", rust), ("go", go)] {
+            if let Some(w) = want { wants.push((tool.into(), w)); }
+        }
+        for (k, w) in &custom_wants { wants.push((k.clone(), w.as_str())); }
+        for (tool, want) in wants {
+            let mut matching: Vec<_> = caps.toolchains.iter().filter(|t| {
+                if t.version == "?" { return false; }
+                let tn = if t.tool == "jdk" { "java" } else { t.tool.as_str() };
+                if tn != tool { return false; }
+                let nv = norm_ver(&tool, &t.version, &t.raw);
+                crate::toolchain::version_matches(&tool, want, &nv)
+                    || crate::toolchain::version_matches(&tool, want, &t.version)
+            }).collect();
+            // 优先使用用户登记的自定义路径
+            matching.sort_by_key(|t| if t.source == "custom" { 0 } else { 1 });
+            if let Some(tc) = matching.first() {
+                ctx.log("stdout", &format!("探针 preflight {tool} want={want} got={} -> {}", tc.version, tc.path)).await;
+                if let Some(bin_dir) = parent_dir(&tc.path) {
+                    if tool == "java" {
+                        if let Some(home) = parent_dir(&bin_dir) { ctx.env.insert("JAVA_HOME".into(), home); }
+                    }
+                    let cur = ctx.env.get("KF_TOOLCHAIN_BIN").cloned().unwrap_or_default();
+                    ctx.env.insert("KF_TOOLCHAIN_BIN".into(), if cur.is_empty() { bin_dir } else { format!("{bin_dir}{sep}{cur}") });
+                }
+            } else {
+                ctx.log("stdout", &format!("探针 preflight {tool} want={want} 未找到匹配安装")).await;
+                errs.push(format!("探针 {tool} 版本要求 {want}，未找到匹配安装"));
+            }
+        }
+    } else if target == "local" {
         // 从本机多版本工具链（自动检测 + 自定义路径）中按流水线要求选匹配安装，注入 PATH / JAVA_HOME
         let installs = crate::toolchain::detect_installs(&ctx.state, &ctx.tenant_id).await;
         for (tool, want) in [("java", jdk), ("node", node), ("maven", maven), ("rust", rust), ("go", go)] {
@@ -815,10 +968,11 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
 
     let mut env = BTreeMap::new();
     let mut secrets = Vec::new();
+    let mut secret_keys = std::collections::HashSet::new();
     for (k, v) in &env_raw {
         if let Some(cid) = v.strip_prefix("cred:") {
             match decrypt_credential(&state, &tenant_id, cid).await {
-                Ok(plain) => { secrets.push(plain.clone()); env.insert(k.clone(), plain); }
+                Ok(plain) => { secrets.push(plain.clone()); secret_keys.insert(k.clone()); env.insert(k.clone(), plain); }
                 Err(e) => tracing::warn!("credential {k} resolve failed: {e}"),
             }
         } else { env.insert(k.clone(), v.clone()); }
@@ -834,10 +988,12 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     let start_seq: i64 = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM build_log WHERE build_id = $1").bind(&build_id).fetch_one(&state.db).await.map(|r| db::col_i64(&r, "max_seq")).unwrap_or(0);
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: build_id.clone(), seq: Arc::new(AtomicI64::new(start_seq)), secrets: Arc::new(secrets),
+        secret_keys: Arc::new(secret_keys),
         workdir: get_s("workdir"), local_workdir: get_s("workdir"), env, params: params.clone(),
         branch: build_branch,
         cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
         step_name: String::new(),
+        resolved_agent_id: None, agent_os: None, agent_security_mode: None,
     };
 
     // 恢复重跑起点：若 steps_state 里已有前置成功步骤则从其之后继续
@@ -856,11 +1012,26 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         job_def.get("toolchain").cloned().unwrap_or(json!({}))
     } else { serde_json::from_str(&get_s("toolchain_json")).unwrap_or(json!({})) };
     let mut ssh_ctx: Option<(String, String)> = None;
+    let mut agent_id_ctx: Option<String> = None;
     // 是否需要代码工作区：job 级 checkout 显式指定优先；否则按步骤类型自动判断（只有需要工作区文件的步骤才拉代码）；读仓库 YAML 的兜底路径必须拉
     let job_checkout = job_def.get("checkout").and_then(|v| v.as_bool());
     let repo_wf_driven = job_def_json.trim().is_empty() && !get_s("repo_workflow_path").trim().is_empty();
     let need_code = repo_wf_driven || job_checkout.unwrap_or_else(|| pipeline_steps.iter().any(|s| step_needs_code(&s.kind)));
     let run_result: Result<(), String> = async {
+        // 0. 若目标为探针节点（agent），先解析在线节点并锁定本轮构建使用的 agent
+        if ctx.target_kind == "agent" {
+            let selector = ctx.target_server.clone().unwrap_or_default();
+            let has_shell = pipeline_steps.iter().any(|s| matches!(s.kind.as_str(), "shell" | "deploy"));
+            let resolved = state.agents.resolve_agent(&state.db, &tenant_id, &selector, has_shell).await?;
+            ctx.resolved_agent_id = Some(resolved.id.clone());
+            ctx.agent_os = Some(resolved.os.clone());
+            ctx.agent_security_mode = Some(resolved.security_mode.as_str().to_string());
+            agent_id_ctx = Some(resolved.id.clone());
+            ctx.log("stdout", &format!(
+                "已调度到探针节点「{}」（{}/{}，安全模式：{}）",
+                resolved.name, resolved.os, resolved.arch, resolved.security_mode.as_str()
+            )).await;
+        }
         // 1. 代码准备：需要代码的 job 才分配工作区并拉取；其余用共享空目录当 cwd，不建工作区
         if need_code {
             if ctx.workdir.starts_with(&state.cfg.data_dir.display().to_string()) {
@@ -873,7 +1044,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
             ctx.log("stdout", "当前任务无需拉取代码，跳过 git clone").await;
         }
         let is_fresh_workdir = Path::new(&ctx.workdir).read_dir().map(|mut i| i.next().is_none()).unwrap_or(true);
-        if need_code && start_index == 0 && is_fresh_workdir && ctx.target_kind != "remote" {
+        if need_code && start_index == 0 && is_fresh_workdir && ctx.target_kind != "remote" && (ctx.target_kind != "agent" || repo_wf_driven) {
             let repo_url = get_s("repo_url");
             let local_dir = get_s("local_dir");
             if !repo_url.is_empty() {
@@ -902,6 +1073,52 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
                 let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(&ctx.workdir));
                 let code = run_streaming_local(&state, &tenant_id, &build_id, &ctx.seq, &ctx.secrets, "", &state.cfg.data_dir.display().to_string(), &c, &BTreeMap::new(), 120, &cancel).await?;
                 if code != 0 { return Err(format!("本地源码同步失败 exit={code}")); }
+            }
+        }
+        if need_code && ctx.target_kind == "agent" {
+            let aid = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+            let repo_url = get_s("repo_url");
+            let local_dir = get_s("local_dir");
+            if !repo_url.is_empty() {
+                let branch = if get_s("branch").is_empty() { get_s("default_branch") } else { get_s("branch") };
+                let cred_id = get_s("git_cred_id");
+                let git_token = if !cred_id.is_empty() { decrypt_credential(&state, &tenant_id, &cred_id).await.ok() } else { None };
+                let secrets_vec = git_token.iter().cloned().collect::<Vec<_>>();
+                ctx.log("stdout", &format!("通知探针拉取仓库 {} ({})", redact_url_credentials(&repo_url), branch)).await;
+                let res = state.agents.dispatch_task(
+                    &state.db, &tenant_id, &aid, &build_id, "git-checkout", &build_id,
+                    BTreeMap::new(), secrets_vec, 180,
+                    kunai_agent_proto::TaskKind::GitCheckout { repo_url, branch, git_token },
+                    &cancel, None,
+                    |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+                ).await?;
+                if res.exit_code != 0 {
+                    return Err(format!("探针 git clone 失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
+                }
+            } else if !local_dir.is_empty() {
+                let tid = db::new_id();
+                let tar_path = state.cfg.data_dir.join("tmp-agent").join(format!("{tid}.tar.gz"));
+                let src_clone = PathBuf::from(&local_dir);
+                let tp_clone = tar_path.clone();
+                ctx.log("stdout", &format!("打包本地源码并推送给探针拉取（来源 {local_dir}）")).await;
+                tokio::task::spawn_blocking(move || crate::agent::pack_dir_tar_gz(&src_clone, &tp_clone))
+                    .await.map_err(|e| format!("打包线程失败: {e}"))??;
+                let task_token = state.agents.grant_source_download(&tid, tar_path).await;
+                let res = state.agents.dispatch_task(
+                    &state.db, &tenant_id, &aid, &build_id, "fetch-source", &build_id,
+                    BTreeMap::new(), vec![], 300,
+                    kunai_agent_proto::TaskKind::FetchSource {
+                        download_url: format!("/api/agent/tasks/{tid}/source.tar.gz"),
+                        task_token: task_token.clone(),
+                    },
+                    &cancel, Some(tid),
+                    |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+                ).await;
+                state.agents.revoke_transfer(&task_token).await;
+                let res = res?;
+                if res.exit_code != 0 {
+                    return Err(format!("探针拉取源码包失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
+                }
             }
         }
         if need_code && ctx.target_kind == "ssh" {
@@ -947,6 +1164,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
             ctx.log("stderr", &format!("环境插件检查未通过: {e}")).await;
             return Err(format!("环境插件检查未通过: {e}"));
         }
+        ctx.log_exec_context().await;
 
         // 3. DAG 拓扑调度：就绪节点并发执行，支持并行分叉、汇合、if 条件分支、跳过与审批
         for (pos, ps) in prior_states.iter().enumerate() {
@@ -1042,6 +1260,29 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
             }
         }
     }
+    // 探针节点构建：按 artifact_patterns 把产物从探针拉回本地工作区再归档
+    if need_code && !artifact_patterns.is_empty() {
+        if let Some(aid) = &agent_id_ctx {
+            let _ = tokio::fs::create_dir_all(&local_workdir).await;
+            let tid = db::new_id();
+            let task_token = state.agents.grant_files_upload(&tid, PathBuf::from(&local_workdir)).await;
+            let res = state.agents.dispatch_task(
+                &state.db, &tenant_id, aid, &build_id, "collect-artifacts", &build_id,
+                BTreeMap::new(), vec![], 300,
+                kunai_agent_proto::TaskKind::CollectFiles {
+                    patterns: artifact_patterns.clone(),
+                    upload_url: format!("/api/agent/tasks/{tid}/files"),
+                    task_token: task_token.clone(),
+                },
+                &cancel, Some(tid),
+                |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+            ).await;
+            state.agents.revoke_transfer(&task_token).await;
+            if let Err(e) = res {
+                ctx.log("stderr", &format!("从探针拉取构建产物失败: {e}")).await;
+            }
+        }
+    }
     // 收集制品（只要产物已生成）
     if need_code && !artifact_patterns.is_empty() {
         collect_artifacts(&state, &tenant_id, &build_id, &local_workdir, &artifact_patterns).await;
@@ -1065,6 +1306,18 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
     // 构建结束后清理本次本地工作区，避免磁盘堆积（制品已归档到 artifacts；失败重跑会自动退化为全量重跑）
     if let Some((sid, rwd)) = &ssh_ctx {
         crate::ssh::cleanup_dir(&state, &tenant_id, sid, rwd).await;
+    }
+    if need_code {
+        if let Some(aid) = &agent_id_ctx {
+            let no_cancel = Arc::new(AtomicBool::new(false));
+            let _ = state.agents.dispatch_task(
+                &state.db, &tenant_id, aid, &build_id, "cleanup", &build_id,
+                BTreeMap::new(), vec![], 30,
+                kunai_agent_proto::TaskKind::Cleanup,
+                &no_cancel, None,
+                |_stream, _line| async {},
+            ).await;
+        }
     }
     let ws_root = state.cfg.data_dir.join("workspaces");
     if need_code && Path::new(&local_workdir).starts_with(&ws_root) {
@@ -1191,30 +1444,59 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
             if step.kind == "deploy" && target == "remote" && step.action_id.is_some() {
                 return ctx_exec_action(ctx, step.action_id.clone().unwrap()).await;
             }
-            ctx.run_shell_on_target(target, &cmd).await
+            ctx.run_shell_on_target(target, &cmd, step.shell.as_deref()).await
         }
         "remote_action" => {
             let aid = step.action_id.clone().ok_or("remote_action 步骤缺少 action_id")?;
+            if target == "agent" {
+                let agent_id = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+                let raw_params = step.plugin_params.clone().unwrap_or_else(|| json!({}));
+                let params = ctx.substitute_json_plain(&raw_params);
+                ctx.log("stdout", &format!("[执行插件] action={aid}")).await;
+                if !params.is_null() && params != json!({}) {
+                    ctx.log("stdout", &format!("  参数: {params}")).await;
+                }
+                let res = ctx.state.agents.dispatch_task(
+                    &ctx.state.db, &ctx.tenant_id, &agent_id, &ctx.build_id, &ctx.step_name, &ctx.build_id,
+                    ctx.env.clone(), ctx.secrets.as_ref().clone(),
+                    step.timeout_secs.unwrap_or(300).max(1) as u64,
+                    kunai_agent_proto::TaskKind::Plugin { action_id: aid, params },
+                    &ctx.cancel, None,
+                    |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+                ).await?;
+                if let Some(err) = res.error.filter(|s| !s.is_empty()) {
+                    if res.exit_code != 0 { ctx.log("stderr", &err).await; }
+                }
+                return Ok(res.exit_code);
+            }
             ctx_exec_action(ctx, aid).await
         }
         "health_check" => {
             let services = step.services.clone().unwrap_or_default();
+            let url = step.base_url.as_deref().unwrap_or("");
+            ctx.log("stdout", &format!("[执行健康检查] target={target} url={} services={}", if url.is_empty() { "（无）" } else { url }, if services.is_empty() { "（无）".to_string() } else { services.join(",") })).await;
             do_health_check(ctx, target, &services, step.base_url.clone()).await
         }
         "ai_api_test" => {
             let openapi_ref = step.openapi.clone().unwrap_or_else(|| "openapi.json".into());
             let base_url = step.base_url.clone().unwrap_or_default();
+            ctx.log("stdout", &format!("[执行 AI 接口测试] openapi={openapi_ref} base_url={base_url}")).await;
             let ids = generate_cases_with_ai(ctx, &openapi_ref).await?;
             run_api_cases(ctx, &ids, &base_url).await
         }
         "run_tests" | "api_test" => {
+            let base_url = step.base_url.as_deref().unwrap_or("");
+            ctx.log("stdout", &format!("[执行接口测试] base_url={base_url}")).await;
             let pid = sqlx::query("SELECT project_id FROM build WHERE id = $1").bind(&ctx.build_id).fetch_one(&ctx.state.db).await
                 .map(|r| db::col_str(&r, "project_id")).unwrap_or_default();
             let rows = load_project_cases(&ctx.state, &ctx.tenant_id, &pid).await.map_err(|e| e.to_string())?;
             let ids: Vec<String> = rows.iter().map(|r| db::col_str(r, "id")).collect();
-            run_api_cases(ctx, &ids, step.base_url.as_deref().unwrap_or("")).await
+            run_api_cases(ctx, &ids, base_url).await
         }
-        "ui_test" => run_playwright_test(ctx, step).await,
+        "ui_test" => {
+            ctx.log("stdout", &format!("[执行 UI 测试] script={}", step.script.as_deref().unwrap_or("（默认）"))).await;
+            run_playwright_test(ctx, step).await
+        }
         "upload" => {
             let sid = step.server_id.clone().ok_or("upload 步骤缺少 server_id（请先在「服务器管理」添加服务器）")?;
             let pat = step.local.clone().unwrap_or_default().trim().to_string();
@@ -1223,6 +1505,29 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
                 let ssh_sid = ctx.target_server.clone().ok_or("SSH 执行缺少服务器")?;
                 ctx.log("stdout", &format!("同步 SSH 构建目录到本地用于上传 -> {}", ctx.local_workdir)).await;
                 crate::ssh::sync_dir(&ctx.state, &ctx.tenant_id, &ssh_sid, &ctx.local_workdir, &ctx.workdir, false).await?;
+                workdir = PathBuf::from(&ctx.local_workdir);
+            } else if ctx.target_kind == "agent" {
+                let aid = ctx.resolved_agent_id.clone().ok_or("未解析到在线探针节点")?;
+                let _ = tokio::fs::create_dir_all(&ctx.local_workdir).await;
+                let tid = db::new_id();
+                let task_token = ctx.state.agents.grant_files_upload(&tid, PathBuf::from(&ctx.local_workdir)).await;
+                ctx.log("stdout", &format!("从探针拉取待上传文件: {pat}")).await;
+                let res = ctx.state.agents.dispatch_task(
+                    &ctx.state.db, &ctx.tenant_id, &aid, &ctx.build_id, &ctx.step_name, &ctx.build_id,
+                    BTreeMap::new(), vec![], 300,
+                    kunai_agent_proto::TaskKind::CollectFiles {
+                        patterns: vec![pat.clone()],
+                        upload_url: format!("/api/agent/tasks/{tid}/files"),
+                        task_token: task_token.clone(),
+                    },
+                    &ctx.cancel, Some(tid),
+                    |stream, line| { let c = ctx.clone(); async move { c.log(&stream, &line).await; } },
+                ).await;
+                ctx.state.agents.revoke_transfer(&task_token).await;
+                let res = res?;
+                if res.exit_code != 0 {
+                    return Err(format!("从探针拉取待上传文件失败: {}", res.error.unwrap_or_else(|| format!("exit={}", res.exit_code))));
+                }
                 workdir = PathBuf::from(&ctx.local_workdir);
             }
             let pattern = workdir.join(&pat).to_string_lossy().to_string();
@@ -1243,6 +1548,8 @@ async fn run_step(ctx: &BCtx, step: &Step, _total: usize) -> Result<i32, String>
                 }
             }
             let remote_dir = step.remote_dir.as_deref().map(|v| ctx.substitute_plain(v));
+            let dir_display = remote_dir.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("默认目录");
+            ctx.log("stdout", &format!("[执行上传] server_id={sid} local={pat} remote_dir={dir_display}")).await;
             let (code, output) = crate::upload::upload_files(&ctx.state, &ctx.tenant_id, &sid, &files, remote_dir.as_deref()).await?;
             for l in output.lines() { ctx.log("stdout", l).await; }
             ctx.log("stdout", &format!("上传结束: {}（exit={}）", if code == 0 { "成功" } else { "失败" }, code)).await;
@@ -1638,9 +1945,11 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
 
     let mut ctx = BCtx {
         state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
+        secret_keys: Arc::new(Default::default()),
         workdir: workdir.clone(), local_workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
         branch: if branch.is_empty() { default_branch.clone() } else { branch.clone() },
         cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server, step_name: String::new(),
+        resolved_agent_id: None, agent_os: None, agent_security_mode: None,
     };
 
     let run: Result<Value, String> = async {
@@ -1815,5 +2124,42 @@ mod tests {
         assert!(pre.contains("export ENV='prod';"));
         assert!(!pre.contains("BAD KEY"));
         assert!(!pre.contains("KF_TOOLCHAIN_BIN="));
+    }
+
+    #[test]
+    fn exec_context_formats_params_env_and_masks_short_secrets() {
+        let mut params = BTreeMap::new();
+        params.insert("ENV".into(), "staging".to_string());
+        params.insert("SHORT_TOK".into(), "ab".to_string());
+        let mut env = BTreeMap::new();
+        env.insert("APP_MODE".into(), "release".to_string());
+        env.insert("JAVA_HOME".into(), "/Library/Java/azul-21".to_string());
+        env.insert("SHORT_TOK".into(), "ab".to_string());
+        let mut secret_keys = std::collections::HashSet::new();
+        secret_keys.insert("SHORT_TOK".to_string());
+
+        let lines = format_exec_context("main", &params, &env, &secret_keys);
+        assert_eq!(lines[0], "[上下文] 触发参数: BRANCH=main, ENV=staging, SHORT_TOK=***");
+        assert_eq!(lines[1], "[上下文] 环境变量:");
+        assert!(lines.contains(&"  APP_MODE=release".to_string()));
+        assert!(lines.contains(&"  JAVA_HOME=/Library/Java/azul-21".to_string()));
+        assert!(lines.contains(&"  SHORT_TOK=***".to_string()));
+        assert!(!lines.iter().any(|l| l.contains("=ab")));
+    }
+
+    #[test]
+    fn command_preview_formats_single_and_multiline_commands() {
+        assert_eq!(
+            format_command_preview("agent", None, "mvn clean package"),
+            vec!["[执行命令] (agent)", "$ mvn clean package"]
+        );
+        assert_eq!(
+            format_command_preview("agent", Some("auto"), "echo hi"),
+            vec!["[执行命令] (agent)", "$ echo hi"]
+        );
+        assert_eq!(
+            format_command_preview("agent", Some("powershell"), "echo 1\necho 2"),
+            vec!["[执行命令] (agent · powershell)", "$ echo 1", "  echo 2"]
+        );
     }
 }

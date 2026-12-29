@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
@@ -8,6 +8,7 @@ import { session } from '@/store'
 import { toLocal } from '@/time'
 import { stackPresets, type PluginSpec, type StackSpec } from '@/toolchains'
 
+const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const dialog = useDialog()
@@ -38,14 +39,27 @@ const installsByTool = computed(() => {
 })
 
 const servers = ref<any[]>([])
+const agents = ref<any[]>([])
 const serverInstalls = ref<Record<string, any[]>>({})
 const serverProbeLoading = ref<Record<string, boolean>>({})
 const serverProbeError = ref<Record<string, string>>({})
+const agentInstalls = ref<Record<string, any[]>>({})
+const agentProbeLoading = ref<Record<string, boolean>>({})
+const agentProbeError = ref<Record<string, string>>({})
 const sshServers = computed(() => servers.value.filter((s: any) => s.protocol === 'ssh'))
 const selectedTarget = ref('local')
 const selectedServer = computed(() => sshServers.value.find((s: any) => s.id === selectedTarget.value) || null)
-const currentInstalls = computed(() => selectedTarget.value === 'local' ? installs.value : (serverInstalls.value[selectedTarget.value] || []))
-const targetLabel = computed(() => selectedTarget.value === 'local' ? '本机' : (selectedServer.value?.name || '服务器'))
+const selectedAgent = computed(() => agents.value.find((a: any) => a.id === selectedTarget.value) || null)
+const currentInstalls = computed(() => {
+  if (selectedTarget.value === 'local') return installs.value
+  if (selectedAgent.value) return agentInstalls.value[selectedTarget.value] || []
+  return serverInstalls.value[selectedTarget.value] || []
+})
+const targetLabel = computed(() => {
+  if (selectedTarget.value === 'local') return '本机'
+  if (selectedAgent.value) return selectedAgent.value.name || '探针'
+  return selectedServer.value?.name || '服务器'
+})
 function installsForCurrent(tool: string) { return currentInstalls.value.filter((i: any) => i.tool === tool) }
 watch([selectedTarget, currentInstalls], () => {
   for (const st of Object.values(stackPresets)) {
@@ -62,6 +76,8 @@ watch([selectedTarget, currentInstalls], () => {
 
 const allToolMeta = computed(() => [...TOOL_META, ...customTypes.value.map((ct: any) => ({ key: ct.key, label: ct.label, note: ct.key }))])
 function installsOf(srvId: string, tool: string) { return (serverInstalls.value[srvId] || []).filter((i: any) => i.tool === tool) }
+function installsOfAgent(agId: string, tool: string) { return (agentInstalls.value[agId] || []).filter((i: any) => i.tool === tool) }
+function agentOsShort(os: string) { return os === 'darwin' ? 'MAC' : os === 'windows' ? 'WIN' : os === 'linux' ? 'LIN' : (os || 'AGT').slice(0, 3).toUpperCase() }
 async function probeServer(srv: any) {
   serverProbeLoading.value = { ...serverProbeLoading.value, [srv.id]: true }
   serverProbeError.value = { ...serverProbeError.value, [srv.id]: '' }
@@ -71,11 +87,25 @@ async function probeServer(srv: any) {
   } catch (e) { serverProbeError.value = { ...serverProbeError.value, [srv.id]: errMsg(e) } }
   finally { serverProbeLoading.value = { ...serverProbeLoading.value, [srv.id]: false } }
 }
-// 只在点击对应服务器时才探测（不再进入页面时批量探测全部服务器）
+async function probeAgent(ag: any) {
+  agentProbeLoading.value = { ...agentProbeLoading.value, [ag.id]: true }
+  agentProbeError.value = { ...agentProbeError.value, [ag.id]: '' }
+  try {
+    const r = await api.get(`/agents/${ag.id}/toolchains`)
+    agentInstalls.value = { ...agentInstalls.value, [ag.id]: r.installs || [] }
+  } catch (e) { agentProbeError.value = { ...agentProbeError.value, [ag.id]: errMsg(e) } }
+  finally { agentProbeLoading.value = { ...agentProbeLoading.value, [ag.id]: false } }
+}
+// 只在点击对应服务器或探针时才探测（不再进入页面时批量探测全部服务器）
 function selectServer(srv: any) {
   selectedTarget.value = srv.id
   addingTool.value = ''
   if (!serverInstalls.value[srv.id] && !serverProbeLoading.value[srv.id]) probeServer(srv)
+}
+function selectAgent(ag: any) {
+  selectedTarget.value = ag.id
+  addingTool.value = ''
+  if (!agentInstalls.value[ag.id] && !agentProbeLoading.value[ag.id]) probeAgent(ag)
 }
 function selectLocal() {
   selectedTarget.value = 'local'
@@ -94,19 +124,32 @@ async function load() {
   loading.value = true
   try {
     // Fast metadata loads immediately so SSH servers appear without waiting on slow /targets probe
-    const [ct, c, p, sv] = await Promise.all([
+    const [ct, c, p, sv, ag] = await Promise.all([
       api.get('/toolchain-types').catch(() => []),
       api.get('/credentials').catch(() => []),
       api.get('/projects').catch(() => []),
-      api.get('/servers').catch(() => [])
+      api.get('/servers').catch(() => []),
+      api.get('/agents').catch(() => [])
     ])
     customTypes.value = ct || []
-    creds.value = c || []; projects.value = p || []; servers.value = sv || []
+    creds.value = c || []; projects.value = p || []; servers.value = sv || []; agents.value = ag || []
     metaLoaded.value = true
     serverInstalls.value = {}
     serverProbeError.value = {}
-    if (selectedTarget.value !== 'local' && !sshServers.value.some((s: any) => s.id === selectedTarget.value)) selectedTarget.value = 'local'
+    agentInstalls.value = {}
+    agentProbeError.value = {}
+    const qAgent = String(route.query.agent || '')
+    if (qAgent && agents.value.some((a: any) => a.id === qAgent) && !autoSelected) {
+      selectedTarget.value = qAgent
+    } else if (
+      selectedTarget.value !== 'local' &&
+      !sshServers.value.some((s: any) => s.id === selectedTarget.value) &&
+      !agents.value.some((a: any) => a.id === selectedTarget.value)
+    ) {
+      selectedTarget.value = 'local'
+    }
     if (selectedServer.value) probeServer(selectedServer.value)
+    else if (selectedAgent.value) probeAgent(selectedAgent.value)
 
     const t = await api.get('/targets')
     installs.value = t.local_toolchains || []
@@ -151,6 +194,7 @@ async function submitAdd() {
     message.success(`已添加自定义路径（${r.version}）`)
     cancelAdd()
     if (selectedTarget.value === 'local') load()
+    else if (selectedAgent.value) probeAgent(selectedAgent.value)
     else if (selectedServer.value) probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) } finally { adding.value = false }
 }
@@ -159,6 +203,7 @@ async function delInstall(inst: any) {
     await api.del(`/toolchain-installs/${inst.id}`)
     message.success('已删除自定义路径')
     if (selectedTarget.value === 'local') load()
+    else if (selectedAgent.value) probeAgent(selectedAgent.value)
     else if (selectedServer.value) probeServer(selectedServer.value)
   } catch (e) { message.error(errMsg(e)) }
 }
@@ -242,6 +287,13 @@ onMounted(load)
           </div>
           <div v-if="!metaLoaded" class="kf-muted" style="padding:8px 10px;font-size:12px">加载中…</div>
           <div v-else-if="!sshServers.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有 SSH 服务器</div>
+          <div class="env-group">探针节点</div>
+          <div v-for="ag in agents" :key="ag.id" class="env-item" :class="{ active: selectedTarget === ag.id }" @click="selectAgent(ag)">
+            <span class="dot" :class="agentProbeError[ag.id] ? 'bad' : ag.online ? 'ok' : 'wait'"></span>
+            <span class="env-name">{{ ag.name }}</span>
+            <span class="mini">{{ agentOsShort(ag.os) }}</span>
+          </div>
+          <div v-if="metaLoaded && !agents.length" class="kf-muted" style="padding:8px 10px;font-size:12px">还没有探针节点</div>
         </div>
       </aside>
       <section class="env-detail">
@@ -303,7 +355,42 @@ onMounted(load)
           </div>
           <div class="kf-muted" style="margin-top:8px">自动检测扫描 PATH 与常见安装目录；自定义路径只做探测登记，不改动安装。构建 preflight 会按流水线声明的版本自动选用匹配的安装路径。</div>
         </n-card>
-        <n-empty v-else description="从左侧选择本机或服务器" style="margin:40px 0" />
+        <n-card v-else-if="selectedAgent" size="small" style="margin-bottom:14px">
+          <template #header>
+            <div class="kf-flex">
+              <b>{{ selectedAgent.name }}</b>
+              <n-tag size="tiny" :bordered="false" :type="selectedAgent.online ? 'success' : 'warning'">{{ selectedAgent.online ? '在线' : '离线（展示缓存）' }}</n-tag>
+              <span class="kf-muted kf-mono">{{ selectedAgent.os || '?' }} / {{ selectedAgent.arch || '?' }}</span>
+            </div>
+          </template>
+          <template #header-extra><n-button size="tiny" text type="primary" :loading="agentProbeLoading[selectedAgent.id]" @click="probeAgent(selectedAgent)">重新探测</n-button></template>
+          <div v-if="agentProbeLoading[selectedAgent.id] && !agentInstalls[selectedAgent.id]" class="kf-muted">探测中…</div>
+          <div v-else-if="agentProbeError[selectedAgent.id]" class="kf-muted" style="color:var(--kf-danger-ink)">{{ agentProbeError[selectedAgent.id] }}</div>
+          <div v-else class="tc-grid">
+            <div v-for="t in allToolMeta" :key="t.key" class="tc-row">
+              <div class="tc-label"><b>{{ t.label }}</b><span class="kf-muted">{{ t.note || t.key }}</span></div>
+              <div class="tc-list">
+                <div v-for="inst in installsOfAgent(selectedAgent.id, t.key)" :key="inst.id || inst.path + inst.version" class="tc-item">
+                  <n-tag size="small" :bordered="false" :type="inst.version === '?' ? 'error' : inst.source === 'custom' ? 'warning' : inst.default ? 'success' : 'info'">{{ inst.version }}</n-tag>
+                  <span class="kf-mono tc-path" :title="inst.raw ? `${inst.path}\n${inst.raw}` : inst.path">{{ inst.path }}</span>
+                  <n-tag size="tiny" :bordered="false" :type="inst.source === 'custom' ? 'warning' : 'default'">{{ inst.source === 'custom' ? '自定义' : inst.default ? 'PATH 默认' : '自动检测' }}</n-tag>
+                  <n-button v-if="inst.source === 'custom' && inst.id" size="tiny" text type="error" @click="delInstall(inst)">删除</n-button>
+                </div>
+                <div v-if="!installsOfAgent(selectedAgent.id, t.key).length" class="kf-muted" style="font-size:12px">未检测到，可添加探针机器上的自定义路径</div>
+                <div v-if="addingTool === t.key" class="tc-add-form">
+                  <n-input v-model:value="addPath" size="small" class="kf-mono" placeholder="探针上的可执行文件或安装目录，如 /Library/Java/JavaVirtualMachines/azul-21.0.4/Contents/Home" @keydown.enter="submitAdd" />
+                  <n-button size="small" type="primary" :loading="adding" @click="submitAdd">添加</n-button>
+                  <n-button size="small" @click="cancelAdd">取消</n-button>
+                </div>
+              </div>
+              <div>
+                <n-button size="tiny" :disabled="addingTool === t.key || !selectedAgent.online" :title="selectedAgent.online ? '' : '探针离线时无法校验路径'" @click="startAdd(t.key)">+ 自定义路径</n-button>
+              </div>
+            </div>
+          </div>
+          <div class="kf-muted" style="margin-top:8px">探针会自动扫描常见安装目录（JDK / Node / Maven / Rust / Go 等）；自定义路径会即时通知在线探针探测验证。在工作流「当前分支 → 工具链版本」即可按分支指定不同版本。</div>
+        </n-card>
+        <n-empty v-else description="从左侧选择本机、服务器或探针节点" style="margin:40px 0" />
         <n-card size="small" style="margin-bottom:14px">
       <template #header><div class="kf-flex"><b>自定义插件类型</b><n-tag size="tiny" :bordered="false" type="info">任意命令行工具</n-tag></div></template>
       <template #header-extra><n-button size="tiny" type="primary" @click="openAddType">+ 新增插件类型</n-button></template>
