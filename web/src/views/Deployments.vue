@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
-import KfTable from '@/components/KfTable.vue'
+import KfTable from '@/components/common/KfTable.vue'
+import ApprovalDecisionModal from '@/components/common/ApprovalDecisionModal.vue'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
 import { session } from '@/store'
 import { toLocal } from '@/time'
 
+const router = useRouter()
 const message = useMessage()
 const dialog = useDialog()
 const deps = ref<any[]>([])
 const envs = ref<any[]>([])
 const builds = ref<any[]>([])
+const monitors = ref<any[]>([])
+const addingMonEnvId = ref<string | null>(null)
 const viewMode = ref<'matrix' | 'cards'>('matrix')
 const showNew = ref(false)
 const showEnv = ref(false)
@@ -57,13 +62,46 @@ const columns = [
 ]
 let timer: number | undefined
 async function load() {
-  const [d, e, b] = await Promise.all([api.get('/deployments'), api.get('/environments'), api.get('/builds')])
-  deps.value = d; envs.value = e
+  const [d, e, b, m] = await Promise.all([api.get('/deployments'), api.get('/environments'), api.get('/builds'), api.get('/monitors').catch(() => [])])
+  deps.value = d; envs.value = e; monitors.value = Array.isArray(m) ? m : []
   builds.value = b.filter((x: any) => x.status === 'succeeded')
   if (!newEnvId.value && e[0]) newEnvId.value = e[0].id
   if (!newBuildId.value && newEnvId.value) { const lb = latestBuildForEnv(newEnvId.value); if (lb) newBuildId.value = lb.id }
   if (!newBuildId.value && builds.value[0]) newBuildId.value = builds.value[0].id
   if (!envForm.value.project_id && envs.value[0]) envForm.value.project_id = envs.value[0].project_id
+}
+
+function envMonitor(env: any) {
+  const url = env?.config?.base_url
+  return monitors.value.find((m: any) => m.environment_id === env.id || (url && m.target === url)) || null
+}
+
+async function addEnvToMonitor(env: any) {
+  const url = String(env?.config?.base_url || '').trim()
+  if (!url) return message.warning('请先为该环境配置健康检查 URL')
+  addingMonEnvId.value = env.id
+  try {
+    const res = await api.post('/monitors', {
+      name: `${env.project_name || '服务'} · ${env.name}`,
+      kind: 'http',
+      target: url,
+      method: 'GET',
+      expected_status: 200,
+      interval_secs: 60,
+      timeout_secs: 10,
+      fail_threshold: 2,
+      enabled: true,
+      project_id: env.project_id || '',
+      environment_id: env.id,
+    })
+    if (res?.id) await api.post(`/monitors/${res.id}/check`, {}).catch(() => {})
+    message.success('已加入持续拨测并完成首次探测')
+    await load()
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    addingMonEnvId.value = null
+  }
 }
 
 const envCards = computed(() => envs.value.map(e => {
@@ -204,9 +242,35 @@ async function deleteEnv(env: any) {
     load()
   } catch (e: any) { if (e?.response || e?.message) message.error(errMsg(e)) }
 }
-async function approve(d: any, ok: boolean) {
-  try { await api.post(`/deployments/${d.id}/approve`, { approve: ok }); message.success(ok ? '已批准执行' : '已拒绝'); load() }
-  catch (e) { message.error(errMsg(e)) }
+const approvalModal = ref({
+  show: false,
+  mode: 'approve' as 'approve' | 'reject',
+  target: null as any,
+  loading: false
+})
+function openDepApproval(d: any, ok: boolean) {
+  approvalModal.value = {
+    show: true,
+    mode: ok ? 'approve' : 'reject',
+    target: d,
+    loading: false
+  }
+}
+async function confirmDepApproval(comment: string) {
+  const d = approvalModal.value.target
+  if (!d) return
+  approvalModal.value.loading = true
+  try {
+    await api.post(`/deployments/${d.id}/approve`, {
+      approve: approvalModal.value.mode === 'approve',
+      comment: comment || undefined
+    })
+    message.success(approvalModal.value.mode === 'approve' ? '已批准执行' : '已拒绝该部署审批')
+    approvalModal.value.show = false
+    window.dispatchEvent(new CustomEvent('kf:approvals-changed'))
+    load()
+  } catch (e) { message.error(errMsg(e)) }
+  finally { approvalModal.value.loading = false }
 }
 function rollback(d: any) {
   rollbackTarget.value = d
@@ -269,9 +333,15 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
                   <n-tag v-if="c.env.config?.auto_rollback" size="tiny" :bordered="false" type="warning">自动回滚</n-tag>
                   <n-tag v-if="Number(c.env.config?.observe_secs) > 0" size="tiny" :bordered="false" type="info">观察 {{ c.env.config.observe_secs }}s</n-tag>
                 </div>
-                <div class="kf-flex" style="margin-top:6px;gap:4px">
+                <div class="kf-flex" style="margin-top:6px;gap:4px;flex-wrap:wrap">
                   <n-button size="tiny" type="primary" secondary :disabled="row.missingProject" @click="deployToEnv(c.env.id)">部署</n-button>
                   <n-button v-if="c.latest && !row.missingProject" size="tiny" type="warning" secondary @click="rollback(c.latest)">回滚 Diff</n-button>
+                  <n-tag v-if="envMonitor(c.env)" size="tiny" :bordered="false" style="cursor:pointer"
+                    :type="envMonitor(c.env).status === 'down' ? 'error' : envMonitor(c.env).status === 'up' ? 'success' : 'info'"
+                    @click="router.push('/monitors')">
+                    {{ envMonitor(c.env).status === 'down' ? '拨测异常' : envMonitor(c.env).status === 'up' ? '拨测正常' : '已加拨测' }}
+                  </n-tag>
+                  <n-button v-else-if="c.env.config?.base_url && !row.missingProject" size="tiny" secondary :loading="addingMonEnvId === c.env.id" @click="addEnvToMonitor(c.env)">加入拨测</n-button>
                   <n-button v-if="!row.missingProject" size="tiny" quaternary @click="openEditEnv(c.env)">编辑</n-button>
                   <n-button v-if="row.missingProject" size="tiny" type="error" quaternary @click="deleteEnv(c.env)">清理删除</n-button>
                 </div>
@@ -311,9 +381,15 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
           <n-tag v-if="c.env.config?.auto_rollback" size="tiny" :bordered="false" type="warning">自动回滚</n-tag>
           <n-tag v-if="Number(c.env.config?.observe_secs) > 0" size="tiny" :bordered="false" type="info">观察 {{ c.env.config.observe_secs }}s</n-tag>
         </div>
-        <div class="kf-flex" style="margin-top:12px">
+        <div class="kf-flex" style="margin-top:12px;flex-wrap:wrap">
           <n-button size="small" type="primary" secondary @click="deployToEnv(c.env.id)">部署到此环境</n-button>
           <n-button v-if="c.latest" size="small" @click="rollback(c.latest)">回滚 Diff</n-button>
+          <n-tag v-if="envMonitor(c.env)" size="small" :bordered="false" style="cursor:pointer"
+            :type="envMonitor(c.env).status === 'down' ? 'error' : envMonitor(c.env).status === 'up' ? 'success' : 'info'"
+            @click="router.push('/monitors')">
+            {{ envMonitor(c.env).status === 'down' ? '拨测异常' : envMonitor(c.env).status === 'up' ? '拨测正常' : '已加拨测' }}
+          </n-tag>
+          <n-button v-else-if="c.env.config?.base_url" size="small" secondary :loading="addingMonEnvId === c.env.id" @click="addEnvToMonitor(c.env)">加入拨测</n-button>
           <n-button size="small" quaternary @click="openEditEnv(c.env)">编辑</n-button>
           <n-button size="small" text type="error" @click="deleteEnv(c.env)">删除</n-button>
         </div>
@@ -337,8 +413,8 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
         <template #cell-op="{ row }">
           <div class="kf-flex" style="gap:4px">
             <template v-if="row.status === 'awaiting_approval' && session.role === 'admin'">
-              <n-button size="tiny" text type="success" @click="approve(row, true)">批准</n-button>
-              <n-button size="tiny" text type="error" @click="approve(row, false)">拒绝</n-button>
+              <n-button size="tiny" text type="primary" @click="openDepApproval(row, true)">批准</n-button>
+              <n-button size="tiny" text type="error" @click="openDepApproval(row, false)">拒绝</n-button>
             </template>
             <n-button size="tiny" text type="primary" @click="showHealthOf(row)">详情/健康</n-button>
             <n-button size="tiny" text type="warning" @click="rollback(row)">一键回滚</n-button>
@@ -442,6 +518,8 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
             <n-descriptions-item label="状态">{{ current.status }}</n-descriptions-item>
             <n-descriptions-item label="批准人">{{ current.approved_by || '—' }}</n-descriptions-item>
             <n-descriptions-item label="执行人">{{ current.deployedBy }}</n-descriptions-item>
+            <n-descriptions-item v-if="current.approved_at" label="审批时间">{{ toLocal(current.approved_at) }}</n-descriptions-item>
+            <n-descriptions-item v-if="current.approval_comment" label="审批意见">{{ current.approval_comment }}</n-descriptions-item>
           </n-descriptions>
           <div v-if="current.error" style="color:var(--kf-danger-ink);margin-top:12px">错误：{{ current.error }}</div>
           <n-alert v-if="current.health?.auto_rollback_deployment_id" type="warning" :bordered="false" style="margin-top:12px">
@@ -469,6 +547,22 @@ function showHealthOf(d: any) { current.value = d; showHealth.value = true }
         </template>
       </n-card>
     </n-modal>
+
+    <ApprovalDecisionModal
+      v-model:show="approvalModal.show"
+      :mode="approvalModal.mode"
+      kind="deployment"
+      :title="approvalModal.target ? `部署至 ${approvalModal.target.env_name} (${approvalModal.target.environment})` : ''"
+      :subtitle="approvalModal.target?.projectName || ''"
+      :meta="approvalModal.target ? [
+        { label: '目标构建', value: `#${String(approvalModal.target.build_id || '').slice(0, 8)}` },
+        { label: '发布策略', value: strategyLabel[approvalModal.target.strategy] || approvalModal.target.strategy || 'rolling' },
+        { label: '发起人', value: approvalModal.target.deployedBy || '' },
+        { label: '提交时间', value: approvalModal.target.at ? toLocal(approvalModal.target.at) : '' }
+      ] : []"
+      :loading="approvalModal.loading"
+      @confirm="confirmDepApproval"
+    />
   </div>
 </template>
 

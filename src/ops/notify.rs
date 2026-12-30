@@ -23,6 +23,7 @@ fn event_meta(event: &str) -> (&'static str, &'static str, &'static str) {
         "deployment.succeeded" => ("部署成功", "green", "🚀"),
         "deployment.failed" => ("部署失败", "red", "🚨"),
         "deployment.auto_rollback" => ("触发自动回滚", "orange", "⏪"),
+        "approval.pending" => ("待人工审批", "orange", "⏳"),
         "monitor.down" => ("服务拨测告警", "red", "🔴"),
         "monitor.recovered" => ("服务拨测恢复", "green", "🟢"),
         "alert.test" => ("通知通道测试", "blue", "🔔"),
@@ -42,6 +43,9 @@ fn payload_lines(payload: &Value) -> Vec<(String, String)> {
     };
     if let Some(v) = get("project_name") {
         rows.push(("项目".into(), v));
+    }
+    if let Some(v) = get("approval_kind") {
+        rows.push(("审批类型".into(), v));
     }
     if let Some(v) = get("monitor_name") {
         rows.push(("监控项".into(), v));
@@ -65,11 +69,23 @@ fn payload_lines(payload: &Value) -> Vec<(String, String)> {
             if env_t.is_empty() { v } else { format!("{v} ({env_t})") },
         ));
     }
+    if let Some(v) = get("step_name") {
+        rows.push(("审批节点".into(), v));
+    }
+    if let Some(v) = get("approvers") {
+        rows.push(("审批人".into(), v));
+    }
+    if let Some(v) = get("timeout_text") {
+        rows.push(("超时限制".into(), v));
+    }
     if let Some(v) = get("branch") {
         rows.push(("分支".into(), v));
     }
     if let Some(v) = get("trigger_by").or_else(|| get("deployed_by")) {
         rows.push(("触发人".into(), v));
+    }
+    if let Some(v) = get("run_id") {
+        rows.push(("运行 ID".into(), v.chars().take(12).collect()));
     }
     if let Some(v) = get("build_id") {
         rows.push(("构建 ID".into(), v.chars().take(12).collect()));
@@ -334,7 +350,6 @@ pub struct SmtpConfig {
     pub password: String,
     pub from_addr: String,
     pub from_name: String,
-    pub updated_at: String,
 }
 
 pub fn parse_recipients(raw: &str) -> Result<Vec<String>, String> {
@@ -448,7 +463,6 @@ pub async fn load_smtp_config(s: &Arc<AppState>, tenant_id: &str) -> Option<Smtp
             let n = db::col_str(&row, "from_name");
             if n.trim().is_empty() { "KunAIFlow".into() } else { n }
         },
-        updated_at: db::col_str(&row, "updated_at"),
     })
 }
 
@@ -756,5 +770,35 @@ mod tests {
         assert!(rb_subj.contains("触发自动回滚"));
         assert!(rb_plain.contains("回滚至构建：abcdef123456"));
         assert!(rb_html.contains("#d97706"));
+    }
+
+    #[test]
+    fn approval_pending_notification_formats_correctly() {
+        let payload = json!({
+            "approval_kind": "工作流节点审批",
+            "project_name": "svc-tde",
+            "pipeline_name": "生产发布",
+            "step_name": "发布前审批确认",
+            "approvers": "admin",
+            "timeout_text": "24 小时",
+            "branch": "main",
+            "trigger_by": "user:dev",
+            "run_id": "01a2c5b20000111122223333",
+            "build_id": "01b3d6c30000111122223333",
+        });
+        let card = build_feishu_card("approval.pending", &payload, "", "2026-12-30 15:00:00", 1798642800);
+        assert_eq!(card["card"]["header"]["template"], "orange");
+        let content = card["card"]["elements"][0]["text"]["content"].as_str().unwrap();
+        assert!(content.contains("工作流节点审批"));
+        assert!(content.contains("发布前审批确认"));
+        assert!(content.contains("01a2c5b20000"));
+        assert!(content.contains("24 小时"));
+
+        let dt = build_dingtalk_markdown("approval.pending", &payload, "2026-12-30 15:00:00");
+        assert!(dt["markdown"]["text"].as_str().unwrap().contains("待人工审批"));
+
+        let (subj, plain, _html) = build_email_content("approval.pending", &payload, "2026-12-30 15:00:00");
+        assert!(subj.contains("待人工审批"));
+        assert!(plain.contains("审批人：admin"));
     }
 }

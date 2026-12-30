@@ -28,7 +28,7 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS tenant_member (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, user_id VARCHAR(36) NOT NULL, role VARCHAR(16) NOT NULL, created_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS session (token VARCHAR(128) PRIMARY KEY, user_id VARCHAR(36) NOT NULL, tenant_id VARCHAR(36) NOT NULL, expires_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS project (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, repo_url VARCHAR(512), local_dir VARCHAR(512), default_branch VARCHAR(128) NOT NULL, webhook_secret VARCHAR(128) NOT NULL, created_at VARCHAR(32) NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS pipeline (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, trigger_kind VARCHAR(32) NOT NULL, target_kind VARCHAR(16) NOT NULL, target_server VARCHAR(128), steps_json TEXT NOT NULL, toolchain_json TEXT NOT NULL, env_json TEXT NOT NULL, artifacts_json TEXT NOT NULL, enabled BIGINT NOT NULL, created_at VARCHAR(32) NOT NULL, repo_workflow_path VARCHAR(255) NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS pipeline (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, trigger_kind VARCHAR(32) NOT NULL, target_kind VARCHAR(16) NOT NULL, target_server VARCHAR(128), steps_json TEXT NOT NULL, toolchain_json TEXT NOT NULL, env_json TEXT NOT NULL, artifacts_json TEXT NOT NULL, enabled BIGINT NOT NULL, created_at VARCHAR(32) NOT NULL, repo_workflow_path VARCHAR(255) NOT NULL DEFAULT '', webhook_branches VARCHAR(255) NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS credential (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, project_id VARCHAR(36), name VARCHAR(128) NOT NULL, kind VARCHAR(32) NOT NULL, ciphertext TEXT NOT NULL, updated_at VARCHAR(32) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS build (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, pipeline_id VARCHAR(36) NOT NULL, project_id VARCHAR(36) NOT NULL, commit_sha VARCHAR(128), branch VARCHAR(128), status VARCHAR(24) NOT NULL, trigger_by VARCHAR(128) NOT NULL, params_json TEXT NOT NULL, parent_build_id VARCHAR(36), workdir VARCHAR(512), steps_state TEXT NOT NULL, started_at VARCHAR(32) NOT NULL, finished_at VARCHAR(32), resolved_steps_json TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS build_log (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(36) NOT NULL, build_id VARCHAR(36) NOT NULL, seq BIGINT NOT NULL, ts VARCHAR(32) NOT NULL, stream VARCHAR(16) NOT NULL, line TEXT NOT NULL)",
@@ -81,6 +81,8 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_workflow_run_conc ON workflow_run (tenant_id, concurrency_key, status)",
         "CREATE INDEX IF NOT EXISTS idx_monitor_target_tenant ON monitor_target (tenant_id, enabled)",
         "CREATE INDEX IF NOT EXISTS idx_monitor_check_mon ON monitor_check (monitor_id, checked_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_approval_gate_status ON approval_gate (status, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_deployment_tenant_status ON deployment (tenant_id, status, created_at DESC)",
     ] {
         let _ = sqlx::query(idx).execute(pool).await;
     }
@@ -110,6 +112,12 @@ async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE workflow_run ADD COLUMN IF NOT EXISTS concurrency_mode VARCHAR(24) NOT NULL DEFAULT 'allow'",
         "ALTER TABLE alert_rule ADD COLUMN IF NOT EXISTS secret_ciphertext TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE agent ADD COLUMN IF NOT EXISTS metrics_json TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE pipeline ADD COLUMN IF NOT EXISTS webhook_branches VARCHAR(255) NOT NULL DEFAULT ''",
+        "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS step_name VARCHAR(255) NOT NULL DEFAULT ''",
+        "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS timeout_secs BIGINT NOT NULL DEFAULT 86400",
+        "ALTER TABLE approval_gate ADD COLUMN IF NOT EXISTS comment TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE deployment ADD COLUMN IF NOT EXISTS approval_comment TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE deployment ADD COLUMN IF NOT EXISTS approved_at VARCHAR(32)",
     ] {
         let _ = sqlx::query(alter).execute(pool).await;
     }

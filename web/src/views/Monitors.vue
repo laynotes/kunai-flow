@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
-import KfTable from '@/components/KfTable.vue'
+import KfTable from '@/components/common/KfTable.vue'
 import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
 import { session } from '@/store'

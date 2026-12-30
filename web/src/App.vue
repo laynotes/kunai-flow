@@ -488,6 +488,19 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       railColorActive: p.primary,
       buttonColor: '#ffffff'
     },
+    Radio: {
+      buttonColor: p.card,
+      buttonColorActive: p.primarySoft,
+      buttonTextColor: p.muted,
+      buttonTextColorHover: p.ink,
+      buttonTextColorActive: p.primary,
+      buttonBorderColor: p.border,
+      buttonBorderColorActive: p.primaryBorder,
+      buttonBoxShadowFocus: 'none',
+      buttonBoxShadowHover: 'none',
+      dotColorActive: p.primary,
+      boxShadowActive: `inset 0 0 0 1px ${p.primary}`
+    },
     Checkbox: {
       border: `1px solid ${p.borderStrong}`,
       borderChecked: `1px solid ${p.primary}`,

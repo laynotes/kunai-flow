@@ -1,25 +1,45 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useMessage } from 'naive-ui'
-import { ArrowLeft, RefreshCw, Copy, ChevronsDownUp, ChevronsUpDown, ChevronRight } from 'lucide-vue-next'
-import BuildAiDiagnosis from '@/components/BuildAiDiagnosis.vue'
-import { api, errMsg, tokenQuery } from '@/api'
+import { useDialog, useMessage } from 'naive-ui'
+import type { DropdownOption } from 'naive-ui'
+import {
+  ArrowLeft, RefreshCw, Copy, ChevronsDownUp, ChevronsUpDown, ChevronRight,
+  ChevronDown, Check, X, ShieldCheck, AlertTriangle, ArrowUpRight
+} from 'lucide-vue-next'
+import BuildAiDiagnosis from '@/components/ai/BuildAiDiagnosis.vue'
+import ApprovalDecisionModal from '@/components/common/ApprovalDecisionModal.vue'
+import { api, errMsg, issueTicketUrl } from '@/api'
+import { confirmDialog } from '@/confirm'
 import { session } from '@/store'
 import { toLocal } from '@/time'
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const dialog = useDialog()
 const run = ref<any>(null)
 const loading = ref(false)
 const selectedJobId = ref('')
 const jobDetail = ref<any>(null)
 const jobLogs = ref<any[]>([])
+const jobApprovalGates = ref<any[]>([])
 const selectedStepName = ref<string | null>(null)
 const expandedSteps = ref<Record<string, boolean>>({})
 const logSearch = ref('')
+const nowMs = ref(Date.now())
+const approvalModal = reactive({
+  show: false,
+  mode: 'approve' as 'approve' | 'reject',
+  buildId: '',
+  stepIndex: 0,
+  stepName: '',
+  jobName: '',
+  approvers: [] as string[],
+  loading: false
+})
 let timer: number | undefined
+let tickTimer: number | undefined
 let es: EventSource | null = null
 let busy = false
 
@@ -306,11 +326,14 @@ const stepLogGroups = computed<RunLogGroup[]>(() => {
   }
   steps.forEach((s: any, idx: number) => {
     const rawLines = buckets.get(s.name) || []
+    const stepStatus = (s.kind === 'approval' && jobDetail.value?.status === 'waiting_approval' && (s.status === 'running' || s.status === 'waiting_approval'))
+      ? 'waiting_approval'
+      : (s.status || 'pending')
     groups.push({
       key: `${selectedJobId.value}|${s.name || idx}`,
       index: idx,
       name: s.name || `步骤 ${idx + 1}`,
-      status: s.status || 'pending',
+      status: stepStatus,
       duration_ms: Number(s.duration_ms || 0),
       totalLines: rawLines.length,
       lines: filter(rawLines),
@@ -370,48 +393,133 @@ function fmtMs(ms: number) {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`
 }
 
-const pendingApprovalSteps = computed(() => {
+function parseUtcMs(ts?: string | null): number {
+  if (!ts) return NaN
+  const normalized = ts.includes('T') ? ts : ts.replace(' ', 'T')
+  const withZ = /Z|[+-]\d\d:\d\d$/.test(normalized) ? normalized : `${normalized}Z`
+  return new Date(withZ).getTime()
+}
+function fmtShortDur(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  if (s < 60) return `${s}秒`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}分钟`
+  const h = Math.floor(m / 60)
+  const rm = m % 60
+  return h < 24 ? (rm ? `${h}小时${rm}分` : `${h}小时`) : `${Math.floor(h / 24)}天${h % 24}小时`
+}
+function waitTextForGate(g: any): string {
+  const start = parseUtcMs(g?.created_at)
+  if (isNaN(start)) return ''
+  const waited = Math.max(0, (nowMs.value - start) / 1000)
+  let out = `已等 ${fmtShortDur(waited)}`
+  const timeoutSecs = Number(g?.timeout_secs || 0)
+  if (timeoutSecs > 0) {
+    const remain = timeoutSecs - waited
+    out += remain > 0 ? ` · 剩余 ${fmtShortDur(remain)}` : ' · 即将超时'
+  }
+  return out
+}
+
+// 跨分支聚合本轮所有待审批节点（优先使用后端 run.pending_approvals，回退当前分支 steps）
+const runPendingApprovals = computed(() => {
+  const fromRun: any[] = Array.isArray(run.value?.pending_approvals) ? run.value.pending_approvals : []
+  if (fromRun.length) return fromRun
   if (!jobDetail.value) return []
-  return jobDetail.value.status === 'waiting_approval'
+  const rows = jobDetail.value.status === 'waiting_approval'
     ? jobStepRows.value.filter((s: any) => s.status === 'waiting_approval' || (s.kind === 'approval' && s.status === 'running'))
     : jobStepRows.value.filter((s: any) => s.status === 'waiting_approval')
+  return rows.map((s: any) => {
+    const g = jobApprovalGates.value.find(x => Number(x.step_index) === Number(s.index))
+    return {
+      build_id: jobDetail.value.id,
+      job_name: selectedJob.value?.job_name || selectedJob.value?.job_key || '',
+      step_index: Number(s.index),
+      step_name: s.name,
+      approvers: Array.isArray(s.meta?.approvers) ? s.meta.approvers : (g?.required_approvers || []),
+      timeout_secs: g?.timeout_secs || 86400,
+      created_at: g?.created_at || ''
+    }
+  })
 })
-function stepApprovers(s: any): string[] { return Array.isArray(s.meta?.approvers) ? s.meta.approvers : [] }
-function canApproveStep(s: any): boolean {
+const decidedGates = computed(() =>
+  jobApprovalGates.value.filter(g => g.status && g.status !== 'pending')
+)
+function canApproveList(list: string[]): boolean {
   if (session.role === 'viewer') return false
   if (session.role === 'admin') return true
-  const list = stepApprovers(s)
   return list.includes(session.username) || list.includes('role:' + session.role)
 }
-function approverText(s: any): string {
-  const list = stepApprovers(s)
+function formatApprovers(list: string[]): string {
   return list.length ? list.map((a: string) => a.startsWith('role:') ? `角色 ${a.slice(5)}` : a).join('、') : '任意管理员'
 }
-async function decideStep(stepIndex: number, approve: boolean) {
-  if (!jobDetail.value) return
+function openApprovalModal(item: any, mode: 'approve' | 'reject') {
+  approvalModal.mode = mode
+  approvalModal.buildId = item.build_id
+  approvalModal.stepIndex = Number(item.step_index)
+  approvalModal.stepName = item.step_name || `第 ${Number(item.step_index) + 1} 步`
+  approvalModal.jobName = item.job_name || ''
+  approvalModal.approvers = Array.isArray(item.approvers) ? item.approvers : []
+  approvalModal.show = true
+}
+async function confirmApprovalDecision(comment: string) {
+  approvalModal.loading = true
   try {
-    await api.post(`/builds/${jobDetail.value.id}/approval`, { step_index: stepIndex, approve })
-    message.success(approve ? '已批准，继续执行后续节点' : '已拒绝该节点')
+    await api.post(`/builds/${approvalModal.buildId}/approval`, {
+      step_index: approvalModal.stepIndex,
+      approve: approvalModal.mode === 'approve',
+      comment: comment || undefined
+    })
+    message.success(approvalModal.mode === 'approve' ? '已批准通过，工作流已继续执行' : '已拒绝该审批节点')
+    approvalModal.show = false
+    window.dispatchEvent(new CustomEvent('kf:approvals-changed'))
     startPolling()
     await refresh()
-  } catch (e) { message.error(errMsg(e)) }
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    approvalModal.loading = false
+  }
 }
 
 async function cancelSelectedJob() {
   if (!jobDetail.value) return
+  if (!await confirmDialog(dialog, { title: '取消当前分支', content: `确认取消任务分支「${selectedJob.value?.job_name || selectedJob.value?.job_key || ''}」？`, positiveText: '确认取消', negativeText: '再想想' })) return
   try {
     await api.post(`/builds/${jobDetail.value.id}/cancel`)
     message.success('已发送取消指令')
+    window.dispatchEvent(new CustomEvent('kf:approvals-changed'))
     await refresh()
   } catch (e) { message.error(errMsg(e)) }
 }
 async function cancelWholeRun() {
   if (!runId.value) return
+  if (!await confirmDialog(dialog, { title: '取消整轮运行', content: '确认取消整轮工作流运行？等待中的审批单将同步置为已取消。', positiveText: '确认取消', negativeText: '再想想' })) return
   try {
     await api.post(`/runs/${runId.value}/cancel`)
     message.success('已取消整轮工作流')
+    window.dispatchEvent(new CustomEvent('kf:approvals-changed'))
     await refresh()
   } catch (e) { message.error(errMsg(e)) }
+}
+const moreActionsOptions = computed<DropdownOption[]>(() => {
+  const opts: DropdownOption[] = []
+  if (jobDetail.value) opts.push({ key: 'retry_job', label: '重跑当前分支' })
+  if (run.value?.pipeline_id) opts.push({ key: 'rerun_all', label: '重跑整个工作流' })
+  if (isRunActive.value) {
+    if (opts.length) opts.push({ type: 'divider', key: 'd1' })
+    if (jobDetail.value && activeStatuses.includes(jobDetail.value.status) && (run.value?.jobs?.length || 0) > 1) {
+      opts.push({ key: 'cancel_job', label: '取消当前分支' })
+    }
+    opts.push({ key: 'cancel_run', label: '取消整轮运行' })
+  }
+  return opts
+})
+function onMoreAction(key: string) {
+  if (key === 'retry_job') retrySelectedJob(false)
+  else if (key === 'rerun_all') rerunWholeWorkflow()
+  else if (key === 'cancel_job') cancelSelectedJob()
+  else if (key === 'cancel_run') cancelWholeRun()
 }
 async function rerunWholeWorkflow() {
   if (!run.value?.pipeline_id) return
@@ -474,10 +582,14 @@ async function copyAiErrorContext() {
   }
 }
 
-function closeStream() { if (es) { es.close(); es = null } }
-function openStream(id: string) {
+let streamSeq = 0
+function closeStream() { streamSeq++; if (es) { es.close(); es = null } }
+async function openStream(id: string) {
   closeStream()
-  es = new EventSource(`/api/builds/${id}/logs/stream?token=${tokenQuery()}`)
+  const seq = streamSeq
+  const url = await issueTicketUrl(`/api/builds/${id}/logs/stream`)
+  if (seq !== streamSeq) return
+  es = new EventSource(url)
   es.onmessage = (ev) => {
     try {
       const item = JSON.parse(ev.data)
@@ -513,7 +625,7 @@ async function loadJob() {
   if (!selectedJobId.value) return
   try {
     const r = await api.get(`/builds/${selectedJobId.value}`)
-    jobDetail.value = r.build; jobLogs.value = r.logs || []
+    jobDetail.value = r.build; jobLogs.value = r.logs || []; jobApprovalGates.value = r.approval_gates || []
     if (jobDetail.value && activeStatuses.includes(jobDetail.value.status)) {
       if (!es) openStream(jobDetail.value.id)
     } else {
@@ -551,10 +663,12 @@ onMounted(async () => {
   await refresh()
   loading.value = false
   if (isRunActive.value) startPolling()
+  tickTimer = window.setInterval(() => { nowMs.value = Date.now() }, 30000)
   scheduleDrawChain()
 })
 onUnmounted(() => {
   stopPolling()
+  if (tickTimer) clearInterval(tickTimer)
   closeStream()
   chainResizeObs?.disconnect()
   if (chainRaf !== null) cancelAnimationFrame(chainRaf)
@@ -584,10 +698,27 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="kf-flex" style="gap:8px">
-        <n-button v-if="isRunActive" size="small" type="warning" @click="cancelWholeRun">取消整轮运行</n-button>
-        <n-button v-if="jobDetail && activeStatuses.includes(jobDetail.status) && (run?.jobs?.length || 0) > 1" size="small" type="warning" secondary @click="cancelSelectedJob">取消当前分支</n-button>
-        <n-button v-if="jobDetail" size="small" @click="retrySelectedJob(false)">重跑当前分支</n-button>
-        <n-button v-if="run?.pipeline_id" size="small" type="primary" secondary @click="rerunWholeWorkflow">重跑整个工作流</n-button>
+        <template v-if="run?.status === 'waiting_approval'">
+          <n-dropdown v-if="moreActionsOptions.length" trigger="click" placement="bottom-end" :options="moreActionsOptions" @select="onMoreAction">
+            <n-button size="small" icon-placement="right">
+              更多操作
+              <template #icon><ChevronDown :size="13" /></template>
+            </n-button>
+          </n-dropdown>
+        </template>
+        <template v-else-if="isRunActive">
+          <n-button size="small" @click="cancelWholeRun">停止运行</n-button>
+          <n-dropdown v-if="moreActionsOptions.length" trigger="click" placement="bottom-end" :options="moreActionsOptions" @select="onMoreAction">
+            <n-button size="small" icon-placement="right">
+              更多操作
+              <template #icon><ChevronDown :size="13" /></template>
+            </n-button>
+          </n-dropdown>
+        </template>
+        <template v-else>
+          <n-button v-if="jobDetail" size="small" @click="retrySelectedJob(false)">重跑当前分支</n-button>
+          <n-button v-if="run?.pipeline_id" size="small" type="primary" @click="rerunWholeWorkflow">重跑整个工作流</n-button>
+        </template>
         <n-button size="small" @click="refresh">
           <template #icon><RefreshCw :size="13" :stroke-width="1.8" /></template>
           刷新
@@ -596,27 +727,62 @@ onUnmounted(() => {
     </div>
 
     <div v-if="run">
-      <n-alert v-if="pendingApprovalSteps.length" type="warning" title="工作流已暂停，等待人工审批" style="margin-bottom:14px">
-        <div v-for="s in pendingApprovalSteps" :key="s.index" class="kf-flex" style="margin-top:8px;justify-content:space-between">
-          <span>审批节点：<b>{{ s.name }}</b>（第 {{ Number(s.index) + 1 }} 步）· 审批人：<b>{{ approverText(s) }}</b></span>
-          <div class="kf-flex">
-            <n-button size="small" type="success" :disabled="!canApproveStep(s)" @click="decideStep(Number(s.index), true)">批准通过</n-button>
-            <n-button size="small" type="error" :disabled="!canApproveStep(s)" @click="decideStep(Number(s.index), false)">拒绝</n-button>
+      <!-- 主题协调的人工审批决策卡（支持跨分支展示） -->
+      <div v-if="runPendingApprovals.length" class="kf-approval-card" style="margin-bottom:14px">
+        <div
+          v-for="(item, idx) in runPendingApprovals"
+          :key="`${item.build_id}:${item.step_index}`"
+          class="kf-approval-card-head"
+          :style="idx > 0 ? 'padding-top:10px;border-top:1px dashed var(--kf-border)' : ''"
+        >
+          <div class="kf-approval-card-left">
+            <span class="kf-approval-badge"><ShieldCheck :size="15" :stroke-width="1.9" /></span>
+            <div style="min-width:0">
+              <div class="kf-approval-title">
+                <span>等待人工审批：{{ item.step_name }}</span>
+                <n-tag v-if="item.job_name && item.job_name !== run.pipeline_name" size="tiny" :bordered="false">{{ item.job_name }}</n-tag>
+                <n-tag size="tiny" :bordered="false" type="warning">第 {{ Number(item.step_index) + 1 }} 步</n-tag>
+              </div>
+              <div class="kf-approval-meta">
+                <span>审批人：<b>{{ formatApprovers(item.approvers || []) }}</b></span>
+                <span v-if="waitTextForGate(item)" class="kf-num">· {{ waitTextForGate(item) }}</span>
+                <span v-if="!canApproveList(item.approvers || [])">· 当前账号仅可查看</span>
+                <n-button size="tiny" text type="primary" icon-placement="right" @click="router.push(`/approvals?id=wf:${item.build_id}:${item.step_index}`)">
+                  审批中心
+                  <template #icon><ArrowUpRight :size="11" /></template>
+                </n-button>
+              </div>
+            </div>
+          </div>
+          <div class="kf-flex" style="gap:8px;flex-shrink:0">
+            <n-button size="small" type="error" secondary :disabled="!canApproveList(item.approvers || [])" @click="openApprovalModal(item, 'reject')">
+              <template #icon><X :size="13" :stroke-width="2.2" /></template>
+              拒绝
+            </n-button>
+            <n-button size="small" type="primary" :disabled="!canApproveList(item.approvers || [])" @click="openApprovalModal(item, 'approve')">
+              <template #icon><Check :size="13" :stroke-width="2.2" /></template>
+              批准通过
+            </n-button>
           </div>
         </div>
-      </n-alert>
+      </div>
 
       <!-- Failure Root-Cause Summary Card -->
-      <n-alert v-if="showFailureBanner" type="error" :title="failedBannerTitle" style="margin-bottom:14px">
-        <div class="fail-box">
-          <code class="kf-mono fail-line">{{ failedSummaryLine }}</code>
-          <div class="kf-flex" style="margin-top:8px">
-            <n-button size="tiny" type="error" @click="retrySelectedJob(false)">重跑当前分支</n-button>
-            <n-button v-if="run?.pipeline_id" size="tiny" secondary @click="rerunWholeWorkflow">重跑整个工作流</n-button>
-            <n-button size="tiny" secondary @click="copyAiErrorContext">复制错误上下文给 AI</n-button>
+      <div v-if="showFailureBanner" class="kf-approval-card is-danger" style="margin-bottom:14px">
+        <div class="kf-approval-card-head">
+          <div class="kf-approval-card-left">
+            <span class="kf-approval-badge is-danger"><AlertTriangle :size="15" :stroke-width="1.9" /></span>
+            <div style="min-width:0;flex:1">
+              <div class="kf-approval-title">{{ failedBannerTitle }}</div>
+              <code class="kf-mono fail-line" style="margin-top:6px">{{ failedSummaryLine }}</code>
+            </div>
+          </div>
+          <div class="kf-flex" style="gap:6px;flex-shrink:0">
+            <n-button size="tiny" secondary @click="copyAiErrorContext">复制错误上下文</n-button>
+            <n-button size="tiny" type="error" secondary @click="retrySelectedJob(false)">重跑当前分支</n-button>
           </div>
         </div>
-      </n-alert>
+      </div>
 
       <BuildAiDiagnosis
         v-if="jobDetail && jobDetail.status === 'failed'"
@@ -764,7 +930,7 @@ onUnmounted(() => {
               <n-button v-if="selectedJob" size="tiny" text type="primary" @click="router.push('/builds?id=' + selectedJob.id)">打开构建详情 →</n-button>
             </div>
             <div class="kf-flex" style="gap:6px">
-              <n-input v-model:value="logSearch" size="small" clearable placeholder="搜索日志关键字（自动展开命中）" style="width:220px" />
+              <n-input v-model:value="logSearch" size="small" clearable placeholder="搜索日志关键字" style="width:190px" />
               <n-button v-if="stepLogGroups.length" size="small" @click="expandAllSteps(true)">
                 <template #icon><ChevronsUpDown :size="13" /></template>
                 展开
@@ -781,19 +947,33 @@ onUnmounted(() => {
           </div>
         </template>
 
+        <!-- 已处理审批结论条 -->
+        <div v-if="decidedGates.length" class="gate-history-strip">
+          <div v-for="g in decidedGates" :key="g.step_index" class="gate-history-row">
+            <n-tag size="tiny" :bordered="false" :type="g.status === 'approved' ? 'success' : g.status === 'canceled' ? 'default' : 'error'">
+              {{ g.status === 'approved' ? '审批通过' : g.status === 'rejected' ? '审批拒绝' : g.status === 'expired' ? '审批超时' : '已取消' }}
+            </n-tag>
+            <span><b>{{ g.step_name || `第 ${Number(g.step_index) + 1} 步` }}</b></span>
+            <span v-if="g.approver" class="kf-muted">· 处理人 {{ g.approver }}</span>
+            <span v-if="g.decided_at" class="kf-muted kf-num">· {{ toLocal(g.decided_at) }}</span>
+            <span v-if="g.comment" class="gate-history-comment">“{{ g.comment }}”</span>
+          </div>
+        </div>
+
         <!-- Collapsible Step-by-Step Log Waterfall -->
         <div v-if="stepLogGroups.length" class="step-log-list">
           <div v-for="g in stepLogGroups" :key="g.key" class="step-log-group" :class="{ active: selectedStepName === g.name }">
             <div class="step-log-head" @click="toggleStepOpen(g)">
               <div class="kf-flex" style="gap:8px">
-                <span class="kf-mono" style="width:12px;color:#94a3b8">{{ isStepOpen(g) ? '▾' : '▸' }}</span>
+                <ChevronDown v-if="isStepOpen(g)" :size="13" style="color:var(--kf-muted)" />
+                <ChevronRight v-else :size="13" style="color:var(--kf-muted)" />
                 <span class="step-dot" :class="'st-' + g.status" />
                 <span class="step-title">{{ g.index >= 0 ? `${g.index + 1}. ` : '' }}{{ g.name }}</span>
                 <span class="term-badge" :class="'st-' + g.status">{{ statusText[g.status] || g.status }}</span>
               </div>
-              <div class="kf-flex kf-mono" style="gap:10px;font-size:11px;color:#94a3b8">
+              <div class="kf-flex kf-num" style="gap:8px;font-size:11.5px;color:var(--kf-muted)">
                 <span>{{ g.totalLines }} 行</span>
-                <span style="color:#cbd5e1">{{ fmtMs(g.duration_ms) }}</span>
+                <span v-if="g.duration_ms > 0" style="color:var(--kf-ink-2);font-weight:500">· {{ fmtMs(g.duration_ms) }}</span>
               </div>
             </div>
             <div v-if="isStepOpen(g)" class="step-log-body">
@@ -813,6 +993,22 @@ onUnmounted(() => {
       <n-empty v-else description="点上方 job 查看单条链路" />
     </div>
     <n-empty v-else-if="!loading" description="运行记录不存在" />
+
+    <ApprovalDecisionModal
+      v-model:show="approvalModal.show"
+      :mode="approvalModal.mode"
+      kind="workflow"
+      :title="approvalModal.stepName"
+      :subtitle="run?.pipeline_name || ''"
+      :meta="[
+        { label: '项目', value: run?.project_name || '' },
+        { label: '分支', value: `${run?.branch || ''}${run?.commit_sha ? ` @${run.commit_sha.slice(0, 7)}` : ''}` },
+        { label: '任务分支', value: approvalModal.jobName },
+        { label: '发起人', value: run?.trigger_by || '' }
+      ]"
+      :loading="approvalModal.loading"
+      @confirm="confirmApprovalDecision"
+    />
   </div>
 </template>
 
@@ -820,6 +1016,7 @@ onUnmounted(() => {
 .chain-wrap {
   position: relative;
   overflow-x: auto;
+  overflow-y: hidden;
   padding: 18px 20px;
   border-radius: var(--kf-radius-sm);
   border: 1px solid var(--kf-border);
@@ -854,9 +1051,9 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 .chain-terminal.start {
-  background: var(--kf-sider-logo-bg);
-  color: var(--kf-sider-logo-ink);
-  border-color: transparent;
+  background: var(--kf-primary-soft);
+  color: var(--kf-primary);
+  border-color: var(--kf-primary-border);
 }
 .chain-stages {
   display: flex;
@@ -891,18 +1088,9 @@ onUnmounted(() => {
 .chain-job.related {
   border-color: var(--kf-primary-border);
 }
-.chain-job.st-failed {
-  border-top: 2px solid var(--kf-danger-ink);
-}
-.chain-job.st-waiting_approval {
-  border-top: 2px solid var(--kf-warn-ink);
-}
-.chain-job.st-running {
-  border-top: 2px solid var(--kf-primary);
-}
 .chain-job.active {
   border-color: var(--kf-primary);
-  box-shadow: 0 0 0 2.5px var(--kf-primary-soft);
+  box-shadow: 0 0 0 2px var(--kf-primary-soft);
 }
 .rd-port {
   position: absolute;
@@ -1038,7 +1226,29 @@ onUnmounted(() => {
 .cj-step.st-running .cj-step-time { color: var(--kf-primary); }
 
 .fail-box { margin-top: 6px; }
-.fail-line { display: block; background: #0b1120; color: #fda4af; padding: 8px 10px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+.fail-line { display: block; background: var(--kf-term-bg); color: #fda4af; border: 1px solid var(--kf-term-border); padding: 8px 10px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+
+.gate-history-strip {
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.gate-history-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--kf-radius-sm);
+  background: var(--kf-surface-soft);
+  border: 1px solid var(--kf-border);
+  font-size: 12px;
+}
+.gate-history-comment {
+  color: var(--kf-ink-2);
+  font-style: normal;
+}
 
 .dur-wrap { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--kf-border); }
 .dur-bar { height: 8px; border-radius: 99px; background: var(--kf-surface-soft); overflow: hidden; display: flex; gap: 3px; }
@@ -1049,17 +1259,17 @@ onUnmounted(() => {
 .dur-legend b { color: var(--kf-ink-2); }
 .dur-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
 
-.step-log-list { background: #0b1120; border: 1px solid var(--kf-border-strong); border-radius: var(--kf-radius); overflow: hidden; }
-.step-log-group + .step-log-group { border-top: 1px solid #1e293b; }
-.step-log-group.active .step-log-head { background: rgba(59, 130, 246, 0.16); }
-.step-log-head { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px; cursor: pointer; user-select: none; transition: background .12s; }
-.step-log-head:hover { background: #111827; }
-.step-title { color: #f1f5f9; font-size: 12px; font-weight: 600; }
-.step-dot { width: 7px; height: 7px; border-radius: 99px; background: #64748b; }
-.step-dot.st-succeeded { background: #4ade80; }
-.step-dot.st-failed { background: #f87171; }
-.step-dot.st-running { background: #60a5fa; }
-.step-dot.st-waiting_approval { background: #fbbf24; }
+.step-log-list { background: var(--kf-surface); border: 1px solid var(--kf-border); border-radius: var(--kf-radius-sm); overflow: hidden; }
+.step-log-group + .step-log-group { border-top: 1px solid var(--kf-border); }
+.step-log-group.active .step-log-head { background: var(--kf-primary-soft); }
+.step-log-head { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px; background: var(--kf-surface); cursor: pointer; user-select: none; transition: background .12s; }
+.step-log-head:hover { background: var(--kf-surface-soft); }
+.step-title { color: var(--kf-ink); font-size: 12.5px; font-weight: 600; }
+.step-dot { width: 7px; height: 7px; border-radius: 99px; background: var(--kf-muted); }
+.step-dot.st-succeeded { background: #16a34a; }
+.step-dot.st-failed { background: #ef4444; }
+.step-dot.st-running { background: var(--kf-primary); }
+.step-dot.st-waiting_approval { background: #f59e0b; }
 
 .term-badge {
   display: inline-flex;
@@ -1068,19 +1278,19 @@ onUnmounted(() => {
   border-radius: 4px;
   font-size: 10.5px;
   font-weight: 500;
-  background: rgba(148, 163, 184, 0.14);
-  color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: var(--kf-surface-soft);
+  color: var(--kf-muted);
+  border: 1px solid var(--kf-border);
 }
-.term-badge.st-succeeded { background: rgba(34, 197, 94, 0.16); color: #4ade80; border-color: rgba(74, 222, 128, 0.28); }
-.term-badge.st-failed { background: rgba(248, 113, 113, 0.16); color: #fca5a5; border-color: rgba(248, 113, 113, 0.3); }
-.term-badge.st-running { background: rgba(96, 165, 250, 0.18); color: #93c5fd; border-color: rgba(147, 197, 253, 0.32); }
-.term-badge.st-waiting_approval { background: rgba(251, 191, 36, 0.16); color: #fcd34d; border-color: rgba(252, 211, 77, 0.3); }
+.term-badge.st-succeeded { background: var(--kf-success-bg); color: var(--kf-success-ink); border-color: var(--kf-success-border); }
+.term-badge.st-failed { background: var(--kf-danger-bg); color: var(--kf-danger-ink); border-color: var(--kf-danger-border); }
+.term-badge.st-running { background: var(--kf-primary-soft); color: var(--kf-primary); border-color: var(--kf-primary-border); }
+.term-badge.st-waiting_approval { background: var(--kf-warn-bg); color: var(--kf-warn-ink); border-color: var(--kf-warn-border); }
 
-.step-log-body { padding: 6px 12px 12px; border-top: 1px solid #1e293b; max-height: 360px; overflow: auto; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 12px; line-height: 1.65; }
-.log-row { display: flex; gap: 10px; color: #cbd5e1; padding: 0 4px; border-radius: 4px; }
+.step-log-body { background: var(--kf-term-bg); padding: 8px 12px 12px; border-top: 1px solid var(--kf-term-border); max-height: 360px; overflow: auto; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 12px; line-height: 1.65; }
+.log-row { display: flex; gap: 10px; color: var(--kf-term-ink); padding: 0 4px; border-radius: 4px; }
 .log-row.is-err { color: #fda4af; background: rgba(225, 29, 72, 0.16); }
-.log-ln { width: 28px; text-align: right; color: #475569; user-select: none; flex-shrink: 0; }
-.log-ts { color: #64748b; user-select: none; flex-shrink: 0; white-space: nowrap; }
+.log-ln { width: 28px; text-align: right; color: var(--kf-term-muted); opacity: 0.7; user-select: none; flex-shrink: 0; }
+.log-ts { color: var(--kf-term-muted); user-select: none; flex-shrink: 0; white-space: nowrap; }
 .log-txt { white-space: pre-wrap; word-break: break-all; }
 </style>

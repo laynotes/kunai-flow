@@ -60,14 +60,27 @@ impl FromRequestParts<Arc<AppState>> for Auth {
     async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         let header = parts.headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
         let mut token = header.strip_prefix("Bearer ").unwrap_or("").trim().to_string();
+        let mut ticket = String::new();
         if token.is_empty() {
             if let Some(q) = parts.uri.query() {
                 for kv in q.split('&') {
-                    if let Some(v) = kv.strip_prefix("token=") {
+                    if let Some(v) = kv.strip_prefix("ticket=") {
+                        ticket = urlencoding_decode(v);
+                    } else if let Some(v) = kv.strip_prefix("token=") {
                         token = urlencoding_decode(v);
                     }
                 }
             }
+        }
+        if !ticket.is_empty() {
+            let method = parts.method.as_str();
+            if method != "GET" && method != "HEAD" {
+                return Err(AppError::forbidden("短时票据仅允许用于 GET/HEAD 流式或下载请求"));
+            }
+            return state
+                .verify_stream_ticket(&ticket)
+                .await
+                .ok_or_else(|| AppError::unauthorized("短时票据无效或已过期"));
         }
         let mut auth = match load_auth(&state.db, &token).await {
             Some(a) => a,

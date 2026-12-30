@@ -2,9 +2,9 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
-  Workflow, CheckCircle2, AlertTriangle, Clock, Plus, ArrowRight, AlertCircle
+  Workflow, CheckCircle2, AlertTriangle, Clock, Plus, ArrowRight, AlertCircle, Activity
 } from 'lucide-vue-next'
-import KfTable from '@/components/KfTable.vue'
+import KfTable from '@/components/common/KfTable.vue'
 import { api } from '@/api'
 import { toLocal, timeAgo } from '@/time'
 
@@ -16,6 +16,17 @@ const deployments = ref<any[]>([])
 const testRuns = ref<any[]>([])
 const pendingApprovals = ref<any[]>([])
 const schedules = ref<any[]>([])
+const monitors = ref<any[]>([])
+const agents = ref<any[]>([])
+
+const downMonitors = computed(() => monitors.value.filter((m: any) => m.status === 'down'))
+const monitorUpCount = computed(() => monitors.value.filter((m: any) => m.status === 'up').length)
+const onlineAgents = computed(() => agents.value.filter((a: any) => a.online))
+const avgAgentCpu = computed(() => {
+  const wm = onlineAgents.value.filter((a: any) => a.metrics && a.metrics.mem_total_bytes > 0)
+  if (!wm.length) return null
+  return (wm.reduce((s: number, a: any) => s + Number(a.metrics.cpu_percent || 0), 0) / wm.length).toFixed(0)
+})
 
 const myApprovalCount = computed(() => pendingApprovals.value.filter((p: any) => p.can_approve).length)
 const failedBuildsCount = computed(() => builds.value.filter((b: any) => b.status === 'failed').length)
@@ -110,10 +121,7 @@ const rows = computed(() => {
 })
 
 function openPendingApproval() {
-  const first = pendingApprovals.value[0]
-  if (first?.run_id) router.push('/runs/' + first.run_id)
-  else if (first?.build_id) router.push('/builds?id=' + first.build_id)
-  else router.push('/builds')
+  router.push('/approvals')
 }
 
 function openQueueItem(item: any) {
@@ -125,7 +133,7 @@ function openQueueItem(item: any) {
 
 async function load() {
   try {
-    const [b, p, d, tr, pa, rs, sc] = await Promise.all([
+    const [b, p, d, tr, pa, rs, sc, mon, ag] = await Promise.all([
       api.get('/builds').catch(() => []),
       api.get('/pipelines').catch(() => []),
       api.get('/deployments').catch(() => []),
@@ -133,10 +141,14 @@ async function load() {
       api.get('/approvals/pending').catch(() => []),
       api.get('/runs').catch(() => []),
       api.get('/scheduler/jobs').catch(() => []),
+      api.get('/monitors').catch(() => []),
+      api.get('/agents').catch(() => []),
     ])
     builds.value = b || []; pipelines.value = p || []; deployments.value = d || []
     testRuns.value = tr || []; pendingApprovals.value = pa || []
     runs.value = rs || []; schedules.value = sc || []
+    monitors.value = Array.isArray(mon) ? mon : []
+    agents.value = Array.isArray(ag) ? ag : []
   } catch { /* keep old data */ }
 }
 onMounted(load)
@@ -160,30 +172,54 @@ onMounted(load)
       </div>
     </div>
 
-    <!-- 待处理生产审批横幅 -->
+    <!-- 待处理人工审批横幅 -->
     <div v-if="pendingApprovals.length" class="approval-banner">
       <div class="approval-left">
-        <span class="approval-icon"><AlertCircle :size="17" :stroke-width="2" /></span>
+        <span class="approval-icon"><AlertCircle :size="16" :stroke-width="2" /></span>
         <div>
           <div class="approval-title">
             <span>待处理人工审批（{{ pendingApprovals.length }}）</span>
             <n-tag v-if="myApprovalCount" size="tiny" type="warning" :bordered="false">其中 {{ myApprovalCount }} 条需你放行</n-tag>
           </div>
           <div class="approval-sub">
-            {{ pendingApprovals[0].pipeline_name || pendingApprovals[0].workflow_name || '生产发布流水线' }}
-            <span class="kf-mono">#{{ String(pendingApprovals[0].run_id || pendingApprovals[0].build_id || '').slice(0, 8) }}</span>
+            <n-tag size="tiny" :bordered="false" style="margin-right:4px">
+              {{ pendingApprovals[0].kind === 'deployment' ? '环境部署' : '工作流节点' }}
+            </n-tag>
+            {{ pendingApprovals[0].project_name ? `${pendingApprovals[0].project_name} · ` : '' }}{{ pendingApprovals[0].step_name || pendingApprovals[0].pipeline_name || '发布审批' }}
+            <span class="kf-mono">#{{ String(pendingApprovals[0].deployment_id || pendingApprovals[0].run_id || pendingApprovals[0].build_id || '').slice(0, 8) }}</span>
             正在等待审批确认
           </div>
         </div>
       </div>
-      <n-button size="small" type="warning" icon-placement="right" @click="openPendingApproval">
-        进入审批
+      <n-button size="small" type="primary" secondary icon-placement="right" @click="openPendingApproval">
+        前往审批中心
         <template #icon><ArrowRight :size="13" /></template>
       </n-button>
     </div>
 
-    <!-- 3 项核心指标卡 -->
-    <div class="kf-kpi-grid">
+    <!-- 拨测异常告警横幅 -->
+    <div v-if="downMonitors.length" class="approval-banner monitor-down-banner">
+      <div class="approval-left">
+        <span class="approval-icon danger"><Activity :size="17" :stroke-width="2" /></span>
+        <div>
+          <div class="approval-title" style="color:var(--kf-danger-ink)">
+            <span>服务拨测异常（{{ downMonitors.length }} 项）</span>
+          </div>
+          <div class="approval-sub">
+            <b>{{ downMonitors[0].name }}</b>
+            <span class="kf-mono" style="margin-left:6px">{{ downMonitors[0].target }}</span>
+            <span v-if="downMonitors[0].last_error" style="margin-left:6px">· {{ downMonitors[0].last_error }}</span>
+          </div>
+        </div>
+      </div>
+      <n-button size="small" type="error" icon-placement="right" @click="router.push('/monitors')">
+        前往排查
+        <template #icon><ArrowRight :size="13" /></template>
+      </n-button>
+    </div>
+
+    <!-- 4 项核心指标卡 -->
+    <div class="kf-kpi-grid cols-4">
       <div class="kf-kpi-card clickable" @click="router.push('/pipelines')">
         <div class="kf-kpi-top">
           <span class="kf-kpi-label">活跃工作流</span>
@@ -217,6 +253,22 @@ onMounted(load)
         </div>
         <div class="kf-kpi-val" :class="failedBuildsCount ? 'danger' : ''">{{ failedBuildsCount }}</div>
         <div class="kf-kpi-foot">累计 {{ builds.length }} 次构建 · 运行中 {{ runningBuildsCount }}</div>
+      </div>
+
+      <div class="kf-kpi-card clickable" @click="router.push('/monitors')">
+        <div class="kf-kpi-top">
+          <span class="kf-kpi-label">持续监控 & 探针</span>
+          <span class="kf-kpi-icon" :class="downMonitors.length ? 'danger' : 'success'">
+            <Activity :size="15" :stroke-width="1.9" />
+          </span>
+        </div>
+        <div class="kf-kpi-val" :class="downMonitors.length ? 'danger' : monitorUpCount ? 'success' : 'muted'">
+          <template v-if="monitors.length">{{ monitorUpCount }} / {{ monitors.length }}</template>
+          <template v-else>—</template>
+        </div>
+        <div class="kf-kpi-foot">
+          探针在线 {{ onlineAgents.length }}/{{ agents.length }}<span v-if="avgAgentCpu !== null"> · CPU {{ avgAgentCpu }}%</span>
+        </div>
       </div>
     </div>
 
@@ -317,23 +369,43 @@ onMounted(load)
 
 <style scoped>
 .approval-banner {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 11px 15px;
+  padding: 11px 15px 11px 17px;
   border-radius: var(--kf-radius);
-  background: var(--kf-warn-bg);
-  border: 1px solid var(--kf-warn-border);
+  background: var(--kf-surface);
+  border: 1px solid var(--kf-border);
   margin-bottom: 14px;
+}
+.approval-banner::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--kf-warn-ink);
+}
+.monitor-down-banner::before {
+  background: var(--kf-danger-ink);
+}
+.approval-icon.danger {
+  background: var(--kf-danger-bg);
+  border-color: var(--kf-danger-border);
+  color: var(--kf-danger-ink);
 }
 .approval-left { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .approval-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--kf-warn-ink) 12%, transparent);
+  width: 30px;
+  height: 30px;
+  border-radius: var(--kf-radius-sm);
+  background: var(--kf-warn-bg);
+  border: 1px solid var(--kf-warn-border);
   color: var(--kf-warn-ink);
   display: inline-flex;
   align-items: center;
@@ -343,13 +415,13 @@ onMounted(load)
 .approval-title {
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--kf-warn-ink);
+  color: var(--kf-ink);
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.approval-sub { font-size: 12px; color: var(--kf-ink-2); margin-top: 2px; }
+.approval-sub { font-size: 12px; color: var(--kf-muted); margin-top: 2px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 
 .dash-mid-grid {
   display: grid;

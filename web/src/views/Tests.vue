@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { FlaskConical, CheckCircle2, XCircle } from 'lucide-vue-next'
-import KfTable from '@/components/KfTable.vue'
+import KfTable from '@/components/common/KfTable.vue'
 import { api, errMsg } from '@/api'
 import { toLocal } from '@/time'
 

@@ -2,12 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
-import { ChevronRight, ChevronDown, RefreshCw, Search, ExternalLink, Copy, ChevronsUpDown, ChevronsDownUp, Trash2, Sparkles } from 'lucide-vue-next'
+import { ChevronRight, ChevronDown, RefreshCw, Search, ExternalLink, Copy, ChevronsUpDown, ChevronsDownUp, Trash2, Sparkles, ShieldCheck, Check, X, ArrowUpRight } from 'lucide-vue-next'
 import { useDialog } from 'naive-ui'
-import KfTable from '@/components/KfTable.vue'
-import BuildAiDiagnosis from '@/components/BuildAiDiagnosis.vue'
+import KfTable from '@/components/common/KfTable.vue'
+import BuildAiDiagnosis from '@/components/ai/BuildAiDiagnosis.vue'
+import ApprovalDecisionModal from '@/components/common/ApprovalDecisionModal.vue'
 import { confirmDialog } from '@/confirm'
-import { api, errMsg, tokenQuery } from '@/api'
+import { api, downloadWithTicket, errMsg, issueTicketUrl } from '@/api'
 import { toLocal, timeAgo } from '@/time'
 import { session } from '@/store'
 
@@ -491,13 +492,37 @@ async function copyAllLogs() {
   }
 }
 
-async function decideStep(stepIndex: number, approve: boolean) {
+const approvalModal = ref({
+  show: false,
+  mode: 'approve' as 'approve' | 'reject',
+  stepIndex: 0,
+  stepName: '',
+  loading: false
+})
+function openBuildApprovalModal(s: any, mode: 'approve' | 'reject') {
+  approvalModal.value = {
+    show: true,
+    mode,
+    stepIndex: Number(s.index),
+    stepName: s.name || `第 ${Number(s.index) + 1} 步`,
+    loading: false
+  }
+}
+async function confirmBuildApproval(comment: string) {
   if (!detail.value) return
+  approvalModal.value.loading = true
   try {
-    await api.post(`/builds/${detail.value.id}/approval`, { step_index: stepIndex, approve })
-    message.success(approve ? '已批准，继续执行后续节点' : '已拒绝该节点')
+    await api.post(`/builds/${detail.value.id}/approval`, {
+      step_index: approvalModal.value.stepIndex,
+      approve: approvalModal.value.mode === 'approve',
+      comment: comment || undefined
+    })
+    message.success(approvalModal.value.mode === 'approve' ? '已批准，继续执行后续节点' : '已拒绝该节点')
+    approvalModal.value.show = false
+    window.dispatchEvent(new CustomEvent('kf:approvals-changed'))
     await loadDetail(detail.value.id)
   } catch (e) { message.error(errMsg(e)) }
+  finally { approvalModal.value.loading = false }
 }
 
 async function load() {
@@ -507,13 +532,18 @@ async function loadDetail(id: string) {
   const r = await api.get(`/builds/${id}`)
   detail.value = r.build; logs.value = r.logs; artifacts.value = r.artifacts.map((a: any) => ({ ...a, shortSha: a.sha256.slice(0, 12) + '…' }))
 }
+let streamSeq = 0
 function closeStream() {
+  streamSeq++
   if (es) { es.close(); es = null }
   sseConnected.value = false
 }
-function openStream(id: string) {
+async function openStream(id: string) {
   closeStream()
-  es = new EventSource(`/api/builds/${id}/logs/stream?token=${tokenQuery()}`)
+  const seq = streamSeq
+  const url = await issueTicketUrl(`/api/builds/${id}/logs/stream`)
+  if (seq !== streamSeq) return
+  es = new EventSource(url)
   sseConnected.value = true
   es.onmessage = (ev) => {
     try {
@@ -716,16 +746,37 @@ async function doDeploy() {
             <n-button v-if="detail.status === 'succeeded'" size="small" type="primary" @click="openDeploy(detail)">部署此构建</n-button>
           </div>
 
-          <n-alert v-if="pendingApprovalSteps.length" type="warning" title="工作流已暂停，等待人工审批" style="margin-bottom:14px">
-            <div v-for="s in pendingApprovalSteps" :key="s.index" class="kf-flex" style="margin-top:8px;justify-content:space-between">
-              <span>审批节点：<b>{{ s.name }}</b>（第 {{ Number(s.index) + 1 }} 步）· 审批人：<b>{{ approverText(s) }}</b></span>
-              <div class="kf-flex">
-                <n-button size="small" type="success" :disabled="!canApproveStep(s)" @click="decideStep(Number(s.index), true)">批准通过</n-button>
-                <n-button size="small" type="error" :disabled="!canApproveStep(s)" @click="decideStep(Number(s.index), false)">拒绝</n-button>
+          <div v-if="pendingApprovalSteps.length" class="kf-approval-card" style="margin-bottom:14px">
+            <div v-for="(s, idx) in pendingApprovalSteps" :key="s.index" class="kf-approval-card-head" :style="idx > 0 ? 'padding-top:10px;border-top:1px dashed var(--kf-border)' : ''">
+              <div class="kf-approval-card-left">
+                <span class="kf-approval-badge"><ShieldCheck :size="15" :stroke-width="1.9" /></span>
+                <div style="min-width:0">
+                  <div class="kf-approval-title">
+                    <span>等待人工审批：{{ s.name }}</span>
+                    <n-tag size="tiny" :bordered="false" type="warning">第 {{ Number(s.index) + 1 }} 步</n-tag>
+                  </div>
+                  <div class="kf-approval-meta">
+                    <span>审批人：<b>{{ approverText(s) }}</b></span>
+                    <span>· {{ canApproveAny ? '通过后继续执行后续节点' : '当前账号仅可查看' }}</span>
+                    <n-button size="tiny" text type="primary" icon-placement="right" @click="router.push(`/approvals?id=wf:${detail.id}:${s.index}`)">
+                      审批中心
+                      <template #icon><ArrowUpRight :size="11" /></template>
+                    </n-button>
+                  </div>
+                </div>
+              </div>
+              <div class="kf-flex" style="gap:8px;flex-shrink:0">
+                <n-button size="small" type="error" secondary :disabled="!canApproveStep(s)" @click="openBuildApprovalModal(s, 'reject')">
+                  <template #icon><X :size="13" :stroke-width="2.2" /></template>
+                  拒绝
+                </n-button>
+                <n-button size="small" type="primary" :disabled="!canApproveStep(s)" @click="openBuildApprovalModal(s, 'approve')">
+                  <template #icon><Check :size="13" :stroke-width="2.2" /></template>
+                  批准通过
+                </n-button>
               </div>
             </div>
-            <div style="font-size:12px;color:var(--kf-warn-ink);margin-top:6px">{{ canApproveAny ? '审批通过后工作流将继续执行后续节点；审批人为节点指定成员或团队管理员。' : '当前账号不在该节点的审批人名单内，仅可查看进度。' }}</div>
-          </n-alert>
+          </div>
 
           <n-tabs v-model:value="drawerTab" type="line" size="small" class="drawer-tabs">
             <n-tab-pane name="status" tab="执行状态">
@@ -763,7 +814,7 @@ async function doDeploy() {
               <n-card size="small" title="制品">
                 <KfTable :columns="artifactCols" :data="artifacts" empty="未收集到制品（可在流水线配置制品路径，如 target/*.jar）">
                   <template #cell-dl="{ row }">
-                    <a :href="`/api/artifacts/${row.id}/download?token=${tokenQuery()}`" style="color:var(--kf-primary)">下载</a>
+                    <a href="#" style="color:var(--kf-primary)" @click.prevent="downloadWithTicket(`/api/artifacts/${row.id}/download`)">下载</a>
                   </template>
                 </KfTable>
               </n-card>
@@ -897,6 +948,22 @@ async function doDeploy() {
       </n-card>
     </n-modal>
 
+    <ApprovalDecisionModal
+      v-model:show="approvalModal.show"
+      :mode="approvalModal.mode"
+      kind="workflow"
+      :title="approvalModal.stepName"
+      :subtitle="detail?.pipeline_name || ''"
+      :meta="[
+        { label: '项目', value: detail?.project_name || '' },
+        { label: '分支', value: detail?.branch || '' },
+        { label: '构建', value: detail?.id ? `#${detail.id.slice(0, 8)}` : '' },
+        { label: '触发人', value: detail?.trigger_by || '' }
+      ]"
+      :loading="approvalModal.loading"
+      @confirm="confirmBuildApproval"
+    />
+
     <n-modal v-model:show="showDep" style="width:440px">
       <n-card title="部署构建" :bordered="false" size="small">
         <n-select v-model:value="depEnvId" :options="envList.map(e => ({ label: `${e.project_name} · ${e.name} (${e.env_type})`, value: e.id }))" placeholder="选择目标环境" />
@@ -1018,8 +1085,8 @@ async function doDeploy() {
 .tl-dur { color: var(--kf-ink-2); font-weight: 500; }
 
 .tl-body {
-  background: #0b1120;
-  border-top: 1px solid #1e293b;
+  background: var(--kf-term-bg);
+  border-top: 1px solid var(--kf-term-border);
   padding: 8px 10px;
   max-height: 400px;
   overflow: auto;
@@ -1027,12 +1094,12 @@ async function doDeploy() {
   font-size: 12px;
   line-height: 1.6;
 }
-.tl-log-row { display: flex; gap: 10px; color: #cbd5e1; padding: 0 4px; border-radius: 3px; }
+.tl-log-row { display: flex; gap: 10px; color: var(--kf-term-ink); padding: 0 4px; border-radius: 3px; }
 .tl-log-row.is-err { color: #fda4af; background: rgba(225, 29, 72, 0.14); }
 .tl-log-row.is-meta { color: #93c5fd; }
-.tl-ln { width: 28px; text-align: right; color: #475569; user-select: none; flex-shrink: 0; }
-.tl-ts { color: #64748b; user-select: none; flex-shrink: 0; white-space: nowrap; }
+.tl-ln { width: 28px; text-align: right; color: var(--kf-term-muted); opacity: 0.7; user-select: none; flex-shrink: 0; }
+.tl-ts { color: var(--kf-term-muted); user-select: none; flex-shrink: 0; white-space: nowrap; }
 .tl-txt { white-space: pre-wrap; word-break: break-all; }
-.tl-empty-body { color: #94a3b8; padding: 6px 8px; }
-.tl-empty-box { color: #94a3b8; padding: 14px; }
+.tl-empty-body { color: var(--kf-term-muted); padding: 6px 8px; }
+.tl-empty-box { color: var(--kf-term-muted); padding: 14px; }
 </style>

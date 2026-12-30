@@ -6,8 +6,8 @@ import {
   Plus, Play, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
   ChevronRight, ChevronDown, RefreshCw, Search, FolderGit2, Workflow
 } from 'lucide-vue-next'
-import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
-import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
+import KfContextMenu, { type CtxItem } from '@/components/common/KfContextMenu.vue'
+import RunWorkflowModal from '@/components/flow/RunWorkflowModal.vue'
 import { api, errMsg } from '@/api'
 import { branchOptionsFrom } from '@/branch'
 import { confirmDialog } from '@/confirm'
@@ -1041,7 +1041,12 @@ async function rerunBuild(p: any, b: any) {
             <div class="kv">
               <div class="k">所属项目</div><div class="v"><span class="link" tabindex="0" role="button" @click="selectProject(selectedWorkflow.project_id)" @keydown.enter="selectProject(selectedWorkflow.project_id)">{{ projects.find((p: any) => p.id === selectedWorkflow.project_id)?.name }}</span> <span class="kf-muted kf-mono">{{ projects.find((p: any) => p.id === selectedWorkflow.project_id)?.repo_url || projects.find((p: any) => p.id === selectedWorkflow.project_id)?.local_dir }}</span></div>
               <div class="k">项目备注</div><div class="v" :class="{ 'kf-muted': !selectedProject?.note }" style="white-space:pre-wrap">{{ selectedProject?.note || '未填写' }}</div>
-              <div class="k">触发方式</div><div class="v">{{ selectedWorkflow.trigger_kind === 'webhook' ? 'Webhook' : selectedWorkflow.trigger_kind === 'cron' ? 'Cron 定时' : '手动触发' }} <n-tag v-for="cb in cronBadges(selectedWorkflow)" :key="cb" size="tiny" :bordered="false" type="warning">{{ cb }}</n-tag></div>
+              <div class="k">触发方式</div>
+              <div class="v">
+                {{ selectedWorkflow.trigger_kind === 'webhook' ? 'Webhook' : selectedWorkflow.trigger_kind === 'both' ? '手动 + Webhook' : selectedWorkflow.trigger_kind === 'cron' ? 'Cron 定时' : '手动触发' }}
+                <n-tag v-if="selectedWorkflow.webhook_branches" size="tiny" :bordered="false" type="info" class="kf-mono">{{ selectedWorkflow.webhook_branches }}</n-tag>
+                <n-tag v-for="cb in cronBadges(selectedWorkflow)" :key="cb" size="tiny" :bordered="false" type="warning">{{ cb }}</n-tag>
+              </div>
               <div class="k">工具链版本</div><div class="v">{{ Object.entries(selectedWorkflow.toolchain || {}).filter(([, v]) => v).map(([k, v]) => `${k.toUpperCase()} ${v}`).join(' · ') || '不限' }}</div>
               <div class="k">审批人</div><div class="v">{{ approvalLabel(selectedWorkflow) }}</div>
               <div class="k">工作流定义</div><div class="v kf-mono">{{ selectedWorkflow.repo_workflow_path || '平台画布 / YAML（可在编辑器切换）' }}</div>

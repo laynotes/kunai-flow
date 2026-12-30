@@ -5,6 +5,14 @@ use tokio::{io::{AsyncBufReadExt, BufReader}, process::Command};
 
 use crate::{crypto, db, state::AppState};
 
+mod deploy;
+mod qa_tests;
+
+pub use deploy::*;
+pub use qa_tests::*;
+use qa_tests::{collect_artifacts, load_project_cases, run_api_cases, run_playwright_test};
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
     pub name: String,
@@ -63,6 +71,7 @@ struct BCtx {
     resolved_agent_id: Option<String>,
     agent_os: Option<String>,
     agent_security_mode: Option<String>,
+    run_id: String,
 }
 
 impl BCtx {
@@ -837,6 +846,7 @@ pub async fn recover_interrupted_builds(state: Arc<AppState>) {
         active_ids.insert(format!("build-{}", db::col_str(r, "id")));
     }
     crate::source_cache::cleanup_orphaned(&state.cfg.data_dir, &active_ids).await;
+    recover_interrupted_deployments(&state).await;
 }
 
 pub async fn create_build(
@@ -877,22 +887,43 @@ pub async fn create_job_build(
     Ok(id)
 }
 
-/// 根据 run 下所有 job 的状态聚合 workflow_run 状态
-pub async fn refresh_run_status(state: &Arc<AppState>, run_id: &str) {
-    if run_id.is_empty() { return; }
-    let rows = sqlx::query("SELECT status FROM build WHERE run_id = $1").bind(run_id).fetch_all(&state.db).await.unwrap_or_default();
-    if rows.is_empty() { return; }
-    let (mut running, mut failed, mut canceled) = (false, false, false);
-    for r in &rows {
-        match db::col_str(r, "status").as_str() {
-            "queued" | "running" | "waiting_approval" => running = true,
+/// 聚合 run 下所有 job 状态：waiting_approval 优先于 running，便于并行分支卡审批时第一时间感知
+pub(crate) fn aggregate_run_status(statuses: &[&str]) -> &'static str {
+    if statuses.is_empty() {
+        return "queued";
+    }
+    let (mut waiting, mut running, mut failed, mut canceled) = (false, false, false, false);
+    for st in statuses {
+        match *st {
+            "waiting_approval" => waiting = true,
+            "queued" | "running" => running = true,
             "failed" => failed = true,
             "canceled" => canceled = true,
             _ => {}
         }
     }
-    let status = if running { "running" } else if failed { "failed" } else if canceled { "canceled" } else { "succeeded" };
-    sqlx::query("UPDATE workflow_run SET status = $1, finished_at = CASE WHEN $1 = 'running' THEN finished_at ELSE $2 END WHERE id = $3")
+    if waiting {
+        "waiting_approval"
+    } else if running {
+        "running"
+    } else if failed {
+        "failed"
+    } else if canceled {
+        "canceled"
+    } else {
+        "succeeded"
+    }
+}
+
+/// 根据 run 下所有 job 的状态聚合 workflow_run 状态
+pub async fn refresh_run_status(state: &Arc<AppState>, run_id: &str) {
+    if run_id.is_empty() { return; }
+    let rows = sqlx::query("SELECT status FROM build WHERE run_id = $1").bind(run_id).fetch_all(&state.db).await.unwrap_or_default();
+    if rows.is_empty() { return; }
+    let owned: Vec<String> = rows.iter().map(|r| db::col_str(r, "status")).collect();
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let status = aggregate_run_status(&refs);
+    sqlx::query("UPDATE workflow_run SET status = $1, finished_at = CASE WHEN $1 IN ('queued', 'running', 'waiting_approval') THEN finished_at ELSE $2 END WHERE id = $3")
         .bind(status).bind(db::now_ts()).bind(run_id).execute(&state.db).await.ok();
 }
 
@@ -1184,6 +1215,7 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         cancel: cancel.clone(), target_kind: target_kind.clone(), target_server,
         step_name: String::new(),
         resolved_agent_id: None, agent_os: None, agent_security_mode: None,
+        run_id: get_s("run_id"),
     };
 
     // 恢复重跑起点：若 steps_state 里已有前置成功步骤则从其之后继续
@@ -1445,11 +1477,23 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
                 continue;
             }
 
-            // 标记运行中状态并落库（前端图实时显示转圈节点）
+            // 标记运行中 / 待审批状态并落库（前端图实时显示转圈或待审节点）
+            let mut has_ready_approval = false;
             for &i in &ready {
-                states_map.insert(i, StepState { index: Some(i), name: pipeline_steps[i].name.clone(), kind: pipeline_steps[i].kind.clone(), status: "running".into(), duration_ms: 0, exit_code: 0 });
+                let st_init = if pipeline_steps[i].kind == "approval" {
+                    has_ready_approval = true;
+                    "waiting_approval"
+                } else {
+                    "running"
+                };
+                states_map.insert(i, StepState { index: Some(i), name: pipeline_steps[i].name.clone(), kind: pipeline_steps[i].kind.clone(), status: st_init.into(), duration_ms: 0, exit_code: 0 });
             }
-            sqlx::query("UPDATE build SET status = 'running', steps_state = $1 WHERE id = $2").bind(serde_json::to_string(&states_map.values().cloned().collect::<Vec<_>>()).unwrap_or_default()).bind(&build_id).execute(&state.db).await.ok();
+            let build_init_st = if has_ready_approval { "waiting_approval" } else { "running" };
+            sqlx::query("UPDATE build SET status = $1, steps_state = $2 WHERE id = $3")
+                .bind(build_init_st).bind(serde_json::to_string(&states_map.values().cloned().collect::<Vec<_>>()).unwrap_or_default()).bind(&build_id).execute(&state.db).await.ok();
+            if has_ready_approval && !ctx.run_id.is_empty() {
+                refresh_run_status(&state, &ctx.run_id).await;
+            }
 
             let outcomes = futures::future::join_all(ready.iter().map(|&i| {
                 let mut ctx = ctx.clone();
@@ -1611,11 +1655,14 @@ async fn run_with_policy(ctx: &BCtx, step: &Step, idx: usize) -> (String, i64, i
     let t0 = Instant::now();
     if step.kind == "approval" {
         let approvers = step.approvers.clone().unwrap_or_default();
+        let timeout_secs = step.timeout_secs.unwrap_or(86400).max(10);
         let who_text = if approvers.is_empty() { "管理员".to_string() } else { approvers.join("、") };
         sqlx::query("UPDATE build SET status = 'waiting_approval' WHERE id = $1").bind(&ctx.build_id).execute(&ctx.state.db).await.ok();
-        ctx.log("stdout", &format!("⏸ 进入人工审批节点「{}」，等待 {} 在构建详情中审批…", step.name, who_text)).await;
-        let r = run_approval_gate(ctx, idx, step.timeout_secs.unwrap_or(86400).max(10), &approvers).await;
+        if !ctx.run_id.is_empty() { refresh_run_status(&ctx.state, &ctx.run_id).await; }
+        ctx.log("stdout", &format!("⏸ 进入人工审批节点「{}」，等待 {} 在「审批中心」或运行详情中审批…", step.name, who_text)).await;
+        let r = run_approval_gate(ctx, idx, &step.name, timeout_secs, &approvers).await;
         sqlx::query("UPDATE build SET status = 'running' WHERE id = $1 AND status = 'waiting_approval'").bind(&ctx.build_id).execute(&ctx.state.db).await.ok();
+        if !ctx.run_id.is_empty() { refresh_run_status(&ctx.state, &ctx.run_id).await; }
         let ms = t0.elapsed().as_millis() as i64;
         return match r {
             Ok(()) => ("succeeded".into(), ms, 0, String::new()),
@@ -1647,22 +1694,131 @@ async fn run_with_policy(ctx: &BCtx, step: &Step, idx: usize) -> (String, i64, i
     ("failed".into(), t0.elapsed().as_millis() as i64, -1, "unknown".into())
 }
 
-async fn run_approval_gate(ctx: &BCtx, step_index: usize, timeout_secs: i64, approvers: &[String]) -> Result<(), String> {
+fn format_timeout_text(secs: i64) -> String {
+    if secs >= 86400 && secs % 86400 == 0 {
+        format!("{} 天", secs / 86400)
+    } else if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 { format!("{h} 小时") } else { format!("{h} 小时 {m} 分钟") }
+    } else if secs >= 60 {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
+async fn run_approval_gate(ctx: &BCtx, step_index: usize, step_name: &str, timeout_secs: i64, approvers: &[String]) -> Result<(), String> {
     // 不删除旧记录：服务重启后重新进入本节点时可沿用已批准的结论，不会要求重复审批
-    sqlx::query("INSERT INTO approval_gate (build_id, step_index, status, created_at, required_approvers) VALUES ($1, $2, 'pending', $3, $4) ON CONFLICT (build_id, step_index) DO UPDATE SET required_approvers = EXCLUDED.required_approvers")
-        .bind(&ctx.build_id).bind(step_index as i64).bind(db::now_ts()).bind(serde_json::to_string(approvers).unwrap_or_else(|_| "[]".into()))
-        .execute(&ctx.state.db).await.map_err(|e| format!("创建审批记录失败: {e}"))?;
+    let upsert = sqlx::query(
+        "INSERT INTO approval_gate (build_id, step_index, status, created_at, required_approvers, step_name, timeout_secs) \
+         VALUES ($1, $2, 'pending', $3, $4, $5, $6) \
+         ON CONFLICT (build_id, step_index) DO UPDATE \
+         SET required_approvers = EXCLUDED.required_approvers, step_name = EXCLUDED.step_name, timeout_secs = EXCLUDED.timeout_secs \
+         RETURNING status, (xmax = 0) AS is_new",
+    )
+    .bind(&ctx.build_id)
+    .bind(step_index as i64)
+    .bind(db::now_ts())
+    .bind(serde_json::to_string(approvers).unwrap_or_else(|_| "[]".into()))
+    .bind(step_name)
+    .bind(timeout_secs)
+    .fetch_one(&ctx.state.db)
+    .await
+    .map_err(|e| format!("创建审批记录失败: {e}"))?;
+
+    let init_status = db::col_str(&upsert, "status");
+    let is_new = sqlx::Row::try_get::<bool, _>(&upsert, "is_new").unwrap_or(false);
+    if init_status == "pending" && is_new {
+        let st_clone = ctx.state.clone();
+        let tid = ctx.tenant_id.clone();
+        let bid = ctx.build_id.clone();
+        let sname = step_name.to_string();
+        let who_label = if approvers.is_empty() {
+            "任意管理员".to_string()
+        } else {
+            approvers.iter().map(|a| a.strip_prefix("role:").map(|r| format!("角色 {r}")).unwrap_or_else(|| a.clone())).collect::<Vec<_>>().join("、")
+        };
+        let timeout_text = format_timeout_text(timeout_secs);
+        tokio::spawn(async move {
+            let meta = sqlx::query(
+                "SELECT b.branch, b.trigger_by, b.run_id, b.job_name, \
+                        COALESCE(NULLIF(b.pipeline_name_snap, ''), p.name, '') AS pipeline_name, \
+                        COALESCE(NULLIF(b.project_name_snap, ''), pr.name, '') AS project_name \
+                 FROM build b \
+                 LEFT JOIN pipeline p ON p.id = b.pipeline_id \
+                 LEFT JOIN project pr ON pr.id = b.project_id \
+                 WHERE b.id = $1",
+            )
+            .bind(&bid).fetch_optional(&st_clone.db).await.ok().flatten();
+            let (branch, trigger_by, run_id, job_name, pipeline_name, project_name) = if let Some(m) = meta {
+                (
+                    db::col_str(&m, "branch"),
+                    db::col_str(&m, "trigger_by"),
+                    db::col_str(&m, "run_id"),
+                    db::col_str(&m, "job_name"),
+                    db::col_str(&m, "pipeline_name"),
+                    db::col_str(&m, "project_name"),
+                )
+            } else {
+                Default::default()
+            };
+            let payload = json!({
+                "approval_kind": "工作流节点审批",
+                "project_name": project_name,
+                "pipeline_name": pipeline_name,
+                "job_name": job_name,
+                "step_name": sname,
+                "branch": branch,
+                "trigger_by": trigger_by,
+                "approvers": who_label,
+                "timeout_text": timeout_text,
+                "build_id": bid,
+                "run_id": run_id,
+            });
+            fire_alerts(&st_clone, &tid, "approval.pending", &payload).await;
+        });
+    }
+
     let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
     loop {
-        if ctx.cancelled() { return Err("已取消".into()); }
-        if Instant::now() > deadline { return Err("人工审批超时".into()); }
-        let row = sqlx::query("SELECT status, approver FROM approval_gate WHERE build_id = $1 AND step_index = $2")
+        if ctx.cancelled() {
+            sqlx::query("UPDATE approval_gate SET status = 'canceled', decided_at = $1, comment = CASE WHEN comment = '' THEN '运行已取消' ELSE comment END WHERE build_id = $2 AND step_index = $3 AND status = 'pending'")
+                .bind(db::now_ts()).bind(&ctx.build_id).bind(step_index as i64)
+                .execute(&ctx.state.db).await.ok();
+            return Err("已取消".into());
+        }
+        if Instant::now() > deadline {
+            sqlx::query("UPDATE approval_gate SET status = 'expired', decided_at = $1, comment = CASE WHEN comment = '' THEN '审批超时自动终止' ELSE comment END WHERE build_id = $2 AND step_index = $3 AND status = 'pending'")
+                .bind(db::now_ts()).bind(&ctx.build_id).bind(step_index as i64)
+                .execute(&ctx.state.db).await.ok();
+            return Err("人工审批超时".into());
+        }
+        let row = sqlx::query("SELECT status, approver, comment FROM approval_gate WHERE build_id = $1 AND step_index = $2")
             .bind(&ctx.build_id).bind(step_index as i64).fetch_optional(&ctx.state.db).await;
         if let Ok(Some(r)) = row {
             let st = db::col_str(&r, "status");
             let who = db::col_str(&r, "approver");
-            if st == "approved" { ctx.log("stdout", &format!("✔ 审批通过（审批人：{who}），继续执行后续节点")).await; return Ok(()); }
-            if st == "rejected" { return Err(format!("审批被 {who} 拒绝")); }
+            let comment = db::col_str(&r, "comment");
+            if st == "approved" {
+                let tail = if comment.trim().is_empty() { String::new() } else { format!("，意见：{}", comment.trim()) };
+                ctx.log("stdout", &format!("✔ 审批通过（审批人：{who}）{tail}，继续执行后续节点")).await;
+                return Ok(());
+            }
+            if st == "rejected" {
+                let msg = if comment.trim().is_empty() {
+                    format!("审批被 {who} 拒绝")
+                } else {
+                    format!("审批被 {who} 拒绝：{}", comment.trim())
+                };
+                return Err(msg);
+            }
+            if st == "canceled" {
+                return Err("已取消".into());
+            }
+            if st == "expired" {
+                return Err("人工审批超时".into());
+            }
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
@@ -1880,675 +2036,6 @@ async fn generate_cases_with_ai(ctx: &BCtx, openapi_ref: &str) -> Result<Vec<Str
     Ok(ids)
 }
 
-pub async fn generate_cases_standalone(
-    state: &Arc<AppState>, tenant_id: &str, project_id: &str, openapi_ref: &str, workdir: &str, build_tag: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let spec = if openapi_ref.starts_with('{') {
-        openapi_ref.to_string()
-    } else if openapi_ref.starts_with("http://") || openapi_ref.starts_with("https://") {
-        state.http.get(openapi_ref).timeout(Duration::from_secs(15)).send().await.map_err(|e| format!("OpenAPI 拉取失败: {e}"))?
-            .text().await.map_err(|e| e.to_string())?
-    } else {
-        let p = Path::new(workdir).join(openapi_ref);
-        tokio::fs::read_to_string(&p).await.map_err(|e| format!("读取 OpenAPI 文件 {} 失败: {e}", p.display()))?
-    };
-    if spec.len() > 200_000 { return Err("OpenAPI 内容超过 200KB，请裁剪后再生成".into()); }
-
-    let sys = "你是 API 测试专家。根据用户提供的 OpenAPI 规范生成确定性的 HTTP API 测试用例。只输出 JSON 数组，不要任何解释或 markdown 围栏。每个元素字段：name(string), method(GET/POST/PUT/DELETE/PATCH), path(以/开头的路径), headers(对象,可空), body(字符串,可空,合法JSON请求体), expected_status(整数)。优先覆盖正常路径、参数校验失败(400/422)、资源不存在(404)。";
-    let content = crate::ai::complete_for_tenant(state, tenant_id, sys, &format!("OpenAPI 规范如下：\n\n{spec}")).await?;
-    let arr = extract_json_array(&content)?;
-    let items = arr.as_array().ok_or("返回非数组")?;
-    let mut ids = Vec::new();
-    let tenant_id = tenant_id.to_string();
-    let suite = match build_tag {
-        Some(b) => format!("AI · {}", &b[..b.len().min(8)]),
-        None => "AI · 手动生成".to_string(),
-    };
-    for item in items.iter().take(100) {
-        let method = item.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_uppercase();
-        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
-        if !["GET", "POST", "PUT", "DELETE", "PATCH"].contains(&method.as_str()) || !path.starts_with('/') { continue; }
-        let id = db::new_id();
-        sqlx::query("INSERT INTO test_case (id, tenant_id, project_id, suite_name, name, kind, method, path, headers_json, body, expected_status, expected_contains, script, ai_generated, created_at) VALUES ($1, $2, $3, $4, $5, 'api', $6, $7, $8, $9, $10, NULL, NULL, 1, $11)")
-            .bind(&id).bind(&tenant_id).bind(&project_id).bind(&suite)
-            .bind(item.get("name").and_then(|v| v.as_str()).unwrap_or("AI case"))
-            .bind(&method).bind(&path)
-            .bind(item.get("headers").map(|h| h.to_string()).unwrap_or_else(|| "{}".into()))
-            .bind(item.get("body").and_then(|b| b.as_str()).map(str::to_string))
-            .bind(item.get("expected_status").and_then(|s| s.as_i64()).unwrap_or(200))
-            .bind(db::now_ts()).execute(&state.db).await.map_err(|e| e.to_string())?;
-        ids.push(id);
-    }
-    if ids.is_empty() { return Err("模型未产出有效 API 用例".into()); }
-    Ok(ids)
-}
-
-async fn load_project_cases(state: &Arc<AppState>, tenant_id: &str, project_id: &str) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
-    let rows = sqlx::query("SELECT * FROM test_case WHERE tenant_id = $1 AND project_id = $2 AND kind = 'api' ORDER BY created_at DESC")
-        .bind(tenant_id).bind(project_id).fetch_all(&state.db).await?;
-    Ok(rows)
-}
-
-pub async fn execute_test_cases(
-    state: &Arc<AppState>, tenant_id: &str, build_id: Option<&str>, case_ids: &[String], base_url: &str,
-    workdir: &str, env: &BTreeMap<String, String>, params: &BTreeMap<String, String>,
-) -> Result<String, String> {
-    let run_id = db::new_id();
-    let mut total = 0i64;
-    let mut passed = 0i64;
-    let b_id = build_id.map(str::to_string);
-    sqlx::query("INSERT INTO test_run (id, tenant_id, build_id, kind, status, total, passed, base_url, started_at) VALUES ($1, $2, $3, 'api', 'running', 0, 0, $4, $5)")
-        .bind(&run_id).bind(tenant_id).bind(&b_id).bind(base_url).bind(db::now_ts()).execute(&state.db).await.map_err(|e| e.to_string())?;
-
-    let kind_hint = if case_ids.is_empty() { "api" } else { "" };
-    let _ = kind_hint;
-    for cid in case_ids {
-        let row = sqlx::query("SELECT * FROM test_case WHERE id = $1 AND tenant_id = $2").bind(cid).bind(tenant_id)
-            .fetch_optional(&state.db).await.map_err(|e| e.to_string())?;
-        let Some(row) = row else { continue; };
-        let kind = db::col_str(&row, "kind");
-        let name = db::col_str(&row, "name");
-        let ai = db::col_i64(&row, "ai_generated");
-        total += 1;
-        let t0 = Instant::now();
-        let (ok, detail, evidence) = if kind == "api" {
-            run_one_api_case(state, &row, base_url, params).await
-        } else {
-            run_playwright_case(state, &row, workdir, env).await
-        };
-        let ms = t0.elapsed().as_millis() as i64;
-        if ok { passed += 1; }
-        sqlx::query("INSERT INTO test_result (id, tenant_id, run_id, case_id, name, kind, status, duration_ms, error, evidence_path, ai_generated) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
-            .bind(db::new_id()).bind(tenant_id).bind(&run_id).bind(cid).bind(&name).bind(&kind)
-            .bind(if ok { "passed" } else { "failed" }).bind(ms).bind(if ok { None } else { Some(detail) }).bind(evidence).bind(ai)
-            .execute(&state.db).await.map_err(|e| e.to_string())?;
-    }
-    let status = if total > 0 && passed == total { "succeeded" } else { "failed" };
-    sqlx::query("UPDATE test_run SET status = $1, total = $2, passed = $3, finished_at = $4 WHERE id = $5")
-        .bind(status).bind(total).bind(passed).bind(db::now_ts()).bind(&run_id).execute(&state.db).await.map_err(|e| e.to_string())?;
-    Ok(run_id)
-}
-
-async fn run_api_cases(ctx: &BCtx, ids: &[String], base_url: &str) -> Result<i32, String> {
-    let run_id = execute_test_cases(&ctx.state, &ctx.tenant_id, Some(&ctx.build_id), ids, base_url, &ctx.workdir, &ctx.env, &ctx.params).await?;
-    let row = sqlx::query("SELECT status, total, passed FROM test_run WHERE id = $1").bind(&run_id).fetch_one(&ctx.state.db).await.map_err(|e| e.to_string())?;
-    let total = db::col_i64(&row, "total");
-    let passed = db::col_i64(&row, "passed");
-    ctx.log("stdout", &format!("测试执行完成：{passed}/{total} 通过")).await;
-    if total == 0 { ctx.log("stderr", "没有可执行的测试用例").await; return Ok(1); }
-    Ok(if passed == total { 0 } else { 1 })
-}
-
-fn subst_params(s: &str, params: &BTreeMap<String, String>) -> String {
-    let mut out = s.to_string();
-    for (k, v) in params { out = out.replace(&format!("{{{{{k}}}}}"), v).replace(&format!("${{{k}}}"), v); }
-    out
-}
-
-async fn run_one_api_case(state: &Arc<AppState>, row: &sqlx::postgres::PgRow, base_url: &str, params: &BTreeMap<String, String>) -> (bool, String, Option<String>) {
-    let path = subst_params(&db::col_str(row, "path"), params);
-    let url = if path.starts_with("http://") || path.starts_with("https://") {
-        path
-    } else if !base_url.is_empty() {
-        format!("{}{}", base_url.trim_end_matches('/'), path)
-    } else {
-        return (false, "未指定测试目标 base_url（用例 path 为相对路径）".into(), None);
-    };
-    let method_str = db::col_str(row, "method");
-    let method = reqwest::Method::from_bytes(method_str.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut req = state.http.request(method, &url).timeout(Duration::from_secs(15));
-    let headers_str = db::col_str(row, "headers_json");
-    let mut has_ct = false;
-    if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&headers_str) {
-        for (k, v) in map { if k.eq_ignore_ascii_case("content-type") { has_ct = true; } req = req.header(k, subst_params(&v, params)); }
-    }
-    let body = db::col_opt(row, "body").unwrap_or_default();
-    if !body.is_empty() {
-        if !has_ct { req = req.header("Content-Type", "application/json"); }
-        req = req.body(subst_params(&body, params));
-    }
-    let expected = db::col_i64(row, "expected_status") as u16;
-    let contains = db::col_opt(row, "expected_contains");
-    match req.send().await {
-        Ok(r) => {
-            let st = r.status().as_u16();
-            let text = r.text().await.unwrap_or_default();
-            let mut ok = st == expected;
-            let mut why = if st != expected { format!("期望状态 {expected}，实际 {st}") } else { String::new() };
-            if let Some(c) = contains.filter(|c| !c.is_empty()) {
-                if !text.contains(&c) { ok = false; why = format!("响应未包含期望内容「{c}」"); }
-            }
-            if !ok {
-                // 保存失败证据 JSON 文件
-                let evid_dir = state.cfg.data_dir.join("evidence");
-                let _ = std::fs::create_dir_all(&evid_dir);
-                let fname = format!("{}.json", db::new_id());
-                let fp = evid_dir.join(&fname);
-                let snippet: String = text.chars().take(4000).collect();
-                let ev = json!({ "url": url, "method": method_str, "expected_status": expected, "actual_status": st, "body_snippet": snippet });
-                if std::fs::write(&fp, serde_json::to_string_pretty(&ev).unwrap_or_default()).is_ok() {
-                    return (false, format!("{why}（响应片段: {}）", snippet.chars().take(200).collect::<String>()), Some(fp.display().to_string()));
-                }
-                (false, why, None)
-            } else { (true, String::new(), None) }
-        }
-        Err(e) => (false, format!("请求失败 {url}: {e}"), None),
-    }
-}
-
-async fn run_playwright_test(ctx: &BCtx, step: &Step) -> Result<i32, String> {
-    let script = step.script.clone().ok_or("ui_test 缺少 script（Playwright 用例路径）")?;
-    let out_dir = ctx.state.cfg.data_dir.join("evidence").join(&ctx.build_id);
-    std::fs::create_dir_all(&out_dir).ok();
-    let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
-    let code = run_streaming_local(&ctx.state, &ctx.tenant_id, &ctx.build_id, &ctx.seq, &ctx.secrets, &ctx.step_name, &ctx.workdir, &cmd, &ctx.env, 300, &ctx.cancel).await?;
-    attach_playwright_evidence(&ctx.state, &ctx.tenant_id, &ctx.build_id, &out_dir, &script).await;
-    Ok(code)
-}
-
-async fn run_playwright_case(state: &Arc<AppState>, row: &sqlx::postgres::PgRow, workdir: &str, env: &BTreeMap<String, String>) -> (bool, String, Option<String>) {
-    let script = db::col_str(row, "script").trim().to_string();
-    if script.is_empty() { return (false, "UI 用例未配置 script 路径".into(), None); }
-    let out_dir = state.cfg.data_dir.join("evidence").join(db::col_str(row, "id"));
-    std::fs::create_dir_all(&out_dir).ok();
-    let cmd = format!("npx playwright test {} --reporter=line --output={}", shell_quote(&script), shell_quote(&out_dir.display().to_string()));
-    let cmd = with_env_prelude(&cmd, env);
-    let out = Command::new(crate::shell::bash()).arg("-lc").arg(&cmd).current_dir(workdir).envs(env.clone())
-        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output().await;
-    match out {
-        Ok(o) => {
-            let ev = find_first_evidence(&out_dir);
-            if o.status.success() { (true, String::new(), ev) }
-            else { (false, format!("Playwright 退出码 {:?}:\n{}", o.status.code(), String::from_utf8_lossy(&o.stderr).chars().take(1500).collect::<String>()), ev) }
-        }
-        Err(e) => (false, format!("启动 Playwright 失败: {e}"), None),
-    }
-}
-
-fn find_first_evidence(dir: &Path) -> Option<String> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if let Some(f) = find_first_evidence(&p) { return Some(f); }
-        } else if p.extension().map(|x| x == "png" || x == "webm").unwrap_or(false) {
-            return Some(p.display().to_string());
-        }
-    }
-    None
-}
-
-async fn attach_playwright_evidence(state: &Arc<AppState>, tenant_id: &str, build_id: &str, out_dir: &Path, script: &str) {
-    let run_id = db::new_id();
-    let found = find_first_evidence(out_dir);
-    let ok = found.is_some() || out_dir.exists();
-    sqlx::query("INSERT INTO test_run (id, tenant_id, build_id, kind, status, total, passed, base_url, started_at) VALUES ($1, $2, $3, 'ui', $4, 1, $5, NULL, $6)")
-        .bind(&run_id).bind(tenant_id).bind(build_id).bind("succeeded").bind(1).bind(db::now_ts()).execute(&state.db).await.ok();
-    sqlx::query("INSERT INTO test_result (id, tenant_id, run_id, case_id, name, kind, status, duration_ms, error, evidence_path, ai_generated) VALUES ($1, $2, $3, NULL, $4, 'ui', 'succeeded', 0, NULL, $5, 0)")
-        .bind(db::new_id()).bind(tenant_id).bind(&run_id).bind(format!("Playwright: {script}")).bind(found.clone().or_else(|| if ok { None } else { None })).execute(&state.db).await.ok();
-}
-
-async fn collect_artifacts(state: &Arc<AppState>, tenant_id: &str, build_id: &str, workdir: &str, patterns: &[String]) {
-    let dest_dir = state.cfg.data_dir.join("artifacts").join(build_id);
-    std::fs::create_dir_all(&dest_dir).ok();
-    let mut copied = 0;
-    for pat in patterns.iter().take(20) {
-        let full = format!("{}/{}", workdir.trim_end_matches('/'), pat);
-        if let Ok(paths) = glob::glob(&full) {
-            for p in paths.flatten().filter(|p| p.is_file()).take(20) {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    let base = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| db::new_id());
-                    let dest = dest_dir.join(format!("{}-{}", copied, base));
-                    if std::fs::write(&dest, &bytes).is_ok() {
-                        sqlx::query("INSERT INTO artifact (id, tenant_id, build_id, name, path, size, sha256, storage) VALUES ($1, $2, $3, $4, $5, $6, $7, 'local')")
-                            .bind(db::new_id()).bind(tenant_id).bind(build_id).bind(&base).bind(dest.display().to_string())
-                            .bind(bytes.len() as i64).bind(crypto::sha256_hex(&bytes)).execute(&state.db).await.ok();
-                        copied += 1;
-                    }
-                }
-            }
-        }
-    }
-    tracing::info!("collected {copied} artifacts for build {build_id}");
-}
-
-// ───────────────────────── 部署 / 审批 / 回滚 ─────────────────────────
-
-pub fn spawn_deployment(state: Arc<AppState>, deployment_id: String) {
-    tokio::spawn(async move {
-        if let Err(e) = execute_deployment(state, deployment_id).await {
-            tracing::error!("deployment failed: {e}");
-        }
-    });
-}
-
-async fn ensure_deploy_workdir(state: &Arc<AppState>, tenant_id: &str, workdir: &str, repo_url: &str, local_dir: &str, git_cred_id: &str, branch: &str, default_branch: &str) -> Result<(), String> {
-    if Path::new(workdir).is_dir() && std::fs::read_dir(workdir).map(|mut i| i.next().is_some()).unwrap_or(false) { return Ok(()); }
-    tokio::fs::create_dir_all(workdir).await.map_err(|e| e.to_string())?;
-    if !repo_url.is_empty() {
-        let b = if branch.is_empty() { default_branch } else { branch };
-        let c = format!("git clone --depth 1 --branch {} -- {}", shell_quote(b), shell_quote(repo_url)) + &format!(" {}", shell_quote(workdir));
-        let mut env = crate::git_auth::plain_git_env();
-        let mut guard = None;
-        if let Ok(tok) = decrypt_credential(state, tenant_id, git_cred_id).await {
-            if let Ok(ap) = crate::git_auth::make_askpass(&tok) { env = ap.env.clone(); guard = Some(ap); }
-        }
-        let out = tokio::time::timeout(Duration::from_secs(180), Command::new(crate::shell::bash()).arg("-lc").arg(&c).envs(&env).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前拉取代码超时".to_string())?.map_err(|e| e.to_string())?;
-        drop(guard);
-        if !out.status.success() { return Err(format!("部署前重新拉取代码失败: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())); }
-    } else if !local_dir.is_empty() {
-        let c = format!("rsync -a --exclude target --exclude node_modules {} {}/", shell_quote(&format!("{}/", local_dir.trim_end_matches('/'))), shell_quote(workdir));
-        let out = tokio::time::timeout(Duration::from_secs(120), Command::new(crate::shell::bash()).arg("-lc").arg(&c).stdin(std::process::Stdio::null()).output()).await.map_err(|_| "部署前同步本地源码超时".to_string())?.map_err(|e| e.to_string())?;
-        if !out.status.success() { return Err(format!("部署前同步本地源码失败: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())); }
-    } else {
-        return Err("构建工作区已清理，且项目未配置源码地址，无法重新准备".into());
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ObservePolicy {
-    pub auto_rollback: bool,
-    pub observe_secs: u64,
-    pub observe_interval_secs: u64,
-    pub observe_fail_threshold: u64,
-}
-
-pub(crate) fn parse_observe_policy(env_cfg: &Value) -> ObservePolicy {
-    let auto_rollback = env_cfg
-        .get("auto_rollback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let observe_secs = env_cfg
-        .get("observe_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-        .min(600);
-    let observe_interval_secs = env_cfg
-        .get("observe_interval_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5)
-        .clamp(2, 60);
-    let observe_fail_threshold = env_cfg
-        .get("observe_fail_threshold")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2)
-        .clamp(1, 10);
-    ObservePolicy {
-        auto_rollback,
-        observe_secs,
-        observe_interval_secs,
-        observe_fail_threshold,
-    }
-}
-
-async fn probe_deploy_health_once(
-    ctx: &BCtx,
-    health_steps: &[&Step],
-    total_steps: usize,
-    base_url: &str,
-    deploy_services: &[String],
-) -> (bool, i64, String) {
-    let started = Instant::now();
-    if !health_steps.is_empty() {
-        let mut all_ok = true;
-        let mut failed_name = String::new();
-        for hs in health_steps {
-            let code = run_step(ctx, hs, total_steps).await.unwrap_or(1);
-            if code != 0 {
-                all_ok = false;
-                if failed_name.is_empty() {
-                    failed_name = hs.name.clone();
-                }
-            }
-        }
-        let detail = if all_ok {
-            format!("{} 个健康检查步骤通过", health_steps.len())
-        } else {
-            format!("步骤「{failed_name}」未通过")
-        };
-        (all_ok, started.elapsed().as_millis() as i64, detail)
-    } else if !base_url.is_empty() {
-        match ctx.state.http.get(base_url).timeout(Duration::from_secs(8)).send().await {
-            Ok(r) => {
-                let code = r.status().as_u16();
-                let ok = r.status().is_success();
-                (ok, started.elapsed().as_millis() as i64, format!("HTTP {code}"))
-            }
-            Err(e) => (
-                false,
-                started.elapsed().as_millis() as i64,
-                format!("连接失败: {}", e.to_string().chars().take(120).collect::<String>()),
-            ),
-        }
-    } else if !deploy_services.is_empty() && ctx.target_kind == "remote" {
-        let code = do_health_check(ctx, "remote", deploy_services, None).await.unwrap_or(1);
-        let ok = code == 0;
-        (
-            ok,
-            started.elapsed().as_millis() as i64,
-            if ok { "远端服务均 active".into() } else { "存在非 active 服务".into() },
-        )
-    } else {
-        (true, 0, "无健康检查目标".into())
-    }
-}
-
-pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<(), String> {
-    let pre = sqlx::query("SELECT tenant_id, environment_id FROM deployment WHERE id = $1")
-        .bind(&dep_id).fetch_one(&state.db).await.map_err(|e| format!("deployment not found: {e}"))?;
-    let lock_tid = db::col_str(&pre, "tenant_id");
-    let lock_eid = db::col_str(&pre, "environment_id");
-    let env_lock = state.get_env_lock(&format!("{lock_tid}:{lock_eid}")).await;
-    let _env_guard = env_lock.lock_owned().await;
-
-    let row = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, e.config_json, p.steps_json, p.target_kind, p.target_server, b.workdir, b.pipeline_id, b.branch, pr.name AS project_name, pr.repo_url, pr.local_dir, pr.git_cred_id, pr.default_branch FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN build b ON b.id = d.build_id JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE d.id = $1")
-        .bind(&dep_id).fetch_one(&state.db).await.map_err(|e| format!("deployment not found: {e}"))?;
-    let get_s = |c: &str| db::col_str(&row, c);
-    let tenant_id = get_s("tenant_id");
-    let environment_id_s = get_s("environment_id");
-    let env_name_s = get_s("env_name");
-    let env_type_s = get_s("env_type");
-    let project_name_s = get_s("project_name");
-    let build_id_s = get_s("build_id");
-    let strategy_s = get_s("strategy");
-    let deployed_by_s = get_s("deployed_by");
-    let rollback_of_s = get_s("rollback_of");
-    let env_cfg: Value = serde_json::from_str(&get_s("config_json")).unwrap_or(json!({}));
-    let policy = parse_observe_policy(&env_cfg);
-    let target_kind = env_cfg.get("target_kind").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| get_s("target_kind"));
-    let target_server = env_cfg.get("target_server").and_then(|v| v.as_str()).map(str::to_string)
-        .or_else(|| { let s = get_s("target_server"); if s.is_empty() { None } else { Some(s) } });
-    let steps: Vec<Step> = serde_json::from_str(&get_s("steps_json")).unwrap_or_default();
-    let workdir = get_s("workdir");
-    let repo_url = get_s("repo_url");
-    let local_dir = get_s("local_dir");
-    let git_cred_id = get_s("git_cred_id");
-    let branch = get_s("branch");
-    let default_branch = get_s("default_branch");
-    let base_url = env_cfg.get("base_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let deploy_services: Vec<String> = env_cfg.get("services").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-
-    sqlx::query("UPDATE deployment SET status = $1, error = NULL WHERE id = $2").bind("running").bind(&dep_id).execute(&state.db).await.ok();
-
-    let ctx = BCtx {
-        state: state.clone(), tenant_id: tenant_id.clone(), build_id: format!("deploy-{dep_id}"), seq: Arc::new(AtomicI64::new(0)), secrets: Arc::new(vec![]),
-        secret_keys: Arc::new(Default::default()),
-        workdir: workdir.clone(), local_workdir: workdir.clone(), env: BTreeMap::new(), params: BTreeMap::new(),
-        branch: if branch.is_empty() { default_branch.clone() } else { branch.clone() },
-        cancel: Arc::new(AtomicBool::new(false)), target_kind, target_server, step_name: String::new(),
-        resolved_agent_id: None, agent_os: None, agent_security_mode: None,
-    };
-
-    let run: Result<Value, (String, Value)> = async {
-        if ctx.target_kind != "remote" {
-            ensure_deploy_workdir(&state, &tenant_id, &workdir, &repo_url, &local_dir, &git_cred_id, &branch, &default_branch)
-                .await
-                .map_err(|e| (e, json!({})))?;
-        }
-        let mut deploy_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "remote_action" || s.kind == "deploy").collect();
-        if deploy_steps.is_empty() {
-            deploy_steps = steps.iter().filter(|s| s.kind == "shell" && s.name.to_lowercase().contains("deploy")).collect();
-        }
-        if deploy_steps.is_empty() {
-            return Err(("流水线中未定义部署步骤（kind=remote_action 或 deploy）".into(), json!({})));
-        }
-
-        for s in &deploy_steps {
-            let code = run_step(&ctx, s, steps.len())
-                .await
-                .map_err(|e| (format!("部署步骤 {} 出错: {e}", s.name), json!({})))?;
-            if code != 0 {
-                return Err((format!("部署步骤 {} 失败 exit={code}", s.name), json!({})));
-            }
-        }
-
-        let health_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "health_check").collect();
-        let has_health_target = !health_steps.is_empty()
-            || !base_url.is_empty()
-            || (!deploy_services.is_empty() && ctx.target_kind == "remote");
-
-        if has_health_target && policy.observe_secs > 0 {
-            sqlx::query("UPDATE deployment SET status = 'observing' WHERE id = $1")
-                .bind(&dep_id).execute(&state.db).await.ok();
-            let mut samples: Vec<Value> = Vec::new();
-            let mut fail_count = 0u64;
-            let mut seq = 0u64;
-            let deadline = Instant::now() + Duration::from_secs(policy.observe_secs);
-            loop {
-                seq += 1;
-                let (sample_ok, latency_ms, detail) = probe_deploy_health_once(
-                    &ctx, &health_steps, steps.len(), &base_url, &deploy_services,
-                ).await;
-                if !sample_ok {
-                    fail_count += 1;
-                }
-                samples.push(json!({
-                    "seq": seq,
-                    "at": db::now_ts(),
-                    "ok": sample_ok,
-                    "latency_ms": latency_ms,
-                    "detail": detail,
-                }));
-                let health_obj = json!({
-                    "health_url": if base_url.is_empty() { Value::Null } else { Value::String(base_url.clone()) },
-                    "services": deploy_services,
-                    "observe_secs": policy.observe_secs,
-                    "observe_interval_secs": policy.observe_interval_secs,
-                    "observe_fail_threshold": policy.observe_fail_threshold,
-                    "fail_count": fail_count,
-                    "ok": fail_count < policy.observe_fail_threshold,
-                    "samples": samples,
-                });
-                let live_hj = serde_json::to_string(&health_obj).unwrap_or_else(|_| "{}".into());
-                sqlx::query("UPDATE deployment SET health_json = $1 WHERE id = $2")
-                    .bind(&live_hj).bind(&dep_id).execute(&state.db).await.ok();
-
-                if fail_count >= policy.observe_fail_threshold {
-                    return Err((
-                        format!("部署观察期健康检查失败（累计失败 {fail_count} 次，达到阈值 {}）", policy.observe_fail_threshold),
-                        health_obj,
-                    ));
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return Ok(health_obj);
-                }
-                let sleep_for = Duration::from_secs(policy.observe_interval_secs).min(deadline - now);
-                tokio::time::sleep(sleep_for).await;
-            }
-        }
-
-        let mut health_obj = json!({});
-        let mut healthy = true;
-        if !health_steps.is_empty() {
-            let n_h = health_steps.len();
-            for hs in &health_steps {
-                let code = run_step(&ctx, hs, steps.len()).await.unwrap_or(1);
-                if code != 0 { healthy = false; }
-            }
-            health_obj = json!({ "steps_checked": n_h, "ok": healthy });
-        } else if !base_url.is_empty() {
-            let code = do_health_check(&ctx, "local", &[], Some(base_url.clone())).await.unwrap_or(1);
-            health_obj = json!({ "health_url": base_url, "ok": code == 0 });
-            if code != 0 { healthy = false; }
-        } else if !deploy_services.is_empty() && ctx.target_kind == "remote" {
-            let code = do_health_check(&ctx, "remote", &deploy_services, None).await.unwrap_or(1);
-            health_obj = json!({ "services": deploy_services, "ok": code == 0 });
-            if code != 0 { healthy = false; }
-        }
-
-        if healthy { Ok(health_obj) } else { Err(("部署后健康检查未通过".into(), health_obj)) }
-    }.await;
-
-    let ok = run.is_ok();
-    let (err, mut health_val) = match run {
-        Ok(h) => (None, h),
-        Err((e, h)) => (Some(e), h),
-    };
-    let health_json = serde_json::to_string(&health_val).unwrap_or_else(|_| "{}".into());
-    sqlx::query("UPDATE deployment SET status = $1, error = $2, health_json = $3, finished_at = $4 WHERE id = $5")
-        .bind(if ok { "succeeded" } else { "failed" }).bind(&err).bind(&health_json).bind(db::now_ts()).bind(&dep_id)
-        .execute(&state.db).await.ok();
-    db::audit(&state.db, &tenant_id, "system", "deployment.finish", "deployment", &dep_id, if ok { "ok" } else { "failed" }, &err.clone().unwrap_or_else(|| "ok".into())).await;
-
-    // 关键：在触发通知或自动回滚前释放环境互斥锁，避免回滚任务获取 env_lock 死锁
-    drop(_env_guard);
-
-    let dep_payload = json!({
-        "deployment_id": dep_id,
-        "build_id": build_id_s,
-        "project_name": project_name_s,
-        "env_name": env_name_s,
-        "env_type": env_type_s,
-        "strategy": strategy_s,
-        "deployed_by": deployed_by_s,
-        "branch": branch,
-        "error": err,
-    });
-    if ok {
-        fire_alerts(&state, &tenant_id, "deployment.succeeded", &dep_payload).await;
-    } else {
-        fire_alerts(&state, &tenant_id, "deployment.failed", &dep_payload).await;
-        if policy.auto_rollback
-            && rollback_of_s.is_empty()
-            && strategy_s != "rollback"
-            && strategy_s != "auto_rollback"
-        {
-            let prev = sqlx::query(
-                "SELECT build_id FROM deployment WHERE environment_id = $1 AND tenant_id = $2 \
-                 AND status = 'succeeded' AND build_id != $3 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(&environment_id_s)
-            .bind(&tenant_id)
-            .bind(&build_id_s)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-            if let Some(prev_row) = prev {
-                let prev_build = db::col_str(&prev_row, "build_id");
-                if let Ok(rb_dep_id) = create_and_dispatch_deployment(
-                    &state,
-                    &tenant_id,
-                    &prev_build,
-                    &environment_id_s,
-                    "auto_rollback",
-                    "system:auto_rollback",
-                    "admin",
-                    Some(&dep_id),
-                    false,
-                ).await {
-                    if let Some(obj) = health_val.as_object_mut() {
-                        obj.insert("auto_rollback_deployment_id".into(), Value::String(rb_dep_id.clone()));
-                        obj.insert("auto_rollback_to_build".into(), Value::String(prev_build.clone()));
-                    }
-                    let updated_hj = serde_json::to_string(&health_val).unwrap_or_else(|_| "{}".into());
-                    sqlx::query("UPDATE deployment SET health_json = $1 WHERE id = $2")
-                        .bind(&updated_hj).bind(&dep_id).execute(&state.db).await.ok();
-                    db::audit(
-                        &state.db,
-                        &tenant_id,
-                        "system:auto_rollback",
-                        "deployment.auto_rollback",
-                        "deployment",
-                        &rb_dep_id,
-                        "ok",
-                        &format!("failed={dep_id} -> build={prev_build}"),
-                    ).await;
-                    let rb_payload = json!({
-                        "deployment_id": dep_id,
-                        "build_id": build_id_s,
-                        "rollback_deployment_id": rb_dep_id,
-                        "rollback_to_build": prev_build,
-                        "project_name": project_name_s,
-                        "env_name": env_name_s,
-                        "env_type": env_type_s,
-                        "strategy": "auto_rollback",
-                        "deployed_by": "system:auto_rollback",
-                        "branch": branch,
-                        "error": err,
-                    });
-                    fire_alerts(&state, &tenant_id, "deployment.auto_rollback", &rb_payload).await;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub async fn create_and_dispatch_deployment(
-    state: &Arc<AppState>, tenant_id: &str, build_id: &str, environment_id: &str,
-    strategy: &str, deployed_by: &str, role: &str, rollback_of: Option<&str>, force_approval: bool,
-) -> Result<String, String> {
-    let env_row = sqlx::query("SELECT * FROM environment WHERE id = $1 AND tenant_id = $2").bind(environment_id).bind(tenant_id)
-        .fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("环境不存在")?;
-    let env_type = db::col_str(&env_row, "env_type");
-    let env_cfg: Value = serde_json::from_str(&db::col_str(&env_row, "config_json")).unwrap_or(json!({}));
-    let project_id = db::col_str(&env_row, "project_id");
-    let cfg_approval = env_cfg.get("require_approval").and_then(|v| v.as_bool()).unwrap_or(false);
-    let need_approval = strategy != "auto_rollback"
-        && (force_approval || cfg_approval || (env_type != "test" && role != "admin"));
-
-    let dep_id = db::new_id();
-    let status = if need_approval { "awaiting_approval" } else { "queued" };
-    sqlx::query("INSERT INTO deployment (id, tenant_id, project_id, build_id, environment_id, status, strategy, rollback_of, deployed_by, health_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}', $10)")
-        .bind(&dep_id).bind(tenant_id).bind(&project_id).bind(build_id).bind(environment_id).bind(status)
-        .bind(strategy).bind(rollback_of).bind(deployed_by).bind(db::now_ts()).execute(&state.db).await.map_err(|e| e.to_string())?;
-    if need_approval {
-        db::audit(&state.db, tenant_id, deployed_by, "deployment.await_approval", "deployment", &dep_id, "ok", &format!("env_type={env_type}")).await;
-    } else {
-        spawn_deployment(state.clone(), dep_id.clone());
-    }
-    Ok(dep_id)
-}
-
-pub async fn dispatch_alert_test(state: &Arc<AppState>, tenant_id: &str, rule_id: &str) -> Result<String, String> {
-    let row = sqlx::query("SELECT * FROM alert_rule WHERE id = $1 AND tenant_id = $2").bind(rule_id).bind(tenant_id)
-        .fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("告警规则不存在")?;
-    deliver_alert(state, tenant_id, &row, "alert.test", &json!({
-        "project_name": "KunAIFlow",
-        "pipeline_name": "通知通道连通性测试",
-        "branch": "main",
-        "trigger_by": "admin",
-        "message": "这是一条来自 KunAIFlow 的测试通知卡片"
-    })).await
-}
-
-async fn deliver_alert(state: &Arc<AppState>, tenant_id: &str, rule: &sqlx::postgres::PgRow, event: &str, payload: &Value) -> Result<String, String> {
-    let channel = db::col_str(rule, "channel");
-    let target = db::col_str(rule, "target");
-    let rule_id = db::col_str(rule, "id");
-    let secret_ct = db::col_str(rule, "secret_ciphertext");
-    let secret = if !secret_ct.is_empty() {
-        crypto::open(&state.key, &secret_ct).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let (status, detail) = if channel == "email" {
-        match crate::notify::load_smtp_config(state, tenant_id).await {
-            Some(smtp_cfg) => crate::notify::send_email_notification(&smtp_cfg, &target, event, payload, true).await,
-            None => ("failed".to_string(), "尚未配置邮件 SMTP 服务器，请先在「审计与告警」配置 SMTP".to_string()),
-        }
-    } else {
-        crate::notify::send_notification(
-            &state.http, &channel, &target, &secret, tenant_id, event, payload,
-        ).await
-    };
-    sqlx::query("INSERT INTO alert_delivery (id, tenant_id, rule_id, event, channel, status, detail, ts) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-        .bind(db::new_id()).bind(tenant_id).bind(&rule_id).bind(event).bind(&channel).bind(&status).bind(&detail).bind(db::now_ts())
-        .execute(&state.db).await.ok();
-    if status == "sent" { Ok(detail) } else { Err(detail) }
-}
-
-pub async fn fire_alerts(state: &Arc<AppState>, tenant_id: &str, event: &str, payload: &Value) {
-    let Ok(rules) = sqlx::query("SELECT * FROM alert_rule WHERE tenant_id = $1 AND enabled = 1").bind(tenant_id).fetch_all(&state.db).await else { return; };
-    for r in rules {
-        let re = db::col_str(&r, "event");
-        let matched = re == "*" || re == event || (re.ends_with('*') && event.starts_with(re.trim_end_matches('*')));
-        if matched { let _ = deliver_alert(state, tenant_id, &r, event, payload).await; }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2673,5 +2160,17 @@ mod tests {
                 observe_fail_threshold: 1,
             }
         );
+    }
+
+    #[test]
+    fn aggregate_run_status_prioritizes_waiting_approval() {
+        assert_eq!(aggregate_run_status(&[]), "queued");
+        assert_eq!(aggregate_run_status(&["succeeded", "waiting_approval"]), "waiting_approval");
+        assert_eq!(aggregate_run_status(&["running", "waiting_approval"]), "waiting_approval");
+        assert_eq!(aggregate_run_status(&["failed", "waiting_approval"]), "waiting_approval");
+        assert_eq!(aggregate_run_status(&["succeeded", "running"]), "running");
+        assert_eq!(aggregate_run_status(&["succeeded", "failed"]), "failed");
+        assert_eq!(aggregate_run_status(&["succeeded", "canceled"]), "canceled");
+        assert_eq!(aggregate_run_status(&["succeeded", "warning"]), "succeeded");
     }
 }

@@ -9,9 +9,9 @@ import {
   Check, AlertTriangle, Plus, X, ArrowUp, ArrowDown, Copy, GripVertical, RotateCcw, Sparkles
 } from 'lucide-vue-next'
 
-import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
-import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
-import FlowAiAssistant from '@/components/FlowAiAssistant.vue'
+import KfContextMenu, { type CtxItem } from '@/components/common/KfContextMenu.vue'
+import RunWorkflowModal from '@/components/flow/RunWorkflowModal.vue'
+import FlowAiAssistant from '@/components/flow/FlowAiAssistant.vue'
 import { fromBackendSteps, newStep, toBackendSteps, type FlowStepModel } from '@/flowTypes'
 import { api, errMsg } from '@/api'
 import { branchOptionsFrom } from '@/branch'
@@ -113,6 +113,7 @@ function editableFingerprint(): string {
     repo_workflow_path: form.repo_workflow_path,
     concurrency_mode: form.concurrency_mode,
     concurrency_group: form.concurrency_group,
+    webhook_branches: form.webhook_branches,
     inputs: form.inputs,
     jobs: jobs.value.map(j => ({
       key: j.key,
@@ -427,6 +428,7 @@ const form = reactive({
   repo_workflow_path: '',
   concurrency_mode: 'allow' as 'allow' | 'cancel_previous' | 'queue_exclusive',
   concurrency_group: '',
+  webhook_branches: '',
   inputs: [] as InputModel[],
 })
 
@@ -1724,6 +1726,7 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
       repo_workflow_path: form.repo_workflow_path.trim(),
       concurrency_mode: form.concurrency_mode || 'allow',
       concurrency_group: form.concurrency_group.trim(),
+      webhook_branches: form.webhook_branches.trim(),
       inputs: inputsToBackend(form.inputs),
     }
     const persistJobs = multiPlan || jobs.value.some(j => j.checkout !== undefined || j.checkout_mode !== undefined)
@@ -1988,6 +1991,7 @@ function loadFromPipeline(p: any) {
     repo_workflow_path: p.repo_workflow_path || '',
     concurrency_mode: p.concurrency_mode || 'allow',
     concurrency_group: p.concurrency_group || '',
+    webhook_branches: p.webhook_branches || '',
   })
   const ctc: Record<string, string> = {}
   for (const [k, v] of Object.entries(p.toolchain || {})) {
@@ -2086,10 +2090,11 @@ async function applyRouteWorkflow() {
     default_branch: 'main',
     target: 'local',
     target_server: '',
-    trigger_kind: 'manual',
+    trigger: 'manual',
     repo_workflow_path: '',
     concurrency_mode: 'allow',
     concurrency_group: '',
+    webhook_branches: '',
     jdk: null,
     maven: null,
     node: null,
@@ -2981,8 +2986,12 @@ onBeforeUnmount(() => {
                       { label: '手动触发 (manual)', value: 'manual' },
                       { label: 'Cron 定时 (cron)', value: 'cron' },
                       { label: 'Git Webhook (webhook)', value: 'webhook' },
+                      { label: '手动 + Webhook (both)', value: 'both' },
                     ]"
                   />
+                </n-form-item>
+                <n-form-item v-if="form.trigger === 'webhook' || form.trigger === 'both'" label="Webhook 触发分支 / Tag 过滤">
+                  <n-input v-model:value="form.webhook_branches" size="small" class="kf-mono" placeholder="留空不限；如 main, release/*, tag:v*, !wip/*" />
                 </n-form-item>
                 <n-form-item label="并发控制策略">
                   <n-select
@@ -3107,6 +3116,7 @@ onBeforeUnmount(() => {
           :project-name="projectName"
           :workflow-name="form.name"
           :is-read-only="isReadOnly"
+          :visible="!inspectorCollapsed && rightPaneMode === 'ai'"
           :get-live-yaml="getLiveWorkflowYaml"
           @close="closeAiAssistant"
           @apply-yaml="onApplyAiYaml"
@@ -3266,6 +3276,18 @@ onBeforeUnmount(() => {
 .palette-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 9px; border-bottom: 1px solid var(--kf-border); }
 .palette-title { font-size: 12px; font-weight: 600; color: var(--kf-ink); padding-left: 2px; }
 .palette-scroll { flex: 1; overflow-y: auto; padding: 10px 9px; display: flex; flex-direction: column; gap: 12px; }
+.palette-scroll::-webkit-scrollbar,
+.canvas-pane::-webkit-scrollbar,
+.insp-scroll::-webkit-scrollbar { width: 4px; height: 4px; }
+.palette-scroll::-webkit-scrollbar-thumb,
+.canvas-pane::-webkit-scrollbar-thumb,
+.insp-scroll::-webkit-scrollbar-thumb { background: transparent; border-radius: 99px; }
+.palette-scroll:hover::-webkit-scrollbar-thumb,
+.canvas-pane:hover::-webkit-scrollbar-thumb,
+.insp-scroll:hover::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--kf-muted) 30%, transparent); }
+.palette-scroll::-webkit-scrollbar-thumb:hover,
+.canvas-pane::-webkit-scrollbar-thumb:hover,
+.insp-scroll::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--kf-muted) 52%, transparent); }
 .palette-grp-label { font-size: 11px; font-weight: 600; color: var(--kf-muted); margin-bottom: 5px; padding-left: 2px; }
 .palette-list { display: flex; flex-direction: column; gap: 5px; }
 .palette-item {

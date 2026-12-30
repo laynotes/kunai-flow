@@ -37,9 +37,9 @@ import {
   type AiProviderPreset,
   type LocalCliOption,
 } from '@/ai'
-import AiBrandMark from '@/components/AiBrandMark.vue'
-import McpServerPanel from '@/components/McpServerPanel.vue'
-import CallTracesPanel from '@/components/CallTracesPanel.vue'
+import AiBrandMark from '@/components/ai/AiBrandMark.vue'
+import McpServerPanel from '@/components/ai/McpServerPanel.vue'
+import CallTracesPanel from '@/components/ai/CallTracesPanel.vue'
 
 const route = useRoute()
 const router = useRouter()

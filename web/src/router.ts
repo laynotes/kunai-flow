@@ -8,6 +8,7 @@ const router = createRouter({
     { path: '/dashboard', name: '概览', component: () => import('@/views/Dashboard.vue') },
     { path: '/flow-editor', name: '工作流编辑器', component: () => import('@/views/FlowEditor.vue'), meta: { fullscreen: true } },
     { path: '/pipelines', name: '任务区', component: () => import('@/views/Pipelines.vue') },
+    { path: '/approvals', name: '审批中心', component: () => import('@/views/Approvals.vue') },
     { path: '/scheduler', name: '调度中心', component: () => import('@/views/Scheduler.vue') },
     { path: '/builds', name: '构建记录', component: () => import('@/views/Builds.vue') },
     { path: '/runs/:id', name: '运行链路', component: () => import('@/views/RunDetail.vue') },

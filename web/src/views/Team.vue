@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
-import KfTable from '@/components/KfTable.vue'
+import KfTable from '@/components/common/KfTable.vue'
 import { api, errMsg } from '@/api'
 import { session } from '@/store'
 import { toLocal } from '@/time'

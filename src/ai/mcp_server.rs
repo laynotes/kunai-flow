@@ -520,11 +520,44 @@ pub fn build_tool_catalog(policy: &str) -> Vec<Value> {
         }),
         json!({
             "name": "list_agents",
-            "description": "列出跨平台探针节点状态、标签与预授权插件动作（不含令牌哈希）",
+            "description": "列出跨平台探针节点状态、实时主机指标、标签与预授权插件动作（不含令牌哈希）",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "list_monitors",
+            "description": "列出持续拨测监控项状态、近期延迟与 24h 可用率（受项目授权范围限制）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "可选：按项目 ID 过滤" }
+                }
+            }
+        }),
+        json!({
+            "name": "diagnose_build",
+            "description": "获取构建失败的 AI 根因诊断（只读模式仅返回已缓存结果；标准模式支持按需触发诊断）",
+            "inputSchema": {
+                "type": "object",
+                "required": ["build_id"],
+                "properties": {
+                    "build_id": { "type": "string", "description": "构建 ID" },
+                    "force": { "type": "boolean", "description": "可选：标准策略下是否强制重新诊断" }
+                }
+            }
         }),
     ];
     if policy == "standard" {
+        tools.push(json!({
+            "name": "check_monitor",
+            "description": "立即执行一次指定的持续拨测监控探测（仅标准策略开放）",
+            "inputSchema": {
+                "type": "object",
+                "required": ["monitor_id"],
+                "properties": {
+                    "monitor_id": { "type": "string", "description": "监控项 ID" }
+                }
+            }
+        }));
         tools.push(json!({
             "name": "trigger_pipeline",
             "description": "触发指定流水线运行（仅标准策略开放，受项目授权范围限制）",
@@ -624,7 +657,7 @@ async fn query_sanitized_pipelines(
 
 async fn query_sanitized_agents(s: &Arc<AppState>, tenant_id: &str) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
-        "SELECT id, name, status, os, arch, hostname, labels_json, security_mode, max_concurrency, capabilities_json, last_heartbeat_at FROM agent WHERE tenant_id = $1 ORDER BY created_at DESC",
+        "SELECT id, name, status, os, arch, hostname, labels_json, security_mode, max_concurrency, capabilities_json, metrics_json, last_heartbeat_at FROM agent WHERE tenant_id = $1 ORDER BY created_at DESC",
     )
     .bind(tenant_id)
     .fetch_all(&s.db)
@@ -658,6 +691,15 @@ async fn query_sanitized_agents(s: &Arc<AppState>, tenant_id: &str) -> Result<Ve
                 })
                 .unwrap_or_default()
         };
+        let live_metrics = s.agents.get_metrics(&id).await.and_then(|m| serde_json::to_value(m).ok());
+        let db_metrics: Value = serde_json::from_str(&db::col_str(r, "metrics_json")).unwrap_or(json!({}));
+        let metrics_val = live_metrics.unwrap_or_else(|| {
+            if db_metrics.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                db_metrics
+            } else {
+                Value::Null
+            }
+        });
         out.push(json!({
             "id": id,
             "name": db::col_str(r, "name"),
@@ -670,6 +712,7 @@ async fn query_sanitized_agents(s: &Arc<AppState>, tenant_id: &str) -> Result<Ve
             "security_mode": db::col_str(r, "security_mode"),
             "max_concurrency": db::col_i64(r, "max_concurrency"),
             "plugin_actions": plugin_actions,
+            "metrics": metrics_val,
             "last_heartbeat_at": db::col_str(r, "last_heartbeat_at"),
         }));
     }
@@ -931,6 +974,172 @@ async fn execute_tool(
             }
             Err(e) => (tool_err_payload(e.clone()), "failure", e, String::new()),
         },
+        "list_monitors" => {
+            let project_filter = args.get("project_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let rows = match sqlx::query(
+                "SELECT m.*, p.name AS project_name, e.name AS env_name \
+                 FROM monitor_target m \
+                 LEFT JOIN project p ON p.id = m.project_id \
+                 LEFT JOIN environment e ON e.id = m.environment_id \
+                 WHERE m.tenant_id = $1 ORDER BY m.created_at DESC",
+            )
+            .bind(&cfg.tenant_id)
+            .fetch_all(&s.db)
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return (tool_err_payload(e.to_string()), "failure", e.to_string(), String::new()),
+            };
+            let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let uptime_rows = sqlx::query(
+                "SELECT monitor_id, COUNT(*)::BIGINT AS total, \
+                 SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END)::BIGINT AS ok_cnt \
+                 FROM monitor_check WHERE tenant_id = $1 AND checked_at >= $2 GROUP BY monitor_id",
+            )
+            .bind(&cfg.tenant_id)
+            .bind(&cutoff)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
+            let mut uptime_map: HashMap<String, f64> = HashMap::new();
+            for ur in &uptime_rows {
+                let total = db::col_i64(ur, "total");
+                let ok_cnt = db::col_i64(ur, "ok_cnt");
+                if total > 0 {
+                    uptime_map.insert(db::col_str(ur, "monitor_id"), ((ok_cnt as f64 / total as f64) * 10000.0).round() / 100.0);
+                }
+            }
+            let mut monitors = Vec::new();
+            for r in &rows {
+                let pid = db::col_str(r, "project_id");
+                if cfg.project_scope == "selected" && !check_project_allowed(&cfg.project_scope, &cfg.allowed_project_ids, &pid) {
+                    continue;
+                }
+                if !project_filter.is_empty() && pid != project_filter {
+                    continue;
+                }
+                let mid = db::col_str(r, "id");
+                monitors.push(json!({
+                    "id": mid,
+                    "name": db::col_str(r, "name"),
+                    "kind": db::col_str(r, "kind"),
+                    "target": db::col_str(r, "target"),
+                    "status": db::col_str(r, "status"),
+                    "enabled": db::col_i64(r, "enabled") != 0,
+                    "last_latency_ms": db::col_i64(r, "last_latency_ms"),
+                    "last_status_code": db::col_i64(r, "last_status_code"),
+                    "last_error": db::col_str(r, "last_error"),
+                    "last_checked_at": db::col_str(r, "last_checked_at"),
+                    "uptime_24h": uptime_map.get(&mid).copied(),
+                    "project_id": pid,
+                    "project_name": db::col_opt(r, "project_name").unwrap_or_default(),
+                    "env_name": db::col_opt(r, "env_name").unwrap_or_default(),
+                }));
+            }
+            let cnt = monitors.len();
+            (tool_ok_payload(json!({ "monitors": monitors })), "success", format!("返回 {cnt} 个拨测监控项"), String::new())
+        }
+        "check_monitor" => {
+            if cfg.policy != "standard" {
+                let msg = "POLICY_DENIED: 当前 MCP 策略为「只读模式」，未开放 check_monitor 主动拨测权限".to_string();
+                return (tool_err_payload(msg.clone()), "denied", msg, String::new());
+            }
+            let Some(mid) = args.get("monitor_id").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) else {
+                let msg = "缺少必填参数 monitor_id".to_string();
+                return (tool_err_payload(msg.clone()), "failure", msg, String::new());
+            };
+            let row = match sqlx::query("SELECT * FROM monitor_target WHERE id = $1 AND tenant_id = $2")
+                .bind(mid)
+                .bind(&cfg.tenant_id)
+                .fetch_optional(&s.db)
+                .await
+            {
+                Ok(Some(r)) => r,
+                Ok(None) => return (tool_err_payload("监控项不存在"), "failure", "监控项不存在".into(), String::new()),
+                Err(e) => return (tool_err_payload(e.to_string()), "failure", e.to_string(), String::new()),
+            };
+            let pid = db::col_str(&row, "project_id");
+            if cfg.project_scope == "selected" && !check_project_allowed(&cfg.project_scope, &cfg.allowed_project_ids, &pid) {
+                let msg = "SCOPE_DENIED: 目标监控项所属项目不在 MCP 授权范围内".to_string();
+                return (tool_err_payload(msg.clone()), "denied", msg, String::new());
+            }
+            let (outcome, next_status, next_fails, checked_at) = crate::monitor::execute_monitor_check(s, &row).await;
+            let data = json!({
+                "monitor_id": mid,
+                "ok": outcome.ok,
+                "status": next_status,
+                "consecutive_fails": next_fails,
+                "status_code": outcome.status_code,
+                "latency_ms": outcome.latency_ms,
+                "error": outcome.error,
+                "checked_at": checked_at,
+            });
+            (
+                tool_ok_payload(data),
+                "success",
+                format!("拨测完成 status={next_status} latency={}ms", outcome.latency_ms),
+                String::new(),
+            )
+        }
+        "diagnose_build" => {
+            let Some(bid) = args.get("build_id").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) else {
+                let msg = "缺少必填参数 build_id".to_string();
+                return (tool_err_payload(msg.clone()), "failure", msg, String::new());
+            };
+            let brow = match sqlx::query("SELECT project_id, run_id FROM build WHERE id = $1 AND tenant_id = $2")
+                .bind(bid)
+                .bind(&cfg.tenant_id)
+                .fetch_optional(&s.db)
+                .await
+            {
+                Ok(Some(r)) => r,
+                Ok(None) => return (tool_err_payload("构建不存在"), "failure", "构建不存在".into(), String::new()),
+                Err(e) => return (tool_err_payload(e.to_string()), "failure", e.to_string(), String::new()),
+            };
+            let pid = db::col_str(&brow, "project_id");
+            let run_id = db::col_str(&brow, "run_id");
+            if !check_project_allowed(&cfg.project_scope, &cfg.allowed_project_ids, &pid) {
+                let msg = "SCOPE_DENIED: 目标构建所属项目不在 MCP 授权范围内".to_string();
+                return (tool_err_payload(msg.clone()), "denied", msg, String::new());
+            }
+            if cfg.policy != "standard" {
+                let cached = sqlx::query("SELECT * FROM build_diagnosis WHERE build_id = $1 AND tenant_id = $2")
+                    .bind(bid)
+                    .bind(&cfg.tenant_id)
+                    .fetch_optional(&s.db)
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(row) = cached else {
+                    let msg = "当前为只读模式且该构建暂无缓存诊断结果；请切换至标准策略或先在控制台点击 AI 诊断".to_string();
+                    return (tool_err_payload(msg.clone()), "denied", msg, run_id);
+                };
+                let diag = json!({
+                    "build_id": db::col_str(&row, "build_id"),
+                    "trace_id": db::col_str(&row, "trace_id"),
+                    "model": db::col_str(&row, "model"),
+                    "category": db::col_str(&row, "category"),
+                    "summary": db::col_str(&row, "summary"),
+                    "root_cause": db::col_str(&row, "root_cause"),
+                    "suggestions": serde_json::from_str::<Value>(&db::col_str(&row, "suggestions_json")).unwrap_or(json!([])),
+                    "created_at": db::col_str(&row, "created_at"),
+                });
+                return (tool_ok_payload(json!({ "diagnosis": diag, "cached": true })), "success", "返回缓存根因诊断".into(), run_id);
+            }
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let actor = format!("mcp:{client_name}");
+            match crate::ai::run_build_diagnosis(s, &cfg.tenant_id, bid, force, &actor, true).await {
+                Ok((diag, cached)) => (
+                    tool_ok_payload(json!({ "diagnosis": diag, "cached": cached })),
+                    "success",
+                    if cached { "返回缓存根因诊断".into() } else { "已完成 AI 根因诊断".into() },
+                    run_id,
+                ),
+                Err(e) => (tool_err_payload(e.msg.clone()), "failure", e.msg, run_id),
+            }
+        }
         "trigger_pipeline" => {
             if cfg.policy != "standard" {
                 let msg = "POLICY_DENIED: 当前 MCP 策略为「只读模式」，未开放 trigger_pipeline 触发权限".to_string();
@@ -1691,13 +1900,17 @@ mod tests {
     fn tool_catalog_enforces_lean_safe_scope() {
         let ro = build_tool_catalog("readonly");
         let ro_names: Vec<&str> = ro.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect();
-        assert_eq!(ro_names.len(), 9);
+        assert_eq!(ro_names.len(), 11);
         assert!(!ro_names.contains(&"trigger_pipeline"));
+        assert!(!ro_names.contains(&"check_monitor"));
+        assert!(ro_names.contains(&"list_monitors"));
+        assert!(ro_names.contains(&"diagnose_build"));
 
         let std = build_tool_catalog("standard");
         let std_names: Vec<&str> = std.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect();
-        assert_eq!(std_names.len(), 10);
+        assert_eq!(std_names.len(), 13);
         assert!(std_names.contains(&"trigger_pipeline"));
+        assert!(std_names.contains(&"check_monitor"));
 
         for name in std_names {
             assert!(!name.contains("upsert"), "unexpected mutation tool: {name}");

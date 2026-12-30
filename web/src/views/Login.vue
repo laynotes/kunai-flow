@@ -5,7 +5,7 @@ import { useMessage } from 'naive-ui'
 import { ShieldCheck } from 'lucide-vue-next'
 import { api, errMsg } from '@/api'
 import { setSessionFromUser } from '@/store'
-import BrandLogo from '@/components/BrandLogo.vue'
+import BrandLogo from '@/components/common/BrandLogo.vue'
 
 const router = useRouter()
 const message = useMessage()

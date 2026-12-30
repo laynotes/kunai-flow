@@ -13,6 +13,7 @@ pub struct Config {
     pub max_concurrent_builds: usize,
     pub web_dir: PathBuf,
     pub public_url: String,
+    pub cors_origins: Vec<String>,
 }
 
 impl Config {
@@ -43,6 +44,12 @@ impl Config {
             max_concurrent_builds: std::env::var("KUNAIFLOW_MAX_CONCURRENT_BUILDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4),
             web_dir: std::env::var("KUNAIFLOW_WEB_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("web/dist")),
             public_url: std::env::var("KUNAIFLOW_PUBLIC_URL").unwrap_or_default().trim().trim_end_matches('/').to_string(),
+            cors_origins: std::env::var("KUNAIFLOW_CORS_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
     }
 }

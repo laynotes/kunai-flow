@@ -6,6 +6,7 @@ import type { DropdownOption, MenuOption } from 'naive-ui'
 import {
   LayoutDashboard,
   FolderKanban,
+  ClipboardCheck,
   Hammer,
   Rocket,
   Activity,
@@ -42,9 +43,9 @@ import {
   UI_STYLE_OPTIONS,
   type UiStyle
 } from './store'
-import CommandPalette from './components/CommandPalette.vue'
-import RunWorkflowModal from './components/RunWorkflowModal.vue'
-import BrandLogo from './components/BrandLogo.vue'
+import CommandPalette from './components/common/CommandPalette.vue'
+import RunWorkflowModal from './components/flow/RunWorkflowModal.vue'
+import BrandLogo from './components/common/BrandLogo.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -84,8 +85,12 @@ async function loadMe() {
 onMounted(() => {
   loadMe()
   approvalTimer = window.setInterval(loadPendingApprovals, 15000)
+  window.addEventListener('kf:approvals-changed', loadPendingApprovals)
 })
-onUnmounted(() => { if (approvalTimer) clearInterval(approvalTimer) })
+onUnmounted(() => {
+  if (approvalTimer) clearInterval(approvalTimer)
+  window.removeEventListener('kf:approvals-changed', loadPendingApprovals)
+})
 watch(isLogin, (v) => { if (!v) loadMe() })
 
 function onCmdTriggerPipeline(p: any) {
@@ -111,6 +116,7 @@ async function changePw() {
   try {
     await api.post('/auth/change-password', { old_password: oldPw.value, new_password: newPw.value })
     message.success('密码已更新')
+    session.defaultPassword = false
     showPw.value = false
     oldPw.value = ''; newPw.value = ''
   } catch (e) { message.error(errMsg(e)) }
@@ -123,10 +129,22 @@ async function logout() {
 
 const iconRender = (comp: Component) => () => h(comp, { size: 16, strokeWidth: 1.8 })
 
-const groupedMenuOptions: MenuOption[] = [
+const groupedMenuOptions = computed<MenuOption[]>(() => [
   { type: 'group', label: '工作台', key: 'g1', children: [
     { label: '概览', key: '/dashboard', icon: iconRender(LayoutDashboard) },
     { label: '任务区', key: '/pipelines', icon: iconRender(FolderKanban) },
+    {
+      label: siderCollapsed.value
+        ? '审批中心'
+        : () => h('div', { class: 'kf-menu-badge-row' }, [
+            h('span', '审批中心'),
+            pendingCount.value > 0
+              ? h('span', { class: 'kf-menu-badge kf-num' }, String(pendingCount.value))
+              : null
+          ]),
+      key: '/approvals',
+      icon: iconRender(ClipboardCheck)
+    },
     { label: '构建记录', key: '/builds', icon: iconRender(Hammer) }
   ] },
   { type: 'group', label: '发布与质量', key: 'g2', children: [
@@ -142,11 +160,12 @@ const groupedMenuOptions: MenuOption[] = [
     { label: '团队与权限', key: '/team', icon: iconRender(Users) },
     { label: '审计与告警', key: '/audit', icon: iconRender(ShieldCheck) }
   ] }
-]
+])
 
 const GROUP_MAP: Record<string, string> = {
   '/dashboard': '工作台',
   '/pipelines': '工作台',
+  '/approvals': '工作台',
   '/builds': '工作台',
   '/deployments': '发布与质量',
   '/monitors': '发布与质量',
@@ -165,9 +184,9 @@ const currentGroup = computed(() => {
 
 // 收起时把分组拍平成顶层菜单项：naive-ui 只对 level 0 的 collapsed item 显示 hover tooltip
 const menuOptions = computed<MenuOption[]>(() => {
-  if (!siderCollapsed.value) return groupedMenuOptions
+  if (!siderCollapsed.value) return groupedMenuOptions.value
   const flat: MenuOption[] = []
-  groupedMenuOptions.forEach((g, gi) => {
+  groupedMenuOptions.value.forEach((g, gi) => {
     if (gi > 0) flat.push({ type: 'divider', key: 'menu-divider-' + gi })
     flat.push(...(((g as any).children || []) as MenuOption[]))
   })
@@ -291,10 +310,21 @@ function onUserMenu(k: string) {
                 v-if="pendingCount"
                 type="button"
                 class="kf-approval-pill"
-                @click="router.push('/builds')"
+                title="前往审批中心处理待审批项"
+                @click="router.push('/approvals')"
               >
                 <AlertCircle :size="13" :stroke-width="2" />
                 <span>{{ pendingCount }} 个待审批</span>
+              </button>
+              <button
+                v-if="session.defaultPassword"
+                type="button"
+                class="kf-approval-pill kf-default-pw-pill"
+                title="当前仍在使用初始默认密码，建议立即修改"
+                @click="showPw = true"
+              >
+                <KeyRound :size="12" :stroke-width="2" />
+                <span>默认密码未修改</span>
               </button>
             </div>
 
@@ -490,19 +520,51 @@ function onUserMenu(k: string) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
+  padding: 2.5px 9px;
   border-radius: 999px;
   border: 1px solid var(--kf-warn-border);
-  background: var(--kf-warn-bg);
+  background: var(--kf-surface);
   color: var(--kf-warn-ink);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   margin-left: 4px;
-  transition: filter 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
 }
-.kf-approval-pill:hover { filter: brightness(0.96); }
+.kf-approval-pill:hover {
+  background: var(--kf-warn-bg);
+}
+.kf-default-pw-pill {
+  border-color: var(--kf-danger-border);
+  background: var(--kf-surface);
+  color: var(--kf-danger-ink);
+}
+.kf-default-pw-pill:hover {
+  background: var(--kf-danger-bg);
+}
+:deep(.kf-menu-badge-row) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+:deep(.kf-menu-badge) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--kf-warn-bg);
+  color: var(--kf-warn-ink);
+  border: 1px solid var(--kf-warn-border);
+}
 
 .kf-cmd-trigger {
   display: inline-flex;

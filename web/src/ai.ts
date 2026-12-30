@@ -107,6 +107,8 @@ export interface AiChatMessage {
   seq?: number
   role: 'user' | 'assistant'
   content: string
+  raw_prompt?: string
+  quotes?: string[]
   reasoning?: string
   workflow_yaml?: string
   workflow_summary?: WorkflowSummary | null
@@ -116,6 +118,57 @@ export interface AiChatMessage {
   error?: string
   applied?: boolean
   created_at?: string
+}
+
+export interface MemberAiPref {
+  provider_id: string
+  model: string
+  reasoning_effort: string
+}
+
+export interface EffectiveAiSelection {
+  mode: 'api' | 'local_cli'
+  provider_id: string
+  model: string
+  local_command: string
+  local_model: string
+  reasoning_effort: string
+  provider: AiProviderItem | null
+  is_env_fallback: boolean
+}
+
+function memberPrefStorageKey(): string {
+  const tenant = localStorage.getItem('kf_tenant') || 'default'
+  const user = localStorage.getItem('kf_username') || 'anon'
+  return `kf_ai_member_pref:${tenant}:${user}`
+}
+
+export function composeQuotedPrompt(quotes: string[], text: string): string {
+  const cleanQuotes = quotes.map(q => q.trim()).filter(Boolean)
+  if (!cleanQuotes.length) return text
+  const blocks = cleanQuotes.map(q => q.split(/\r?\n/).map(line => `> ${line}`).join('\n'))
+  return `${blocks.join('\n\n')}\n\n${text}`
+}
+
+export function splitQuotedPrompt(raw: string): { quotes: string[]; text: string } {
+  if (!raw || !raw.startsWith('>')) return { quotes: [], text: raw || '' }
+  const lines = raw.split(/\r?\n/)
+  const quotes: string[] = []
+  let i = 0
+  while (i < lines.length && lines[i].startsWith('>')) {
+    const qLines: string[] = []
+    while (i < lines.length && lines[i].startsWith('>')) {
+      qLines.push(lines[i].replace(/^>\s?/, ''))
+      i++
+    }
+    const q = qLines.join('\n').trim()
+    if (q) quotes.push(q)
+    if (i < lines.length && lines[i].trim() === '') i++
+    else break
+  }
+  const rest = lines.slice(i).join('\n').trim()
+  if (!quotes.length || !rest) return { quotes: [], text: raw }
+  return { quotes, text: rest }
 }
 
 export interface AiProviderPreset {
@@ -349,24 +402,115 @@ export const aiState = reactive({
   cliEnriched: false,
   settings: null as AiSettingsPayload | null,
   localClis: [] as LocalCliOption[],
+  memberPref: null as MemberAiPref | null,
 })
 
-export function activeAiLabel(): string {
+export function loadMemberAiPref(): MemberAiPref | null {
+  try {
+    const raw = localStorage.getItem(memberPrefStorageKey())
+    if (!raw) {
+      aiState.memberPref = null
+      return null
+    }
+    const parsed = JSON.parse(raw)
+    aiState.memberPref = {
+      provider_id: String(parsed?.provider_id || ''),
+      model: String(parsed?.model || ''),
+      reasoning_effort: String(parsed?.reasoning_effort || ''),
+    }
+    return aiState.memberPref
+  } catch {
+    aiState.memberPref = null
+    return null
+  }
+}
+
+export function setMemberAiPref(patch: Partial<MemberAiPref>): MemberAiPref {
+  const base = aiState.memberPref || loadMemberAiPref() || {
+    provider_id: '',
+    model: '',
+    reasoning_effort: '',
+  }
+  const next: MemberAiPref = {
+    provider_id: patch.provider_id !== undefined ? patch.provider_id : base.provider_id,
+    model: patch.model !== undefined ? patch.model : base.model,
+    reasoning_effort: patch.reasoning_effort !== undefined ? patch.reasoning_effort : base.reasoning_effort,
+  }
+  aiState.memberPref = next
+  try {
+    localStorage.setItem(memberPrefStorageKey(), JSON.stringify(next))
+  } catch { /* ignore */ }
+  return next
+}
+
+export function resolveEffectiveAiSelection(): EffectiveAiSelection | null {
   const s = aiState.settings
-  if (!s) return '未配置模型'
-  if (s.mode === 'local_cli' && s.local_command) {
-    const cli = aiState.localClis.find(c => c.command === s.local_command)
-    const label = cli?.label || s.local_command
-    const model = s.local_model || '默认模型'
-    return `${label} · ${model}`
+  if (!s) return null
+  if (s.is_admin) {
+    if (s.mode === 'local_cli' && s.local_command) {
+      return {
+        mode: 'local_cli',
+        provider_id: '',
+        model: s.local_model || '',
+        local_command: s.local_command,
+        local_model: s.local_model || '',
+        reasoning_effort: s.reasoning_effort || '',
+        provider: null,
+        is_env_fallback: false,
+      }
+    }
+    const p = s.providers.find(x => x.id === s.active_provider_id) || s.providers[0] || null
+    const model = p
+      ? ((s.active_provider_id === p.id && s.active_model) || p.default_model || p.models[0] || '')
+      : (s.env_fallback?.model || '')
+    return {
+      mode: 'api',
+      provider_id: p?.id || '',
+      model,
+      local_command: '',
+      local_model: '',
+      reasoning_effort: s.reasoning_effort || '',
+      provider: p,
+      is_env_fallback: !p && !!s.env_fallback?.configured,
+    }
   }
-  const active = s.providers.find(p => p.id === s.active_provider_id) || s.providers[0]
-  if (active) {
-    const model = (s.active_provider_id === active.id && s.active_model) || active.default_model || active.models[0] || '未选模型'
-    return `${active.name} · ${model}`
+  const pref = aiState.memberPref
+  const p = (pref?.provider_id && s.providers.find(x => x.id === pref.provider_id))
+    || s.providers.find(x => x.id === s.active_provider_id)
+    || s.providers[0]
+    || null
+  const model = p
+    ? ((pref?.provider_id === p.id && pref.model)
+      || (s.active_provider_id === p.id && s.active_model)
+      || p.default_model
+      || p.models[0]
+      || '')
+    : (s.env_fallback?.model || '')
+  return {
+    mode: 'api',
+    provider_id: p?.id || '',
+    model,
+    local_command: '',
+    local_model: '',
+    reasoning_effort: (pref && pref.reasoning_effort !== undefined ? pref.reasoning_effort : '') || s.reasoning_effort || '',
+    provider: p,
+    is_env_fallback: !p && !!s.env_fallback?.configured,
   }
-  if (s.env_fallback?.configured) {
-    return `KunAIProxy (默认) · ${s.env_fallback.model || '自动检测'}`
+}
+
+export function activeAiLabel(): string {
+  const eff = resolveEffectiveAiSelection()
+  if (!eff) return '未配置模型'
+  if (eff.mode === 'local_cli' && eff.local_command) {
+    const cli = aiState.localClis.find(c => c.command === eff.local_command)
+    const label = cli?.label || eff.local_command
+    return `${label} · ${eff.local_model || '默认模型'}`
+  }
+  if (eff.provider) {
+    return `${eff.provider.name} · ${eff.model || '未选模型'}`
+  }
+  if (eff.is_env_fallback) {
+    return `KunAIProxy (默认) · ${eff.model || '自动检测'}`
   }
   return '未配置模型'
 }
@@ -376,6 +520,7 @@ export async function loadAiSettings(): Promise<AiSettingsPayload | null> {
   try {
     const data = await api.get('/ai/settings') as AiSettingsPayload
     aiState.settings = data
+    if (!data.is_admin) loadMemberAiPref()
     aiState.loaded = true
     return data
   } finally {
@@ -524,7 +669,8 @@ export function renderSafeMarkdown(raw: string, stripWorkflowYaml = false): stri
     const isWf = (lang === 'yaml' || lang === 'yml' || lang === '') &&
       (code.startsWith('jobs:') || code.includes('\njobs:') || code.startsWith('steps:') || code.includes('\nsteps:'))
     if (!(stripWorkflowYaml && isWf)) {
-      parts.push(`<pre class="ai-code-block">${lang ? `<span class="ai-code-lang">${escapeHtml(lang)}</span>` : ''}<code>${escapeHtml(code.trimEnd())}</code></pre>`)
+      const langLabel = lang ? escapeHtml(lang) : 'code'
+      parts.push(`<div class="ai-code-wrap"><div class="ai-code-head"><span class="ai-code-lang">${langLabel}</span><button type="button" class="ai-code-copy-btn" data-copy-code="1">复制</button></div><pre class="ai-code-block"><code>${escapeHtml(code.trimEnd())}</code></pre></div>`)
     }
     lastIndex = fenceRe.lastIndex
   }

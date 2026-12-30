@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
-import KfTable from '@/components/KfTable.vue'
-import { api, errMsg, tokenQuery } from '@/api'
+import KfTable from '@/components/common/KfTable.vue'
+import { api, downloadWithTicket, errMsg } from '@/api'
 import { session } from '@/store'
 import { toLocal } from '@/time'
 
@@ -191,6 +191,7 @@ const eventOptions = [
   { label: '部署失败 (deployment.failed)', value: 'deployment.failed' },
   { label: '部署成功 (deployment.succeeded)', value: 'deployment.succeeded' },
   { label: '触发自动回滚 (deployment.auto_rollback)', value: 'deployment.auto_rollback' },
+  { label: '待人工审批 (approval.pending)', value: 'approval.pending' },
   { label: '服务拨测告警 (monitor.down)', value: 'monitor.down' },
   { label: '服务拨测恢复 (monitor.recovered)', value: 'monitor.recovered' },
 ]
@@ -272,7 +273,7 @@ onMounted(() => { loadAudit(); loadRules(); loadSmtpConfig() })
           </n-tag>
         </n-button>
         <n-button size="small" type="primary" @click="openRuleModal()">新增告警规则</n-button>
-        <a v-if="session.role === 'admin'" :href="`/api/audit/export?token=${tokenQuery()}`"><n-button size="small">导出审计 CSV</n-button></a>
+        <n-button v-if="session.role === 'admin'" size="small" @click="downloadWithTicket('/api/audit/export')">导出审计 CSV</n-button>
       </div>
     </div>
 

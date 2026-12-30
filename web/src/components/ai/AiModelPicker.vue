@@ -11,6 +11,8 @@ import {
   loadLocalClis,
   resolveBrandFromCommand,
   resolveBrandFromProvider,
+  resolveEffectiveAiSelection,
+  setMemberAiPref,
   type BrandKind,
 } from '@/ai'
 import AiBrandMark from './AiBrandMark.vue'
@@ -52,19 +54,21 @@ const fetchError = ref('')
 
 const settings = computed(() => aiState.settings)
 const isAdmin = computed(() => !!settings.value?.is_admin)
+const effectiveSel = computed(() => resolveEffectiveAiSelection())
 
 const pickerProviders = computed<PickerProvider[]>(() => {
   const s = settings.value
+  const eff = effectiveSel.value
   const list: PickerProvider[] = []
-  if (!s) return list
+  if (!s || !eff) return list
 
-  const usingCli = s.mode === 'local_cli'
-  const localModel = (s.local_model || '').trim()
+  const usingCli = isAdmin.value && eff.mode === 'local_cli'
+  const localModel = (eff.local_model || '').trim()
 
   if (isAdmin.value) {
     for (const opt of aiState.localClis) {
       if (!opt.installed) continue
-      const active = usingCli && s.local_command === opt.command
+      const active = usingCli && eff.local_command === opt.command
       const models: PickerModel[] = opt.models.map(m => ({
         id: m.id,
         label: m.label || m.id,
@@ -95,11 +99,11 @@ const pickerProviders = computed<PickerProvider[]>(() => {
   }
 
   for (const p of s.providers) {
-    const active = !usingCli && s.active_provider_id === p.id
+    const active = !usingCli && eff.provider_id === p.id
     const rawModels = [...(p.models || [])]
     if (p.default_model && !rawModels.includes(p.default_model)) rawModels.unshift(p.default_model)
-    if (active && s.active_model && !rawModels.includes(s.active_model)) rawModels.unshift(s.active_model)
-    const activeModel = active ? (s.active_model || p.default_model || rawModels[0] || '') : ''
+    if (active && eff.model && !rawModels.includes(eff.model)) rawModels.unshift(eff.model)
+    const activeModel = active ? (eff.model || p.default_model || rawModels[0] || '') : ''
     list.push({
       key: `api:${p.id}`,
       name: p.name,
@@ -167,7 +171,7 @@ function effectiveEffortLevels(p: PickerProvider | null): string[] {
   return p.effortLevels
 }
 
-const currentEffort = computed(() => (settings.value?.reasoning_effort || '').trim().toLowerCase())
+const currentEffort = computed(() => (effectiveSel.value?.reasoning_effort || '').trim().toLowerCase())
 const selectedEffortLevels = computed(() => effectiveEffortLevels(selectedProvider.value))
 const effortEnabled = computed(() => selectedEffortLevels.value.length > 0)
 const displayedEffort = computed(() => clampEffortLevel(currentEffort.value, selectedEffortLevels.value))
@@ -259,6 +263,15 @@ function onOpenChange(val: boolean) {
 
 async function selectModel(p: PickerProvider, modelId: string) {
   if (switching.value || p.isEnvFallback) return
+  if (!isAdmin.value) {
+    if (p.providerId) {
+      setMemberAiPref({ provider_id: p.providerId, model: modelId })
+      message.success('已切换为个人会话模型')
+      open.value = false
+      emit('changed')
+    }
+    return
+  }
   switching.value = true
   try {
     if (p.isLocal && p.localCommand) {
@@ -287,6 +300,12 @@ async function selectModel(p: PickerProvider, modelId: string) {
 
 async function selectEffort(level: string) {
   if (switching.value) return
+  if (!isAdmin.value) {
+    setMemberAiPref({ reasoning_effort: level })
+    message.success('已更新个人推理强度偏好')
+    emit('changed')
+    return
+  }
   switching.value = true
   try {
     await api.put('/ai/settings', { reasoning_effort: level })

@@ -97,6 +97,11 @@ impl AgentHub {
         g.get(agent_id).map(|c| c.capabilities.clone())
     }
 
+    pub async fn get_metrics(&self, agent_id: &str) -> Option<AgentMetrics> {
+        let g = self.conns.read().await;
+        g.get(agent_id).and_then(|c| c.metrics.clone())
+    }
+
     pub async fn is_online(&self, agent_id: &str) -> bool {
         self.conns.read().await.contains_key(agent_id)
     }
@@ -259,6 +264,7 @@ impl AgentHub {
         )])
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn grant_source_download(&self, task_id: &str, tar_path: PathBuf) -> String {
         self.prune_expired_transfers().await;
         let tok = gen_token("kft_");

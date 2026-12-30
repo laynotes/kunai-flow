@@ -36,6 +36,7 @@ const statusMap: Record<string, { label: string; type: 'success' | 'error' | 'wa
 const navItems = [
   { key: '/dashboard', label: '概览', sub: 'Dashboard' },
   { key: '/pipelines', label: '任务区（工作流中心）', sub: 'Pipelines' },
+  { key: '/approvals', label: '审批中心（工作流 / 部署审批）', sub: 'Approvals' },
   { key: '/builds', label: '构建记录', sub: 'Builds' },
   { key: '/deployments', label: '部署与回滚矩阵', sub: 'Deployments' },
   { key: '/monitors', label: '持续监控（拨测 / 探针指标）', sub: 'Monitors' },
@@ -165,10 +166,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               </button>
             </div>
           </div>
-          <div v-if="pendingCount" class="cmd-row" @click="go('/builds')">
+          <div v-if="pendingCount" class="cmd-row" @click="go('/approvals')">
             <span class="cmd-row-main">
               <AlertCircle :size="14" style="color:var(--kf-warn-ink)" />
-              <span>直达待处理生产审批（{{ pendingCount }}）</span>
+              <span>前往审批中心（{{ pendingCount }} 个待处理）</span>
             </span>
             <n-tag size="tiny" type="warning" :bordered="false">审批</n-tag>
           </div>

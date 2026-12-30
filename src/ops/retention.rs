@@ -31,6 +31,8 @@ pub struct RetentionReport {
     pub deleted_runs: i64,
     pub deleted_logs: i64,
     pub deleted_artifacts: i64,
+    pub deleted_alert_deliveries: i64,
+    pub deleted_job_runs: i64,
     pub freed_bytes: i64,
     pub remaining_builds: i64,
     pub remaining_artifacts: i64,
@@ -209,6 +211,8 @@ pub async fn run_cleanup_for_tenant(
 
     let mut deleted_logs = 0i64;
     let mut deleted_runs = 0i64;
+    let mut deleted_alert_deliveries = 0i64;
+    let mut deleted_job_runs = 0i64;
 
     if !dry_run {
         // 先删制品文件与数据库记录
@@ -265,16 +269,37 @@ pub async fn run_cleanup_for_tenant(
         {
             deleted_runs = res.rows_affected() as i64;
         }
-    } else if !build_ids_to_del.is_empty() {
-        for chunk in build_ids_to_del.chunks(200) {
-            let ids: Vec<String> = chunk.to_vec();
-            if let Ok(r) = sqlx::query("SELECT COUNT(*)::BIGINT AS cnt FROM build_log WHERE tenant_id = $1 AND build_id = ANY($2)")
-                .bind(tenant_id)
-                .bind(&ids)
-                .fetch_one(&state.db)
-                .await
-            {
-                deleted_logs += db::col_i64(&r, "cnt");
+        // 清理超期的告警投递记录与调度脚本运行历史
+        if let Ok(res) = sqlx::query("DELETE FROM alert_delivery WHERE tenant_id = $1 AND ts < $2")
+            .bind(tenant_id)
+            .bind(&build_cutoff)
+            .execute(&state.db)
+            .await
+        {
+            deleted_alert_deliveries = res.rows_affected() as i64;
+        }
+        if let Ok(res) = sqlx::query(
+            "DELETE FROM job_run WHERE tenant_id = $1 AND status NOT IN ('running','queued') AND started_at < $2",
+        )
+        .bind(tenant_id)
+        .bind(&build_cutoff)
+        .execute(&state.db)
+        .await
+        {
+            deleted_job_runs = res.rows_affected() as i64;
+        }
+    } else {
+        if !build_ids_to_del.is_empty() {
+            for chunk in build_ids_to_del.chunks(200) {
+                let ids: Vec<String> = chunk.to_vec();
+                if let Ok(r) = sqlx::query("SELECT COUNT(*)::BIGINT AS cnt FROM build_log WHERE tenant_id = $1 AND build_id = ANY($2)")
+                    .bind(tenant_id)
+                    .bind(&ids)
+                    .fetch_one(&state.db)
+                    .await
+                {
+                    deleted_logs += db::col_i64(&r, "cnt");
+                }
             }
         }
         if let Ok(r) = sqlx::query(
@@ -290,6 +315,24 @@ pub async fn run_cleanup_for_tenant(
         .await
         {
             deleted_runs = db::col_i64(&r, "cnt");
+        }
+        if let Ok(r) = sqlx::query("SELECT COUNT(*)::BIGINT AS cnt FROM alert_delivery WHERE tenant_id = $1 AND ts < $2")
+            .bind(tenant_id)
+            .bind(&build_cutoff)
+            .fetch_one(&state.db)
+            .await
+        {
+            deleted_alert_deliveries = db::col_i64(&r, "cnt");
+        }
+        if let Ok(r) = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS cnt FROM job_run WHERE tenant_id = $1 AND status NOT IN ('running','queued') AND started_at < $2",
+        )
+        .bind(tenant_id)
+        .bind(&build_cutoff)
+        .fetch_one(&state.db)
+        .await
+        {
+            deleted_job_runs = db::col_i64(&r, "cnt");
         }
     }
 
@@ -314,6 +357,8 @@ pub async fn run_cleanup_for_tenant(
         deleted_runs,
         deleted_logs,
         deleted_artifacts: art_ids_to_del.len() as i64,
+        deleted_alert_deliveries,
+        deleted_job_runs,
         freed_bytes,
         remaining_builds,
         remaining_artifacts,
@@ -322,13 +367,19 @@ pub async fn run_cleanup_for_tenant(
 
     if !dry_run {
         let now = db::now_ts();
-        let summary = format!(
+        let mut summary = format!(
             "清理构建 {} 条、日志 {} 行、制品 {} 个（释放 {:.2} MiB）",
             report.deleted_builds,
             report.deleted_logs,
             report.deleted_artifacts,
             report.freed_bytes as f64 / (1024.0 * 1024.0)
         );
+        if report.deleted_alert_deliveries > 0 || report.deleted_job_runs > 0 {
+            summary.push_str(&format!(
+                "，告警投递 {} 条、调度历史 {} 条",
+                report.deleted_alert_deliveries, report.deleted_job_runs
+            ));
+        }
         let _ = sqlx::query(
             "INSERT INTO retention_policy (tenant_id, build_retention_days, max_builds_per_pipeline, artifact_retention_days, enabled, last_run_at, last_summary, updated_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)

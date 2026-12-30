@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDialog, useMessage } from 'naive-ui'
 import {
@@ -16,6 +16,8 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Reply,
+  RotateCw,
   Sparkles,
   Square,
   Trash2,
@@ -28,23 +30,29 @@ import { api, errMsg } from '@/api'
 import { confirmDialog } from '@/confirm'
 import { toLocal } from '@/time'
 import {
-  aiState,
+  composeQuotedPrompt,
   renderSafeMarkdown,
+  resolveEffectiveAiSelection,
+  splitQuotedPrompt,
   streamWorkflowChat,
   type AiChatMessage,
   type AiChatSession,
 } from '@/ai'
-import AiModelPicker from './AiModelPicker.vue'
-import AiContextRing from './AiContextRing.vue'
+import AiModelPicker from '../ai/AiModelPicker.vue'
+import AiContextRing from '../ai/AiContextRing.vue'
+import KfContextMenu, { type CtxItem } from '../common/KfContextMenu.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   pipelineId: string | null
   projectId: string
   projectName: string
   workflowName: string
   isReadOnly: boolean
+  visible?: boolean
   getLiveYaml: () => Promise<string>
-}>()
+}>(), {
+  visible: true,
+})
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -79,25 +87,225 @@ const KIND_COLOR: Record<string, string> = {
 
 const messages = ref<AiChatMessage[]>([])
 const draftInput = ref('')
+const draftQuotes = ref<string[]>([])
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const includeContext = ref(true)
 const liveYamlLen = ref(0)
 const streaming = ref(false)
+const ctxMenu = ref<{
+  show: boolean
+  x: number
+  y: number
+  selected: string
+  msgIdx: number | null
+  items: CtxItem[]
+}>({
+  show: false,
+  x: 0,
+  y: 0,
+  selected: '',
+  msgIdx: null,
+  items: [],
+})
 
 const activeContextInfo = computed(() => {
-  const s = aiState.settings
-  if (!s) return { model: '', window: 128_000 }
-  if (s.mode === 'local_cli' && s.local_command) {
-    return { model: s.local_model || `${s.local_command} (默认)`, window: 200_000 }
+  const eff = resolveEffectiveAiSelection()
+  if (!eff) return { model: '', window: 128_000 }
+  if (eff.mode === 'local_cli' && eff.local_command) {
+    return { model: eff.local_model || `${eff.local_command} (默认)`, window: 200_000 }
   }
-  const active = s.providers.find(p => p.id === s.active_provider_id) || s.providers[0]
-  if (active) {
+  if (eff.provider) {
     return {
-      model: (s.active_provider_id === active.id && s.active_model) || active.default_model || active.models[0] || '',
-      window: active.context_window || 128_000,
+      model: eff.model || eff.provider.default_model || eff.provider.models[0] || '',
+      window: eff.provider.context_window || 128_000,
     }
   }
-  return { model: s.env_fallback?.model || 'KunAIProxy (默认)', window: 128_000 }
+  return { model: eff.model || 'KunAIProxy (默认)', window: 128_000 }
 })
+
+function quoteText(raw: string) {
+  const clean = (raw || '').trim()
+  if (!clean) return
+  if (!draftQuotes.value.includes(clean)) {
+    draftQuotes.value.push(clean)
+  }
+  nextTick(() => { textareaRef.value?.focus() })
+}
+
+function removeDraftQuote(idx: number) {
+  draftQuotes.value.splice(idx, 1)
+  nextTick(() => { textareaRef.value?.focus() })
+}
+
+function shortMsgTime(ts?: string): string {
+  if (!ts) return ''
+  const full = toLocal(ts)
+  const m = full.match(/(\d{2}:\d{2})/)
+  return m ? m[1] : ''
+}
+
+function stripWorkflowFenceForQuote(raw: string): string {
+  if (!raw) return ''
+  const cleaned = raw.replace(/```(?:yaml|yml)\r?\n[\s\S]*?```/gi, '[工作流 YAML 方案]').trim()
+  return cleaned.length > 500 ? `${cleaned.slice(0, 500)}…` : cleaned
+}
+
+async function copyText(text: string, label = '已复制') {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success(label)
+  } catch {
+    message.error('复制失败，请手动选中复制')
+  }
+}
+
+function editUserMessage(m: AiChatMessage) {
+  draftQuotes.value = m.quotes ? [...m.quotes] : []
+  draftInput.value = m.content || ''
+  nextTick(() => { textareaRef.value?.focus() })
+}
+
+function resendUserMessage(m: AiChatMessage) {
+  if (streaming.value) return
+  sendPrompt(m.content, m.quotes ? [...m.quotes] : [])
+}
+
+function findPrevUserMsg(assistantIdx: number): AiChatMessage | null {
+  for (let i = assistantIdx - 1; i >= 0; i--) {
+    if (messages.value[i]?.role === 'user') return messages.value[i]
+  }
+  return null
+}
+
+function regenerateFromAssistant(assistantIdx: number) {
+  if (streaming.value) return
+  const prev = findPrevUserMsg(assistantIdx)
+  if (!prev) return
+  sendPrompt(prev.content, prev.quotes ? [...prev.quotes] : [])
+}
+
+async function onMarkdownClick(e: MouseEvent) {
+  const target = (e.target as HTMLElement | null)?.closest('.ai-code-copy-btn') as HTMLElement | null
+  if (!target) return
+  const wrap = target.closest('.ai-code-wrap')
+  const codeText = wrap?.querySelector('pre code')?.textContent || ''
+  if (!codeText) return
+  await copyText(codeText, '已复制代码片段')
+}
+
+function hideCtxMenu() {
+  if (ctxMenu.value.show) ctxMenu.value.show = false
+}
+
+function onTimelineContextMenu(e: MouseEvent) {
+  if (showHistory.value) return
+  const target = e.target as HTMLElement | null
+  const msgEl = target?.closest('.ai-msg') as HTMLElement | null
+  const rawIdx = msgEl?.dataset?.msgIdx
+  const msgIdx = rawIdx !== undefined && rawIdx !== '' ? Number(rawIdx) : null
+  const msg = msgIdx !== null && !Number.isNaN(msgIdx) ? messages.value[msgIdx] : null
+
+  let selected = ''
+  const sel = window.getSelection()
+  const rawSel = sel?.toString().trim() || ''
+  if (rawSel && sel && scrollRef.value && sel.rangeCount) {
+    const range = sel.getRangeAt(0)
+    if (scrollRef.value.contains(range.commonAncestorContainer)) {
+      selected = rawSel
+    }
+  }
+
+  const items: CtxItem[] = []
+  if (selected) {
+    items.push({ key: 'copy_sel', label: '复制选中内容', shortcut: '⌘C' })
+    items.push({ key: 'quote_sel', label: '引用到对话' })
+    if (msg) {
+      items.push({ divider: true })
+      if (msg.role === 'user') {
+        items.push({ key: 'copy_msg', label: '复制整条消息' })
+        items.push({ key: 'edit_msg', label: '编辑重发' })
+        items.push({ key: 'resend_msg', label: '重发', disabled: streaming.value })
+      } else {
+        if (msg.content) items.push({ key: 'copy_msg', label: '复制全文' })
+        if (msgIdx !== null && findPrevUserMsg(msgIdx)) {
+          items.push({ key: 'regen_msg', label: '重新生成', disabled: streaming.value })
+        }
+      }
+    }
+  } else if (msg) {
+    if (msg.role === 'user') {
+      items.push({ key: 'copy_msg', label: '复制消息' })
+      items.push({ key: 'quote_msg', label: '引用回复' })
+      items.push({ key: 'edit_msg', label: '编辑重发' })
+      items.push({ key: 'resend_msg', label: '重发', disabled: streaming.value })
+    } else {
+      if (msg.content) {
+        items.push({ key: 'copy_msg', label: '复制全文' })
+        items.push({ key: 'quote_msg', label: '引用回复' })
+      }
+      if (msgIdx !== null && findPrevUserMsg(msgIdx)) {
+        items.push({ key: 'regen_msg', label: '重新生成', disabled: streaming.value })
+      }
+      if (msg.workflow_yaml) {
+        if (items.length) items.push({ divider: true })
+        items.push({ key: 'copy_yaml', label: '复制 YAML' })
+      }
+    }
+  } else {
+    items.push({ key: 'new_chat', label: '新建对话' })
+    items.push({ key: 'open_history', label: '查看历史会话' })
+  }
+
+  ctxMenu.value = {
+    show: true,
+    x: e.clientX,
+    y: e.clientY,
+    selected,
+    msgIdx: msgIdx !== null && !Number.isNaN(msgIdx) ? msgIdx : null,
+    items,
+  }
+}
+
+async function onCtxMenuSelect(key: string) {
+  const { selected, msgIdx } = ctxMenu.value
+  const msg = msgIdx !== null ? messages.value[msgIdx] : null
+  hideCtxMenu()
+  if (key === 'copy_sel') {
+    window.getSelection()?.removeAllRanges()
+    await copyText(selected, '已复制选中内容')
+  } else if (key === 'quote_sel') {
+    window.getSelection()?.removeAllRanges()
+    quoteText(selected)
+  } else if (key === 'copy_msg' && msg) {
+    await copyText(msg.content, msg.role === 'user' ? '已复制消息' : '已复制回复全文')
+  } else if (key === 'quote_msg' && msg) {
+    quoteText(msg.role === 'user' ? msg.content : stripWorkflowFenceForQuote(msg.content))
+  } else if (key === 'edit_msg' && msg?.role === 'user') {
+    editUserMessage(msg)
+  } else if (key === 'resend_msg' && msg?.role === 'user') {
+    resendUserMessage(msg)
+  } else if (key === 'regen_msg' && msgIdx !== null) {
+    regenerateFromAssistant(msgIdx)
+  } else if (key === 'copy_yaml' && msg?.workflow_yaml) {
+    await copyYaml(msg.workflow_yaml)
+  } else if (key === 'new_chat') {
+    startNewChat()
+  } else if (key === 'open_history') {
+    if (!showHistory.value) toggleHistory()
+  }
+}
+
+function onGlobalPointerDown(e: MouseEvent) {
+  if (!ctxMenu.value.show) return
+  const el = e.target as HTMLElement | null
+  if (el?.closest('.kf-ctx')) return
+  hideCtxMenu()
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') hideCtxMenu()
+}
 
 async function refreshLiveYamlLength() {
   if (!includeContext.value) { liveYamlLen.value = 0; return }
@@ -107,11 +315,61 @@ async function refreshLiveYamlLength() {
   } catch { /* ignore */ }
 }
 
-onMounted(() => { refreshLiveYamlLength() })
-watch(() => props.pipelineId, () => { refreshLiveYamlLength() })
+onMounted(() => {
+  refreshLiveYamlLength()
+  document.addEventListener('mousedown', onGlobalPointerDown)
+  document.addEventListener('keydown', onGlobalKeydown)
+  if (props.visible !== false) restoreLatestSession()
+})
+onUnmounted(() => {
+  document.removeEventListener('mousedown', onGlobalPointerDown)
+  document.removeEventListener('keydown', onGlobalKeydown)
+})
+watch(() => props.visible, (v) => {
+  if (v) {
+    refreshLiveYamlLength()
+    restoreLatestSession()
+  } else {
+    hideCtxMenu()
+  }
+})
+watch(() => props.pipelineId, (val, oldVal) => {
+  refreshLiveYamlLength()
+  if (val !== oldVal) {
+    autoRestored.value = false
+    if (streaming.value) stopStreaming()
+    sessionId.value = ''
+    sessionTitle.value = ''
+    messages.value = []
+    draftQuotes.value = []
+    if (props.visible !== false) restoreLatestSession()
+  }
+})
 watch(includeContext, (v) => { if (v) refreshLiveYamlLength(); else liveYamlLen.value = 0 })
 const sessionId = ref<string>('')
 const sessionTitle = ref<string>('')
+const autoRestored = ref(false)
+const restoringSession = ref(false)
+
+async function restoreLatestSession() {
+  if (!props.pipelineId || autoRestored.value || sessionId.value || messages.value.length || streaming.value) {
+    return
+  }
+  restoringSession.value = true
+  try {
+    const res = await api.get('/ai/sessions', { pipeline_id: props.pipelineId })
+    const list: AiChatSession[] = Array.isArray(res) ? res : []
+    autoRestored.value = true
+    if (list.length && !sessionId.value && !messages.value.length) {
+      sessions.value = list
+      await openSession(list[0])
+    }
+  } catch {
+    autoRestored.value = true
+  } finally {
+    restoringSession.value = false
+  }
+}
 
 const showHistory = ref(false)
 const historySearch = ref('')
@@ -133,6 +391,7 @@ const subtitle = computed(() => {
 })
 
 function onTimelineScroll() {
+  hideCtxMenu()
   const el = scrollRef.value
   if (!el) return
   stickBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 64
@@ -149,9 +408,12 @@ async function scrollToBottom(force = false) {
 
 function startNewChat() {
   if (streaming.value) stopStreaming()
+  autoRestored.value = true
+  hideCtxMenu()
   sessionId.value = ''
   sessionTitle.value = ''
   messages.value = []
+  draftQuotes.value = []
   showHistory.value = false
   expandedYaml.value = {}
   expandedReasoning.value = {}
@@ -186,6 +448,7 @@ async function loadHistory() {
 }
 
 function toggleHistory() {
+  hideCtxMenu()
   showHistory.value = !showHistory.value
   if (showHistory.value) loadHistory()
 }
@@ -196,17 +459,23 @@ async function openSession(s: AiChatSession) {
     const res = await api.get(`/ai/sessions/${s.id}`)
     sessionId.value = res.session.id
     sessionTitle.value = res.session.title
-    messages.value = (res.messages || []).map((m: any) => ({
-      id: m.id,
-      seq: m.seq,
-      role: m.role,
-      content: m.content,
-      workflow_yaml: m.workflow_yaml || '',
-      workflow_summary: m.workflow_summary || null,
-      dry_run: m.dry_run || null,
-      trace_id: m.trace_id || '',
-      created_at: m.created_at,
-    }))
+    messages.value = (res.messages || []).map((m: any) => {
+      const isUser = m.role === 'user'
+      const parsed = isUser ? splitQuotedPrompt(String(m.content || '')) : { quotes: [], text: String(m.content || '') }
+      return {
+        id: m.id,
+        seq: m.seq,
+        role: m.role,
+        content: parsed.text,
+        raw_prompt: m.content || '',
+        quotes: parsed.quotes,
+        workflow_yaml: m.workflow_yaml || '',
+        workflow_summary: m.workflow_summary || null,
+        dry_run: m.dry_run || null,
+        trace_id: m.trace_id || '',
+        created_at: m.created_at,
+      }
+    })
     showHistory.value = false
     await scrollToBottom(true)
   } catch (e) {
@@ -249,11 +518,16 @@ async function removeSession(s: AiChatSession) {
   }
 }
 
-async function sendPrompt(overrideText?: string) {
+async function sendPrompt(overrideText?: string, overrideQuotes?: string[]) {
   const text = (overrideText ?? draftInput.value).trim()
+  const quotes = overrideQuotes !== undefined ? overrideQuotes.filter(Boolean) : [...draftQuotes.value]
   if (!text || streaming.value) return
-  if (!overrideText) draftInput.value = ''
+  if (overrideText === undefined) {
+    draftInput.value = ''
+    draftQuotes.value = []
+  }
 
+  const composed = composeQuotedPrompt(quotes, text)
   let currentYaml = ''
   if (includeContext.value) {
     try {
@@ -268,6 +542,9 @@ async function sendPrompt(overrideText?: string) {
     id: 'u_' + Math.random().toString(36).slice(2, 9),
     role: 'user',
     content: text,
+    raw_prompt: composed,
+    quotes,
+    created_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
   }
   const assistantMsg: AiChatMessage = {
     id: 'a_' + Math.random().toString(36).slice(2, 9),
@@ -282,7 +559,7 @@ async function sendPrompt(overrideText?: string) {
 
   streaming.value = true
   abortCtrl = new AbortController()
-  const activeSettings = aiState.settings
+  const eff = resolveEffectiveAiSelection()
 
   try {
     await streamWorkflowChat(
@@ -293,13 +570,13 @@ async function sendPrompt(overrideText?: string) {
         workflow_name: props.workflowName || '',
         current_yaml: currentYaml,
         include_context: includeContext.value,
-        message: text,
-        mode: activeSettings?.mode,
-        provider_id: activeSettings?.mode === 'api' ? activeSettings.active_provider_id : undefined,
-        model: activeSettings?.mode === 'api' ? activeSettings.active_model : undefined,
-        local_command: activeSettings?.mode === 'local_cli' ? activeSettings.local_command : undefined,
-        local_model: activeSettings?.mode === 'local_cli' ? activeSettings.local_model : undefined,
-        reasoning_effort: activeSettings?.mode === 'local_cli' ? activeSettings.reasoning_effort : undefined,
+        message: composed,
+        mode: eff?.mode || 'api',
+        provider_id: eff?.mode === 'api' && eff.provider_id ? eff.provider_id : undefined,
+        model: eff?.mode === 'api' && eff.model ? eff.model : undefined,
+        local_command: eff?.mode === 'local_cli' ? eff.local_command : undefined,
+        local_model: eff?.mode === 'local_cli' ? eff.local_model : undefined,
+        reasoning_effort: eff?.mode === 'local_cli' ? eff.reasoning_effort : undefined,
       },
       {
         onMeta(data) {
@@ -472,9 +749,13 @@ watch(() => props.pipelineId, () => {
       </n-spin>
     </div>
 
-    <!-- 消息时间线 -->
-    <div v-else ref="scrollRef" class="ai-timeline" @scroll="onTimelineScroll">
-      <div v-if="!messages.length" class="ai-welcome">
+    <!-- 消息时间线（自定义右键菜单，屏蔽系统右键菜单） -->
+    <div v-else ref="scrollRef" class="ai-timeline" @scroll="onTimelineScroll" @contextmenu.prevent="onTimelineContextMenu">
+      <div v-if="restoringSession && !messages.length" class="ai-thinking" style="justify-content:center;padding:36px 0">
+        <span class="ai-pulse-dot"></span>
+        正在恢复最近对话…
+      </div>
+      <div v-else-if="!messages.length" class="ai-welcome">
         <div class="ai-welcome-badge"><Wand2 :size="20" /></div>
         <div class="ai-welcome-title">对话生成或改造 KunAIFlow 工作流</div>
         <div class="ai-welcome-desc">
@@ -495,9 +776,31 @@ watch(() => props.pipelineId, () => {
       </div>
 
       <template v-else>
-        <div v-for="m in messages" :key="m.id" class="ai-msg" :class="m.role">
+        <div v-for="(m, mi) in messages" :key="m.id" class="ai-msg" :class="m.role" :data-msg-idx="mi">
           <template v-if="m.role === 'user'">
-            <div class="ai-user-bubble">{{ m.content }}</div>
+            <div class="ai-user-bubble">
+              <div v-if="m.quotes?.length" class="ai-quote-list sent">
+                <div v-for="(q, qi) in m.quotes" :key="qi" class="ai-quote-strip">
+                  <span class="ai-quote-text">{{ q }}</span>
+                </div>
+              </div>
+              <div class="ai-user-text">{{ m.content }}</div>
+            </div>
+            <div class="ai-msg-actions user-actions">
+              <button type="button" class="ai-act-btn" title="复制消息" @click="copyText(m.content, '已复制消息')">
+                <Copy :size="12" />
+              </button>
+              <button type="button" class="ai-act-btn" title="引用回复" @click="quoteText(m.content)">
+                <Reply :size="12" />
+              </button>
+              <button type="button" class="ai-act-btn" title="编辑重发" @click="editUserMessage(m)">
+                <Edit3 :size="12" />
+              </button>
+              <button type="button" class="ai-act-btn" :disabled="streaming" title="重发" @click="resendUserMessage(m)">
+                <ArrowUp :size="12" />
+              </button>
+              <span v-if="shortMsgTime(m.created_at)" class="ai-act-time kf-num">{{ shortMsgTime(m.created_at) }}</span>
+            </div>
           </template>
 
           <template v-else>
@@ -517,6 +820,7 @@ watch(() => props.pipelineId, () => {
             <div
               v-if="m.content"
               class="ai-assistant-md"
+              @click="onMarkdownClick"
               v-html="renderSafeMarkdown(m.content, !!m.workflow_yaml || !!m.streaming)"
             ></div>
 
@@ -526,8 +830,18 @@ watch(() => props.pipelineId, () => {
             </div>
 
             <div v-if="m.error" class="ai-error-box">
-              <AlertTriangle :size="13" />
-              <span>{{ m.error }}</span>
+              <AlertTriangle :size="13" style="flex-shrink:0;margin-top:1px" />
+              <span style="flex:1;min-width:0">{{ m.error }}</span>
+              <button
+                v-if="findPrevUserMsg(mi)"
+                type="button"
+                class="ai-err-retry"
+                :disabled="streaming"
+                @click="regenerateFromAssistant(mi)"
+              >
+                <RotateCw :size="11" />
+                重试
+              </button>
             </div>
 
             <!-- 工作流变更预览与预检应用卡片 -->
@@ -645,8 +959,20 @@ watch(() => props.pipelineId, () => {
               </div>
             </div>
 
-            <div v-if="!m.streaming && m.trace_id" class="ai-msg-meta-row">
+            <div v-if="!m.streaming && (m.content || m.trace_id)" class="ai-msg-actions assistant-actions">
+              <div class="ai-act-left">
+                <button v-if="m.content" type="button" class="ai-act-btn" title="复制全文" @click="copyText(m.content, '已复制回复全文')">
+                  <Copy :size="12" />
+                </button>
+                <button v-if="m.content" type="button" class="ai-act-btn" title="引用回复" @click="quoteText(stripWorkflowFenceForQuote(m.content))">
+                  <Reply :size="12" />
+                </button>
+                <button v-if="findPrevUserMsg(mi)" type="button" class="ai-act-btn" :disabled="streaming" title="重新生成" @click="regenerateFromAssistant(mi)">
+                  <RotateCw :size="12" />
+                </button>
+              </div>
               <button
+                v-if="m.trace_id"
                 type="button"
                 class="ai-trace-pill kf-mono"
                 title="在「AI 与 MCP 中心 · 调用追踪」中查看完整链路"
@@ -664,7 +990,16 @@ watch(() => props.pipelineId, () => {
     <!-- 底部输入区（1:1 对齐 KunTerminal composer.rs） -->
     <div class="ai-composer-wrap">
       <div class="ai-composer-box">
+        <div v-if="draftQuotes.length" class="ai-quote-list draft">
+          <div v-for="(q, qi) in draftQuotes" :key="qi" class="ai-quote-strip draft">
+            <span class="ai-quote-text">{{ q }}</span>
+            <button type="button" class="ai-quote-rm" title="移除引用" @click="removeDraftQuote(qi)">
+              <X :size="12" />
+            </button>
+          </div>
+        </div>
         <textarea
+          ref="textareaRef"
           v-model="draftInput"
           class="ai-textarea"
           rows="2"
@@ -722,11 +1057,19 @@ watch(() => props.pipelineId, () => {
         </div>
       </div>
     </div>
+
+    <KfContextMenu
+      :show="ctxMenu.show"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :items="ctxMenu.items"
+      @select="onCtxMenuSelect"
+    />
   </div>
 </template>
 
 <style scoped>
-.ai-panel { display: flex; flex-direction: column; height: 100%; background: var(--kf-surface); overflow: hidden; }
+.ai-panel { position: relative; display: flex; flex-direction: column; height: 100%; background: var(--kf-surface); overflow: hidden; }
 
 .ai-hd { height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; border-bottom: 1px solid var(--kf-border); }
 .ai-hd-icon { width: 26px; height: 26px; border-radius: 7px; background: var(--kf-primary-soft); color: var(--kf-primary); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -752,20 +1095,45 @@ watch(() => props.pipelineId, () => {
 .ai-history-ops button:hover { background: var(--kf-surface-hover); color: var(--kf-ink); }
 
 .ai-timeline { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.ai-timeline::-webkit-scrollbar,
+.ai-history-list::-webkit-scrollbar { width: 4px; height: 4px; }
+.ai-timeline::-webkit-scrollbar-thumb,
+.ai-history-list::-webkit-scrollbar-thumb { background: transparent; border-radius: 99px; }
+.ai-timeline:hover::-webkit-scrollbar-thumb,
+.ai-history-list:hover::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--kf-muted) 30%, transparent); }
 
-.ai-welcome { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 20px 8px 12px; gap: 10px; }
-.ai-welcome-badge { width: 42px; height: 42px; border-radius: 12px; background: var(--kf-primary-soft); color: var(--kf-primary); display: flex; align-items: center; justify-content: center; }
-.ai-welcome-title { font-size: 14px; font-weight: 650; color: var(--kf-ink); }
-.ai-welcome-desc { font-size: 12px; color: var(--kf-muted); line-height: 1.6; }
-.ai-welcome-desc code { background: var(--kf-surface-soft); padding: 1px 4px; border-radius: 4px; font-size: 11px; }
-.ai-starters { width: 100%; display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
-.ai-starter-chip { width: 100%; border: 1px solid var(--kf-border); background: var(--kf-surface-soft); color: var(--kf-ink-2); border-radius: 8px; padding: 8px 10px; font-size: 12px; text-align: left; display: flex; align-items: flex-start; gap: 7px; cursor: pointer; transition: all 0.14s; line-height: 1.4; }
+.ai-welcome { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 26px 10px 14px; gap: 8px; }
+.ai-welcome-badge { width: 38px; height: 38px; border-radius: 11px; background: var(--kf-primary-soft); color: var(--kf-primary); border: 1px solid var(--kf-primary-border); display: flex; align-items: center; justify-content: center; }
+.ai-welcome-title { font-size: 13.5px; font-weight: 650; color: var(--kf-ink); margin-top: 2px; }
+.ai-welcome-desc { font-size: 11.5px; color: var(--kf-muted); line-height: 1.65; max-width: 310px; }
+.ai-welcome-desc code { background: var(--kf-surface-soft); border: 1px solid var(--kf-border); padding: 0 4px; border-radius: 4px; font-size: 10.5px; }
+.ai-starters { width: 100%; display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.ai-starter-chip { width: 100%; border: 1px solid var(--kf-border); background: var(--kf-surface); color: var(--kf-ink-2); border-radius: 8px; padding: 8px 11px; font-size: 12px; text-align: left; display: flex; align-items: flex-start; gap: 8px; cursor: pointer; transition: border-color 0.14s, background-color 0.14s, color 0.14s; line-height: 1.45; }
 .ai-starter-chip:hover { border-color: var(--kf-primary-border); background: var(--kf-primary-soft); color: var(--kf-primary); }
-.ai-starter-ico { flex-shrink: 0; margin-top: 2px; color: var(--kf-primary); }
+.ai-starter-ico { flex-shrink: 0; margin-top: 2px; color: var(--kf-primary); opacity: 0.85; }
 
-.ai-msg { display: flex; flex-direction: column; gap: 6px; }
+.ai-msg { display: flex; flex-direction: column; gap: 4px; }
 .ai-msg.user { align-items: flex-end; }
-.ai-user-bubble { max-width: 90%; padding: 8px 11px; border-radius: 10px 10px 2px 10px; background: var(--kf-primary); color: var(--kf-on-primary); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.ai-user-bubble { max-width: 92%; padding: 8px 11px; border-radius: 10px 10px 3px 10px; background: var(--kf-primary-soft); border: 1px solid var(--kf-primary-border); color: var(--kf-ink); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; display: flex; flex-direction: column; gap: 6px; }
+.ai-user-text { white-space: pre-wrap; word-break: break-word; }
+
+.ai-quote-list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ai-quote-list.draft { max-height: 108px; overflow-y: auto; padding-bottom: 4px; border-bottom: 1px dashed var(--kf-border); }
+.ai-quote-strip { position: relative; display: flex; align-items: center; gap: 6px; padding: 4px 8px 4px 10px; border-radius: 6px; background: color-mix(in srgb, var(--kf-primary) 9%, transparent); overflow: hidden; }
+.ai-quote-strip::before { content: ''; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2.5px; border-radius: 99px; background: var(--kf-primary); opacity: 0.72; }
+.ai-quote-strip.draft { background: var(--kf-surface); border: 1px solid var(--kf-border); padding-right: 4px; }
+.ai-quote-text { flex: 1; min-width: 0; font-size: 11.5px; line-height: 1.45; color: var(--kf-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ai-quote-rm { width: 20px; height: 20px; flex-shrink: 0; border: none; border-radius: 5px; background: transparent; color: var(--kf-muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.ai-quote-rm:hover { background: var(--kf-surface-hover); color: var(--kf-ink); }
+
+.ai-msg-actions { display: flex; align-items: center; gap: 2px; min-height: 22px; }
+.ai-msg-actions.user-actions { justify-content: flex-end; }
+.ai-msg-actions.assistant-actions { justify-content: space-between; margin-top: 2px; gap: 8px; }
+.ai-act-left { display: inline-flex; align-items: center; gap: 2px; }
+.ai-act-btn { width: 22px; height: 22px; border: none; border-radius: 5px; background: transparent; color: var(--kf-muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color 0.12s, color 0.12s; }
+.ai-act-btn:hover:not(:disabled) { background: var(--kf-surface-soft); color: var(--kf-primary); }
+.ai-act-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.ai-act-time { font-size: 10.5px; color: var(--kf-muted); margin-left: 4px; opacity: 0.85; }
 
 .ai-reasoning { border: 1px solid var(--kf-border); border-radius: 7px; background: var(--kf-surface-soft); overflow: hidden; }
 .ai-reasoning-hd { width: 100%; border: none; background: transparent; padding: 5px 8px; display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--kf-muted); cursor: pointer; }
@@ -776,15 +1144,21 @@ watch(() => props.pipelineId, () => {
 .ai-assistant-md :deep(.ai-md-h) { margin: 8px 0 4px; font-size: 12.5px; font-weight: 700; color: var(--kf-ink); }
 .ai-assistant-md :deep(.ai-md-list) { margin: 0 0 6px; padding-left: 18px; }
 .ai-assistant-md :deep(.ai-inline-code) { font-family: 'JetBrains Mono', Menlo, monospace; font-size: 11.5px; padding: 1px 4px; border-radius: 4px; background: var(--kf-surface-soft); border: 1px solid var(--kf-border); }
-.ai-assistant-md :deep(.ai-code-block) { position: relative; margin: 6px 0; padding: 10px; border-radius: 7px; background: var(--kf-surface-soft); border: 1px solid var(--kf-border); overflow-x: auto; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 11.5px; line-height: 1.5; }
-.ai-assistant-md :deep(.ai-code-lang) { display: block; font-size: 10px; color: var(--kf-muted); margin-bottom: 4px; text-transform: uppercase; }
+.ai-assistant-md :deep(.ai-code-wrap) { margin: 6px 0; border-radius: 7px; border: 1px solid var(--kf-border); overflow: hidden; background: var(--kf-surface-soft); }
+.ai-assistant-md :deep(.ai-code-head) { display: flex; align-items: center; justify-content: space-between; padding: 4px 9px; border-bottom: 1px solid var(--kf-border); background: var(--kf-surface); }
+.ai-assistant-md :deep(.ai-code-lang) { font-size: 10px; font-weight: 600; color: var(--kf-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.ai-assistant-md :deep(.ai-code-copy-btn) { border: 1px solid var(--kf-border); background: var(--kf-surface-soft); color: var(--kf-ink-2); font-size: 10.5px; padding: 1px 7px; border-radius: 4px; cursor: pointer; }
+.ai-assistant-md :deep(.ai-code-copy-btn:hover) { border-color: var(--kf-primary-border); color: var(--kf-primary); background: var(--kf-primary-soft); }
+.ai-assistant-md :deep(.ai-code-block) { position: relative; margin: 0; padding: 9px 10px; background: var(--kf-surface-soft); overflow-x: auto; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 11.5px; line-height: 1.5; }
 .ai-assistant-md :deep(.ai-yaml-streaming) { padding: 8px 10px; border-radius: 7px; border: 1px dashed var(--kf-primary-border); background: var(--kf-primary-soft); color: var(--kf-primary); font-size: 11.5px; }
 
 .ai-thinking { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--kf-muted); padding: 4px 0; }
 .ai-pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--kf-primary); animation: ai-pulse 1.1s ease-in-out infinite; }
 @keyframes ai-pulse { 0%, 100% { opacity: 0.35; transform: scale(0.9); } 50% { opacity: 1; transform: scale(1.1); } }
 
-.ai-error-box { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 7px; background: var(--kf-danger-bg); border: 1px solid var(--kf-danger-border); color: var(--kf-danger-ink); font-size: 12px; line-height: 1.4; }
+.ai-error-box { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 7px; background: var(--kf-danger-bg); border: 1px solid var(--kf-danger-border); color: var(--kf-danger-ink); font-size: 12px; line-height: 1.4; }
+.ai-err-retry { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--kf-danger-border); background: var(--kf-surface); color: var(--kf-danger-ink); font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 5px; cursor: pointer; }
+.ai-err-retry:hover:not(:disabled) { background: var(--kf-danger-bg); }
 
 .wf-card { border: 1px solid var(--kf-primary-border); border-radius: 9px; background: var(--kf-surface); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 .wf-card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
