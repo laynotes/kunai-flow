@@ -20,6 +20,37 @@ function setupEnv() {
     parallel: { body: 'id: ${1:task-a}\nname: ${2:并行任务}\nrun: ${3:echo A}\nnext:\n  - ${4:next_node_id}\n', detail: '带节点 ID 与显式出边的分叉节点' }
   }
 
+  monaco.editor.defineTheme('kf-dark-linear', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.background': '#111114',
+      'editorGutter.background': '#111114',
+      'editor.lineHighlightBackground': '#18181c',
+    },
+  })
+  monaco.editor.defineTheme('kf-dark-gitlab', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.background': '#0d1117',
+      'editorGutter.background': '#0d1117',
+      'editor.lineHighlightBackground': '#161b22',
+    },
+  })
+  monaco.editor.defineTheme('kf-dark-yunxiao', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.background': '#0d1526',
+      'editorGutter.background': '#0d1526',
+      'editor.lineHighlightBackground': '#162038',
+    },
+  })
+
   monaco.languages.registerCompletionItemProvider('yaml', {
     provideCompletionItems(model, position) {
       const word = model.getWordUntilPosition(position)
@@ -48,10 +79,17 @@ function lineOfError(model: monaco.editor.ITextModel, msg: string): number {
   return 1
 }
 
-export function createYamlEditor(el: HTMLElement, value: string, onChange: (v: string) => void) {
+export function resolveMonacoTheme(isDark: boolean, style = 'linear'): string {
+  if (!isDark) return 'vs'
+  if (style === 'gitlab') return 'kf-dark-gitlab'
+  if (style === 'yunxiao') return 'kf-dark-yunxiao'
+  return 'kf-dark-linear'
+}
+
+export function createYamlEditor(el: HTMLElement, value: string, onChange: (v: string) => void, isDark = false, style = 'linear') {
   setupEnv()
   const ed = monaco.editor.create(el, {
-    value, language: 'yaml', theme: 'vs-dark',
+    value, language: 'yaml', theme: resolveMonacoTheme(isDark, style),
     fontSize: 13, lineNumbers: 'on', minimap: { enabled: true },
     automaticLayout: true, scrollBeyondLastLine: false, tabSize: 2, insertSpaces: true,
     wordWrap: 'off', smoothScrolling: true, fontFamily: "'JetBrains Mono', Menlo, monospace",
@@ -61,6 +99,7 @@ export function createYamlEditor(el: HTMLElement, value: string, onChange: (v: s
   return {
     getValue: () => ed.getValue(),
     setValue: (v: string) => { if (ed.getValue() !== v) ed.setValue(v) },
+    setTheme: (dark: boolean, nextStyle = 'linear') => { monaco.editor.setTheme(resolveMonacoTheme(dark, nextStyle)) },
     gotoError: (msg: string) => {
       const model = ed.getModel(); if (!model) return
       const line = lineOfError(model, msg)

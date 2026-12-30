@@ -6,11 +6,12 @@ import {
   ArrowLeft, Undo2, Redo2, Sun, Moon, Palette, Play, Save,
   PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen,
   ZoomIn, ZoomOut, Maximize2, HelpCircle, ChevronDown, ChevronRight,
-  Check, AlertTriangle, Plus, X, ArrowUp, ArrowDown, Copy, GripVertical, RotateCcw
+  Check, AlertTriangle, Plus, X, ArrowUp, ArrowDown, Copy, GripVertical, RotateCcw, Sparkles
 } from 'lucide-vue-next'
 
 import KfContextMenu, { type CtxItem } from '@/components/KfContextMenu.vue'
 import RunWorkflowModal from '@/components/RunWorkflowModal.vue'
+import FlowAiAssistant from '@/components/FlowAiAssistant.vue'
 import { fromBackendSteps, newStep, toBackendSteps, type FlowStepModel } from '@/flowTypes'
 import { api, errMsg } from '@/api'
 import { branchOptionsFrom } from '@/branch'
@@ -110,6 +111,8 @@ function editableFingerprint(): string {
     artifacts: form.artifacts,
     enabled: form.enabled,
     repo_workflow_path: form.repo_workflow_path,
+    concurrency_mode: form.concurrency_mode,
+    concurrency_group: form.concurrency_group,
     inputs: form.inputs,
     jobs: jobs.value.map(j => ({
       key: j.key,
@@ -135,6 +138,170 @@ const dirty = computed(() => readyForDirty.value && editableFingerprint() !== sa
 
 const paletteCollapsed = ref(false)
 const inspectorCollapsed = ref(false)
+const rightPaneMode = ref<'inspector' | 'ai'>('inspector')
+const storedAiWidth = Number(localStorage.getItem('kf_ai_dock_w'))
+const aiPaneWidth = ref(Number.isFinite(storedAiWidth) && storedAiWidth >= 360 && storedAiWidth <= 640 ? storedAiWidth : 420)
+let aiResizeCleanup: (() => void) | null = null
+
+function toggleAiAssistant() {
+  if (!inspectorCollapsed.value && rightPaneMode.value === 'ai') {
+    if (mode.value === 'canvas') {
+      rightPaneMode.value = 'inspector'
+    } else {
+      inspectorCollapsed.value = true
+    }
+  } else {
+    rightPaneMode.value = 'ai'
+    inspectorCollapsed.value = false
+  }
+  nextTick(() => {
+    scheduleDrawDag()
+    yamlEditor?.layout()
+  })
+}
+
+function openAiAssistant() {
+  rightPaneMode.value = 'ai'
+  inspectorCollapsed.value = false
+  nextTick(() => {
+    scheduleDrawDag()
+    yamlEditor?.layout()
+  })
+}
+
+const showEmptyCanvasAiCta = computed(() =>
+  mode.value === 'canvas' &&
+  !editId.value &&
+  !dirty.value &&
+  !(!inspectorCollapsed.value && rightPaneMode.value === 'ai')
+)
+
+watch(() => [uiPrefs.theme, uiPrefs.style] as const, ([t, s]) => {
+  yamlEditor?.setTheme(t === 'dark', s)
+})
+
+function closeAiAssistant() {
+  if (mode.value === 'canvas') {
+    rightPaneMode.value = 'inspector'
+  } else {
+    inspectorCollapsed.value = true
+  }
+  nextTick(() => {
+    scheduleDrawDag()
+    yamlEditor?.layout()
+  })
+}
+
+function toggleRightPaneCollapse() {
+  inspectorCollapsed.value = !inspectorCollapsed.value
+  nextTick(() => {
+    scheduleDrawDag()
+    yamlEditor?.layout()
+  })
+}
+
+function startAiResize(e: MouseEvent) {
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = aiPaneWidth.value
+  const onMove = (ev: MouseEvent) => {
+    const next = Math.max(360, Math.min(640, startW + (startX - ev.clientX)))
+    aiPaneWidth.value = next
+  }
+  const onUp = () => {
+    localStorage.setItem('kf_ai_dock_w', String(aiPaneWidth.value))
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    aiResizeCleanup = null
+    scheduleDrawDag()
+    yamlEditor?.layout()
+  }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  aiResizeCleanup = onUp
+}
+
+async function getLiveWorkflowYaml(): Promise<string> {
+  if (mode.value === 'yaml' && yamlText.value.trim()) {
+    return yamlText.value
+  }
+  const hasJobMeta = jobs.value.length > 1 || jobs.value.some(j => j.checkout !== undefined || j.checkout_mode !== undefined)
+  if (hasJobMeta) {
+    const payloadJobs = jobs.value.map((j, i) => ({
+      key: j.key || `job_${i + 1}`,
+      name: j.name || j.key || `job_${i + 1}`,
+      target: j.target || form.target || 'local',
+      target_server: j.target_server || '',
+      needs: j.needs || [],
+      toolchain: { ...tcFromForm(), ...cleanJobTc(j.toolchain) },
+      env: j.env || envObjFromForm(),
+      artifacts: j.artifacts || form.artifacts,
+      steps: serializeJobSteps(j.steps),
+      ...(j.checkout !== undefined ? { checkout: j.checkout } : {}),
+      ...(j.checkout_mode ? { checkout_mode: j.checkout_mode } : {}),
+    }))
+    const r = await api.post('/workflows/jobs-to-yaml', { name: form.name || 'workflow', jobs: payloadJobs, inputs: inputsToBackend(form.inputs) })
+    return r.yaml || ''
+  }
+  const single = jobs.value[0]
+  const r = await api.post('/workflows/json-to-yaml', {
+    name: form.name || 'workflow',
+    steps: serializeJobSteps(single?.steps || []),
+    toolchain: tcFromForm(),
+    env: envObjFromForm(),
+    artifacts: form.artifacts,
+    target: single?.target || form.target,
+    inputs: inputsToBackend(form.inputs),
+  })
+  return r.yaml || ''
+}
+
+async function onApplyAiYaml(yaml: string) {
+  if (isReadOnly.value) {
+    message.warning('当前处于「仓库 YAML 只读绑定」模式，请先解锁或解绑后再应用')
+    return
+  }
+  pushUndoSnapshot()
+  yamlText.value = yaml
+  yamlEditor?.setValue(yaml)
+  const ok = await applyYaml(true)
+  if (ok) {
+    // 单分支且 AI 生成了 jobs 格式时，把分支上的 toolchain/env/artifacts 同步到全局表单
+    if (jobs.value.length === 1) {
+      const only = jobs.value[0]
+      if (only.toolchain && Object.keys(only.toolchain).length) {
+        form.jdk = only.toolchain.jdk || null
+        form.maven = only.toolchain.maven || null
+        form.node = only.toolchain.node || null
+        form.rust = only.toolchain.rust || null
+        form.go = only.toolchain.go || null
+        const ctc: Record<string, string> = {}
+        for (const [k, v] of Object.entries(only.toolchain)) {
+          if (!['jdk', 'maven', 'node', 'rust', 'go'].includes(k) && v) ctc[k] = String(v)
+        }
+        form.customTc = ctc
+      }
+      if (only.env && Object.keys(only.env).length) {
+        form.envRows = Object.entries(only.env).map(([k, v]) =>
+          String(v).startsWith('cred:') ? { key: k, source: 'cred', value: String(v).slice(5) } : { key: k, source: 'plain', value: String(v) }
+        )
+      }
+      if (Array.isArray(only.artifacts) && only.artifacts.length) {
+        form.artifacts = [...only.artifacts]
+      }
+    }
+    const nameMatch = yaml.match(/^name:\s*['"]?([^\r\n'"]+)['"]?/m)
+    if (nameMatch?.[1]?.trim() && (!form.name.trim() || form.name.trim() === '新建工作流')) {
+      form.name = nameMatch[1].trim()
+    }
+    await nextTick()
+    scheduleDrawDag()
+    fitCanvasToView(true)
+  } else {
+    undoStack.value.pop()
+  }
+}
+
 const varTrayOpen = ref(false)
 const execCtrlOpen = ref(false)
 const canvasScale = ref(1)
@@ -258,6 +425,8 @@ const form = reactive({
   artifacts: [] as string[],
   enabled: true,
   repo_workflow_path: '',
+  concurrency_mode: 'allow' as 'allow' | 'cancel_previous' | 'queue_exclusive',
+  concurrency_group: '',
   inputs: [] as InputModel[],
 })
 
@@ -290,29 +459,46 @@ function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}`
 }
 
+function snapshotPayload(): string {
+  return JSON.stringify({
+    jobs: jobs.value,
+    inputs: form.inputs,
+    name: form.name,
+  })
+}
+
+function restoreSnapshot(snap: string) {
+  const parsed = JSON.parse(snap)
+  if (Array.isArray(parsed)) {
+    jobs.value = parsed
+  } else if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed.jobs)) jobs.value = parsed.jobs
+    if (Array.isArray(parsed.inputs)) form.inputs = parsed.inputs
+    if (typeof parsed.name === 'string') form.name = parsed.name
+  }
+  ensureSelection()
+  scheduleDrawDag()
+}
+
 function pushUndoSnapshot() {
-  undoStack.value.push(JSON.stringify(jobs.value))
+  undoStack.value.push(snapshotPayload())
   if (undoStack.value.length > MAX_UNDO) undoStack.value.shift()
   redoStack.value = []
 }
 
 function undoCanvas() {
   if (!undoStack.value.length) return
-  redoStack.value.push(JSON.stringify(jobs.value))
+  redoStack.value.push(snapshotPayload())
   const snap = undoStack.value.pop()!
-  jobs.value = JSON.parse(snap)
-  ensureSelection()
-  scheduleDrawDag()
+  restoreSnapshot(snap)
   message.info('已撤销上一步画布改动')
 }
 
 function redoCanvas() {
   if (!redoStack.value.length) return
-  undoStack.value.push(JSON.stringify(jobs.value))
+  undoStack.value.push(snapshotPayload())
   const snap = redoStack.value.pop()!
-  jobs.value = JSON.parse(snap)
-  ensureSelection()
-  scheduleDrawDag()
+  restoreSnapshot(snap)
   message.info('已重做画布改动')
 }
 
@@ -1280,7 +1466,7 @@ async function switchMode(next: 'canvas' | 'yaml') {
     await refreshYaml()
     await nextTick()
     if (yamlContainer.value && !yamlEditor) {
-      yamlEditor = createYamlEditor(yamlContainer.value, yamlText.value, v => { yamlText.value = v; yamlError.value = '' })
+      yamlEditor = createYamlEditor(yamlContainer.value, yamlText.value, v => { yamlText.value = v; yamlError.value = '' }, uiPrefs.theme === 'dark', uiPrefs.style)
     }
     yamlEditor?.setValue(yamlText.value)
     setTimeout(() => yamlEditor?.layout(), 60)
@@ -1536,6 +1722,8 @@ async function saveWorkflow(showTip = true): Promise<string | null> {
       artifacts: form.artifacts,
       enabled: form.enabled !== false,
       repo_workflow_path: form.repo_workflow_path.trim(),
+      concurrency_mode: form.concurrency_mode || 'allow',
+      concurrency_group: form.concurrency_group.trim(),
       inputs: inputsToBackend(form.inputs),
     }
     const persistJobs = multiPlan || jobs.value.some(j => j.checkout !== undefined || j.checkout_mode !== undefined)
@@ -1798,6 +1986,8 @@ function loadFromPipeline(p: any) {
     artifacts: [...(p.artifacts || [])],
     enabled: p.enabled !== false,
     repo_workflow_path: p.repo_workflow_path || '',
+    concurrency_mode: p.concurrency_mode || 'allow',
+    concurrency_group: p.concurrency_group || '',
   })
   const ctc: Record<string, string> = {}
   for (const [k, v] of Object.entries(p.toolchain || {})) {
@@ -1879,23 +2069,38 @@ onBeforeRouteLeave(async () => {
   })
 })
 
-onMounted(async () => {
+let flowMountedReady = false
+
+async function applyRouteWorkflow() {
   readyForDirty.value = false
-  window.addEventListener('keydown', onKeydown)
-  window.addEventListener('beforeunload', onBeforeUnload)
-  window.addEventListener('resize', onWindowResizeCloseCtx)
-  document.addEventListener('click', closeCtx)
+  editId.value = null
+  mode.value = 'canvas'
+  jobs.value = []
+  undoStack.value = []
+  redoStack.value = []
+  yamlText.value = ''
+  yamlError.value = ''
+  yamlErrorList.value = []
+  Object.assign(form, {
+    name: '',
+    default_branch: 'main',
+    target: 'local',
+    target_server: '',
+    trigger_kind: 'manual',
+    repo_workflow_path: '',
+    concurrency_mode: 'allow',
+    concurrency_group: '',
+    jdk: null,
+    maven: null,
+    node: null,
+    rust: null,
+    go: null,
+    customTc: {},
+    envRows: [],
+    artifacts: [],
+    inputs: [],
+  })
 
-  api.get('/targets').then(r => {
-    localProbe.value = r.local_probe || {}
-    if (r.server_os) serverOs.value = String(r.server_os).toLowerCase()
-    serverHasPwsh.value = !!r.has_pwsh
-    const dv: Record<string, string[]> = {}
-    for (const i of (r.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
-    detectedByTool.value = dv
-  }).catch(() => {})
-
-  await loadLists()
   if (route.query.id || route.query.clone) {
     const key = route.query.id || route.query.clone
     const p = pipelines.value.find((x: any) => x.id === key)
@@ -1941,11 +2146,43 @@ onMounted(async () => {
   loadNodeOffsets()
   await nextTick()
   if (stageWrapRef.value) {
+    resizeObs?.disconnect()
     resizeObs = new ResizeObserver(scheduleDrawDag)
     resizeObs.observe(stageWrapRef.value)
   }
   fitCanvasToView(true)
   scheduleDrawDag()
+  markCleanSnapshot()
+}
+
+watch(
+  () => [route.query.id, route.query.clone, route.query.new, route.query.project_id, route.query.name] as const,
+  async ([qId, qClone, qNew]) => {
+    if (!flowMountedReady) return
+    if (qId && String(qId) === editId.value && !qClone && !qNew) return
+    await applyRouteWorkflow()
+  },
+)
+
+onMounted(async () => {
+  readyForDirty.value = false
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('resize', onWindowResizeCloseCtx)
+  document.addEventListener('click', closeCtx)
+
+  api.get('/targets').then(r => {
+    localProbe.value = r.local_probe || {}
+    if (r.server_os) serverOs.value = String(r.server_os).toLowerCase()
+    serverHasPwsh.value = !!r.has_pwsh
+    const dv: Record<string, string[]> = {}
+    for (const i of (r.local_toolchains || [])) (dv[i.tool] ||= []).push(i.version)
+    detectedByTool.value = dv
+  }).catch(() => {})
+
+  await loadLists()
+  await applyRouteWorkflow()
+  flowMountedReady = true
   window.addEventListener('keydown', onSpaceKeyDown)
   window.addEventListener('keyup', onSpaceKeyUp)
   markCleanSnapshot()
@@ -1961,6 +2198,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onSpaceKeyDown)
   window.removeEventListener('keyup', onSpaceKeyUp)
   activeNodeDragCleanup?.()
+  aiResizeCleanup?.()
   onCanvasPanUp()
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('resize', onWindowResizeCloseCtx)
@@ -2017,11 +2255,20 @@ onBeforeUnmount(() => {
         <Moon v-else :size="15" :stroke-width="1.8" />
       </button>
       <button
-        v-if="mode === 'canvas'"
         type="button"
         class="tb-icon-btn"
-        :title="inspectorCollapsed ? '展开属性面板' : '收起属性面板'"
-        @click="inspectorCollapsed = !inspectorCollapsed"
+        :class="{ active: !inspectorCollapsed && rightPaneMode === 'ai' }"
+        :title="!inspectorCollapsed && rightPaneMode === 'ai' ? '关闭 AI 助手' : '打开 AI 助手'"
+        @click="toggleAiAssistant"
+      >
+        <Sparkles :size="15" :stroke-width="1.8" />
+      </button>
+      <button
+        v-if="mode === 'canvas' || rightPaneMode === 'ai'"
+        type="button"
+        class="tb-icon-btn"
+        :title="inspectorCollapsed ? '展开右侧面板' : '收起右侧面板'"
+        @click="toggleRightPaneCollapse"
       >
         <PanelRightOpen v-if="inspectorCollapsed" :size="15" :stroke-width="1.8" />
         <PanelRightClose v-else :size="15" :stroke-width="1.8" />
@@ -2100,6 +2347,11 @@ onBeforeUnmount(() => {
             @scroll="closeCtx"
             @contextmenu.prevent="openCanvasCtx($event)"
           >
+            <div v-if="showEmptyCanvasAiCta" class="canvas-ai-cta">
+              <Sparkles :size="13.5" class="canvas-ai-cta-ico" />
+              <span>不想从零拖拽？</span>
+              <button type="button" class="canvas-ai-cta-btn" @click="openAiAssistant">用 AI 一句话生成工作流</button>
+            </div>
             <div v-if="stageLayout.hasCycle" class="canvas-alerts">
               <div class="cycle-pill">
                 <AlertTriangle :size="13" />
@@ -2362,7 +2614,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 右栏：可折叠三段式检查器（工作流全局 | 当前分支 | 当前步骤） -->
-        <aside v-show="!inspectorCollapsed" class="inspector-pane">
+        <aside v-show="!inspectorCollapsed && rightPaneMode === 'inspector'" class="inspector-pane">
           <div class="insp-ctx-bar">
             <span class="insp-ctx-text" :title="inspectorContextLabel">{{ inspectorContextLabel }}</span>
             <button type="button" class="insp-close-btn" title="收起属性面板" @click="inspectorCollapsed = true">
@@ -2732,6 +2984,20 @@ onBeforeUnmount(() => {
                     ]"
                   />
                 </n-form-item>
+                <n-form-item label="并发控制策略">
+                  <n-select
+                    v-model:value="form.concurrency_mode"
+                    size="small"
+                    :options="[
+                      { label: '允许并发执行 (allow)', value: 'allow' },
+                      { label: '取消同分支/组旧运行 (cancel_previous)', value: 'cancel_previous' },
+                      { label: '同分支/组互斥排队 (queue_exclusive)', value: 'queue_exclusive' },
+                    ]"
+                  />
+                </n-form-item>
+                <n-form-item v-if="form.concurrency_mode !== 'allow'" label="自定义并发分组（可选，支持 ${branch}）">
+                  <n-input v-model:value="form.concurrency_group" size="small" class="kf-mono" placeholder="留空按 工作流+分支 隔离，如 deploy-${branch}" />
+                </n-form-item>
                 <div class="switch-row" style="margin-bottom:12px">
                   <span>启用该工作流</span>
                   <n-switch v-model:value="form.enabled" size="small" />
@@ -2827,6 +3093,27 @@ onBeforeUnmount(() => {
           <div ref="yamlContainer" class="yaml-host"></div>
         </div>
       </template>
+
+      <!-- 右栏常驻 AI 助手停靠面板（画布/YAML 双模式切换不断流） -->
+      <aside
+        v-show="!inspectorCollapsed && rightPaneMode === 'ai'"
+        class="ai-dock-pane"
+        :style="{ width: aiPaneWidth + 'px' }"
+      >
+        <div class="ai-resize-handle" title="拖拽调整宽度" @mousedown="startAiResize"></div>
+        <FlowAiAssistant
+          :pipeline-id="editId"
+          :project-id="form.project_id"
+          :project-name="projectName"
+          :workflow-name="form.name"
+          :is-read-only="isReadOnly"
+          :get-live-yaml="getLiveWorkflowYaml"
+          @close="closeAiAssistant"
+          @apply-yaml="onApplyAiYaml"
+          @undo="undoCanvas"
+          @save-and-run="saveAndOpenRun"
+        />
+      </aside>
     </div>
 
     <!-- 浮动 9 类节点快速插入浮层 -->
@@ -3023,6 +3310,19 @@ onBeforeUnmount(() => {
 .canvas-pane.space-pan { cursor: grab; user-select: none; }
 .canvas-pane.panning { cursor: grabbing; user-select: none; }
 .canvas-alerts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.canvas-ai-cta {
+  display: inline-flex; align-items: center; gap: 8px; margin-bottom: 12px;
+  padding: 6px 8px 6px 12px; border-radius: 99px;
+  background: var(--kf-surface); border: 1px solid var(--kf-primary-border);
+  color: var(--kf-ink-2); font-size: 12px; box-shadow: var(--kf-shadow-sm);
+}
+.canvas-ai-cta-ico { color: var(--kf-primary); flex-shrink: 0; }
+.canvas-ai-cta-btn {
+  border: none; border-radius: 99px; padding: 3px 10px;
+  background: var(--kf-primary); color: var(--kf-on-primary);
+  font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.canvas-ai-cta-btn:hover { background: var(--kf-primary-hover); }
 .cycle-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: var(--kf-radius-sm); background: var(--kf-danger-bg); border: 1px solid var(--kf-danger-border); color: var(--kf-danger-ink); font-size: 11.5px; font-weight: 600; }
 
 .dag-scale-box { position: relative; }
@@ -3220,6 +3520,10 @@ onBeforeUnmount(() => {
 
 /* 右栏：三段式检查器 */
 .inspector-pane { width: 308px; background: var(--kf-surface); border-left: 1px solid var(--kf-border); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+.ai-dock-pane { position: relative; background: var(--kf-surface); border-left: 1px solid var(--kf-border); display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+.tb-icon-btn.active { background: var(--kf-primary-soft); color: var(--kf-primary); border-color: var(--kf-primary-border); }
+.ai-resize-handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 20; }
+.ai-resize-handle:hover { background: var(--kf-primary-soft); }
 .insp-ctx-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--kf-border); background: var(--kf-surface); font-size: 11.5px; }
 .insp-ctx-text { color: var(--kf-ink-2); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .insp-close-btn { border: none; background: transparent; color: var(--kf-muted); cursor: pointer; width: 22px; height: 22px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -3271,9 +3575,9 @@ onBeforeUnmount(() => {
 .ti-row > .n-checkbox, .ti-row > .n-button { flex: none; }
 
 /* YAML 模式 */
-.yaml-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #0f172a; }
-.yaml-bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; background: #1e293b; color: #cbd5e1; font-size: 12px; }
-.yaml-errs { padding: 8px 14px; background: rgba(225, 29, 72, 0.15); color: #fda4af; font-size: 12px; }
+.yaml-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--kf-surface); }
+.yaml-bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; background: var(--kf-surface-soft); border-bottom: 1px solid var(--kf-border); color: var(--kf-ink-2); font-size: 12px; }
+.yaml-errs { padding: 8px 14px; background: var(--kf-danger-bg); border-bottom: 1px solid var(--kf-danger-border); color: var(--kf-danger-ink); font-size: 12px; }
 .yaml-err-item { cursor: pointer; padding: 2px 0; }
 .yaml-host { flex: 1; min-height: 0; }
 

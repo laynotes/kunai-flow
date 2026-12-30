@@ -205,6 +205,26 @@ pub struct TaskResultPayload {
     pub duration_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AgentMetrics {
+    #[serde(default)]
+    pub cpu_percent: f32,
+    #[serde(default)]
+    pub mem_used_bytes: u64,
+    #[serde(default)]
+    pub mem_total_bytes: u64,
+    #[serde(default)]
+    pub disk_used_bytes: u64,
+    #[serde(default)]
+    pub disk_total_bytes: u64,
+    #[serde(default)]
+    pub load_avg_1m: f32,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub sampled_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentToServer {
@@ -214,6 +234,8 @@ pub enum AgentToServer {
     Heartbeat {
         #[serde(default)]
         running_tasks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<AgentMetrics>,
     },
     LogChunk {
         task_id: String,
@@ -333,7 +355,20 @@ mod tests {
     fn roundtrip_agent_to_server() {
         let msgs = vec![
             AgentToServer::Hello { capabilities: sample_caps() },
-            AgentToServer::Heartbeat { running_tasks: vec!["t1".into()] },
+            AgentToServer::Heartbeat { running_tasks: vec!["t1".into()], metrics: None },
+            AgentToServer::Heartbeat {
+                running_tasks: vec!["t2".into()],
+                metrics: Some(AgentMetrics {
+                    cpu_percent: 23.5,
+                    mem_used_bytes: 1024,
+                    mem_total_bytes: 4096,
+                    disk_used_bytes: 2048,
+                    disk_total_bytes: 8192,
+                    load_avg_1m: 1.25,
+                    uptime_secs: 3600,
+                    sampled_at: "2026-12-30 00:00:00.000".into(),
+                }),
+            },
             AgentToServer::LogChunk {
                 task_id: "t1".into(),
                 seq: 1,
@@ -355,6 +390,9 @@ mod tests {
             let back: AgentToServer = serde_json::from_str(&s).unwrap();
             assert_eq!(m, back);
         }
+        // Legacy heartbeat frame without metrics must still deserialize cleanly
+        let legacy_hb: AgentToServer = serde_json::from_str(r#"{"type":"heartbeat","running_tasks":["t1"]}"#).unwrap();
+        assert_eq!(legacy_hb, AgentToServer::Heartbeat { running_tasks: vec!["t1".into()], metrics: None });
     }
 
     #[test]

@@ -300,11 +300,20 @@ pub fn script_token_allows(method: &str, path: &str) -> bool {
     false
 }
 
-/// 后台 Cron 调度主循环（每 15 秒检查一次到期任务）
+/// 后台 Cron 调度主循环（每 15 秒检查一次到期任务；每小时自动执行一次构建/制品保留清理）
 pub async fn run_scheduler_loop(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(15));
+    // 启动 5 分钟后首次执行清理，之后每小时一次
+    let mut last_cleanup = std::time::Instant::now() - Duration::from_secs(3300);
     loop {
         interval.tick().await;
+        let mon_state = state.clone();
+        tokio::spawn(async move { crate::monitor::run_due_monitors(&mon_state).await; });
+        if last_cleanup.elapsed() >= Duration::from_secs(3600) {
+            last_cleanup = std::time::Instant::now();
+            let cleanup_state = state.clone();
+            tokio::spawn(async move { crate::retention::run_scheduled_cleanup(&cleanup_state).await; });
+        }
         let rows = match sqlx::query("SELECT * FROM schedule_job WHERE enabled = 1").fetch_all(&state.db).await {
             Ok(r) => r,
             Err(e) => { tracing::warn!("scheduler query failed: {e}"); continue; }

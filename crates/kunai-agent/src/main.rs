@@ -1,6 +1,7 @@
 mod config;
 mod exec;
 mod git_file;
+mod metrics;
 mod plugin;
 mod probe;
 mod ws;

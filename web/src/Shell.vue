@@ -8,10 +8,12 @@ import {
   FolderKanban,
   Hammer,
   Rocket,
+  Activity,
   FlaskConical,
   Clock,
   Server,
   Blocks,
+  Sparkles,
   Users,
   ShieldCheck,
   PanelLeftClose,
@@ -129,12 +131,14 @@ const groupedMenuOptions: MenuOption[] = [
   ] },
   { type: 'group', label: '发布与质量', key: 'g2', children: [
     { label: '部署与回滚', key: '/deployments', icon: iconRender(Rocket) },
+    { label: '持续监控', key: '/monitors', icon: iconRender(Activity) },
     { label: 'AI 测试报告', key: '/tests', icon: iconRender(FlaskConical) },
     { label: '调度中心', key: '/scheduler', icon: iconRender(Clock) }
   ] },
   { type: 'group', label: '基础设施', key: 'g3', children: [
     { label: '服务器管理', key: '/servers', icon: iconRender(Server) },
     { label: '环境插件', key: '/toolchains', icon: iconRender(Blocks) },
+    { label: 'AI 与 MCP 中心', key: '/ai-settings', icon: iconRender(Sparkles) },
     { label: '团队与权限', key: '/team', icon: iconRender(Users) },
     { label: '审计与告警', key: '/audit', icon: iconRender(ShieldCheck) }
   ] }
@@ -145,10 +149,12 @@ const GROUP_MAP: Record<string, string> = {
   '/pipelines': '工作台',
   '/builds': '工作台',
   '/deployments': '发布与质量',
+  '/monitors': '发布与质量',
   '/tests': '发布与质量',
   '/scheduler': '发布与质量',
   '/servers': '基础设施',
   '/toolchains': '基础设施',
+  '/ai-settings': '基础设施',
   '/team': '基础设施',
   '/audit': '基础设施'
 }
@@ -257,7 +263,7 @@ function onUserMenu(k: string) {
             :on-update:value="(k: string) => router.push(k)"
           />
           <div class="kf-sider-foot" :class="{ collapsed: siderCollapsed }">
-            <span v-if="!siderCollapsed">KunAIProxy · KunAIFlow</span>
+            <span v-if="!siderCollapsed">KunAIFlow · DevOps & MCP</span>
             <span v-else class="kf-mono">KF</span>
           </div>
         </n-layout-sider>

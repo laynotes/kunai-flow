@@ -38,10 +38,14 @@ const navItems = [
   { key: '/pipelines', label: '任务区（工作流中心）', sub: 'Pipelines' },
   { key: '/builds', label: '构建记录', sub: 'Builds' },
   { key: '/deployments', label: '部署与回滚矩阵', sub: 'Deployments' },
+  { key: '/monitors', label: '持续监控（拨测 / 探针指标）', sub: 'Monitors' },
   { key: '/tests', label: 'AI 测试报告', sub: 'Tests' },
   { key: '/scheduler', label: '调度中心（Cron）', sub: 'Scheduler' },
   { key: '/servers', label: '服务器管理', sub: 'Servers' },
-  { key: '/toolchains', label: '环境插件', sub: 'Toolchains' }
+  { key: '/toolchains', label: '环境插件', sub: 'Toolchains' },
+  { key: '/ai-settings', label: 'AI 与 MCP 中心（模型 / MCP / 调用追踪）', sub: 'AI & MCP Center' },
+  { key: '/ai-settings?tab=mcp', label: 'Streamable HTTP MCP 服务', sub: 'MCP Server' },
+  { key: '/ai-settings?tab=traces', label: 'AI / MCP 调用链路追踪', sub: 'Call Traces' }
 ]
 
 async function fetchData() {

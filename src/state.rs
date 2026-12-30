@@ -15,5 +15,20 @@ pub struct AppState {
     pub sem: Semaphore,
     pub agents: Arc<crate::agent::AgentHub>,
     pub run_sources: Arc<crate::source_cache::RunSourceCache>,
+    pub mcp_server: Arc<crate::mcp_server::McpServerHub>,
+    pub run_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub env_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub local_tc_cache: RwLock<HashMap<String, (Instant, Vec<crate::toolchain::Install>)>>,
+}
+
+impl AppState {
+    pub async fn get_run_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.run_locks.lock().await;
+        map.entry(key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    pub async fn get_env_lock(&self, env_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.env_locks.lock().await;
+        map.entry(env_id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
 }

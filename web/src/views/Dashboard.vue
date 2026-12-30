@@ -54,17 +54,60 @@ const columns = [
   { title: '开始时间', key: 'started_at', width: 170 }
 ]
 
-const rows = computed(() => builds.value.slice(0, 12).map(b => {
-  const pl = pipelines.value.find(p => p.id === b.pipeline_id)
-  const tk = pl?.target_kind || b.target_kind || ''
-  const targetLabel = tk === 'local' ? '本机' : tk === 'docker' ? 'Docker' : tk === 'ssh' ? 'SSH 服务器' : tk === 'remote' ? `异机 · ${pl?.target_server || ''}` : '—'
-  return {
-    ...b,
-    pipeline_name: b.pipeline_name || pl?.name || '已删除工作流',
-    project_name: b.project_name || '已删除项目',
-    targetLabel
+const rows = computed(() => {
+  const seen = new Set<string>()
+  const byRun = new Map<string, any[]>()
+  for (const b of builds.value) {
+    if (b.run_id) {
+      if (!byRun.has(b.run_id)) byRun.set(b.run_id, [])
+      byRun.get(b.run_id)!.push(b)
+    }
   }
-}))
+  const aggStatus = (jobs: any[]) => {
+    const sts = jobs.map(j => j.status)
+    if (sts.includes('waiting_approval')) return 'waiting_approval'
+    if (sts.includes('running')) return 'running'
+    if (sts.includes('queued')) return 'queued'
+    if (sts.includes('failed')) return 'failed'
+    if (sts.includes('canceled')) return 'canceled'
+    return 'succeeded'
+  }
+  const out: any[] = []
+  for (const b of builds.value) {
+    const pl = pipelines.value.find(p => p.id === b.pipeline_id)
+    const tk = pl?.target_kind || b.target_kind || ''
+    const targetLabel = tk === 'local' ? '本机' : tk === 'docker' ? 'Docker' : tk === 'ssh' ? 'SSH 服务器' : tk === 'agent' ? '探针' : tk === 'remote' ? `异机 · ${pl?.target_server || ''}` : '—'
+    if (b.run_id) {
+      if (seen.has(b.run_id)) continue
+      seen.add(b.run_id)
+      const jobs = byRun.get(b.run_id)!
+      if (jobs.length > 1) {
+        out.push({
+          ...b,
+          id: b.run_id,
+          run_id: b.run_id,
+          jobCount: jobs.length,
+          pipeline_name: b.pipeline_name || pl?.name || '已删除工作流',
+          project_name: b.project_name || '已删除项目',
+          status: aggStatus(jobs),
+          targetLabel: `${jobs.length} 任务`
+        })
+        continue
+      }
+    }
+    const baseName = b.pipeline_name || pl?.name || '已删除工作流'
+    const displayName = b.job_name && b.job_name !== baseName ? `${baseName} · ${b.job_name}` : baseName
+    out.push({
+      ...b,
+      jobCount: 1,
+      pipeline_name: displayName,
+      project_name: b.project_name || '已删除项目',
+      targetLabel
+    })
+    if (out.length >= 12) break
+  }
+  return out
+})
 
 function openPendingApproval() {
   const first = pendingApprovals.value[0]
@@ -74,8 +117,9 @@ function openPendingApproval() {
 }
 
 function openQueueItem(item: any) {
-  if (runs.value.length && item.id) router.push('/runs/' + item.id)
-  else if (item.run_id) router.push('/runs/' + item.run_id)
+  if (item?.jobCount > 1 && item.run_id) router.push('/runs/' + item.run_id)
+  else if (runs.value.length && item.id && !item.pipeline_id) router.push('/runs/' + item.id)
+  else if (item?.run_id && runs.value.some(r => r.id === item.run_id)) router.push('/runs/' + item.run_id)
   else router.push('/builds?id=' + item.id)
 }
 
@@ -190,7 +234,9 @@ onMounted(load)
             <div class="queue-main">
               <n-tag size="tiny" :bordered="false" :type="statusType[item.status] || 'info'">{{ statusText[item.status] || item.status }}</n-tag>
               <span class="queue-name">{{ item.pipeline_name || item.name || '工作流运行' }}</span>
+              <span v-if="item.project_name" class="kf-muted" style="font-size:11.5px">{{ item.project_name }}</span>
               <span class="kf-muted kf-mono" style="font-size:11px">#{{ String(item.id).slice(0, 8) }}</span>
+              <span v-if="item.started_at || item.created_at" class="kf-muted" style="font-size:11px">· {{ timeAgo(item.started_at || item.created_at) }}</span>
             </div>
             <span class="queue-action">查看 <ArrowRight :size="12" /></span>
           </div>
@@ -254,6 +300,10 @@ onMounted(load)
       </template>
       <KfTable :columns="columns" :data="rows" clickable @row-click="(r: any) => openQueueItem(r)">
         <template #cell-id="{ row }"><span class="kf-mono">{{ String(row.id).slice(0, 8) }}</span></template>
+        <template #cell-pipeline_name="{ row }">
+          <span>{{ row.pipeline_name }}</span>
+          <n-tag v-if="row.jobCount > 1" size="tiny" :bordered="false" style="margin-left:6px">{{ row.jobCount }} 任务</n-tag>
+        </template>
         <template #cell-status="{ row }">
           <n-tag size="tiny" :bordered="false" :type="statusType[row.status] || 'info'">{{ statusText[row.status] || row.status }}</n-tag>
         </template>

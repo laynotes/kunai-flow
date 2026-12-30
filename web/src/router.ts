@@ -13,9 +13,12 @@ const router = createRouter({
     { path: '/runs/:id', name: '运行链路', component: () => import('@/views/RunDetail.vue') },
     { path: '/tests', name: 'AI 测试报告', component: () => import('@/views/Tests.vue') },
     { path: '/deployments', name: '部署与回滚', component: () => import('@/views/Deployments.vue') },
+    { path: '/monitors', name: '持续监控', component: () => import('@/views/Monitors.vue') },
     { path: '/targets', redirect: '/toolchains' },
     { path: '/servers', name: '服务器管理', component: () => import('@/views/Servers.vue') },
     { path: '/toolchains', name: '环境插件', component: () => import('@/views/Toolchains.vue') },
+    { path: '/ai-settings', name: 'AI 与 MCP 中心', component: () => import('@/views/AiSettings.vue') },
+    { path: '/ai-center', redirect: '/ai-settings' },
     { path: '/team', name: '团队与权限', component: () => import('@/views/Team.vue') },
     { path: '/audit', name: '审计与告警', component: () => import('@/views/Audit.vue') }
   ]

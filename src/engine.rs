@@ -902,6 +902,32 @@ pub fn spawn_run_scheduler(state: Arc<AppState>, run_id: String) {
 }
 
 async fn run_scheduler_loop(state: Arc<AppState>, run_id: String) {
+    let conc_row = sqlx::query("SELECT tenant_id, concurrency_mode, concurrency_key, status FROM workflow_run WHERE id = $1")
+        .bind(&run_id).fetch_optional(&state.db).await.ok().flatten();
+    let _conc_guard = if let Some(cr) = &conc_row {
+        let mode = db::col_str(cr, "concurrency_mode");
+        let key = db::col_str(cr, "concurrency_key");
+        let tid = db::col_str(cr, "tenant_id");
+        if mode == "queue_exclusive" && !key.is_empty() {
+            let lock_arc = state.get_run_lock(&format!("{tid}:{key}")).await;
+            let guard = lock_arc.lock_owned().await;
+            let cur_st = sqlx::query("SELECT status FROM workflow_run WHERE id = $1")
+                .bind(&run_id).fetch_optional(&state.db).await.ok().flatten()
+                .map(|r| db::col_str(&r, "status")).unwrap_or_default();
+            if cur_st == "canceled" {
+                state.run_sources.cleanup(&run_id, &state.cfg.data_dir).await;
+                return;
+            }
+            sqlx::query("UPDATE workflow_run SET status = 'running', started_at = $1 WHERE id = $2 AND status = 'queued'")
+                .bind(db::now_ts()).bind(&run_id).execute(&state.db).await.ok();
+            Some(guard)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut started: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let rows = sqlx::query("SELECT id, job_key, status, job_def_json FROM build WHERE run_id = $1")
@@ -1528,10 +1554,45 @@ pub async fn run_build(state: Arc<AppState>, build_id: String) -> Result<(), Str
         }
     }
 
-    if final_status == "failed" {
-        fire_alerts(&state, &tenant_id, "build.failed", &json!({ "build_id": build_id, "error": err_detail })).await;
-    } else if final_status == "succeeded" {
-        fire_alerts(&state, &tenant_id, "build.succeeded", &json!({ "build_id": build_id })).await;
+    if final_status == "failed" || final_status == "succeeded" {
+        let meta = sqlx::query(
+            "SELECT b.branch, b.trigger_by, b.run_id, b.job_name,
+                    COALESCE(NULLIF(b.pipeline_name_snap, ''), p.name, '') AS pipeline_name,
+                    COALESCE(NULLIF(b.project_name_snap, ''), pr.name, '') AS project_name
+             FROM build b
+             LEFT JOIN pipeline p ON p.id = b.pipeline_id
+             LEFT JOIN project pr ON pr.id = b.project_id
+             WHERE b.id = $1",
+        )
+        .bind(&build_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let (branch_s, trigger_s, run_s, job_s, pl_s, pr_s) = if let Some(m) = meta {
+            (
+                db::col_str(&m, "branch"),
+                db::col_str(&m, "trigger_by"),
+                db::col_str(&m, "run_id"),
+                db::col_str(&m, "job_name"),
+                db::col_str(&m, "pipeline_name"),
+                db::col_str(&m, "project_name"),
+            )
+        } else {
+            Default::default()
+        };
+        let event = if final_status == "failed" { "build.failed" } else { "build.succeeded" };
+        let payload = json!({
+            "build_id": build_id,
+            "run_id": run_s,
+            "project_name": pr_s,
+            "pipeline_name": pl_s,
+            "job_name": job_s,
+            "branch": branch_s,
+            "trigger_by": trigger_s,
+            "error": err_detail,
+        });
+        fire_alerts(&state, &tenant_id, event, &payload).await;
     }
     Ok(())
 }
@@ -1811,14 +1872,6 @@ pub async fn decrypt_credential(state: &Arc<AppState>, tenant_id: &str, cred_id:
     crypto::open(&state.key, &db::col_str(&row, "ciphertext"))
 }
 
-async fn resolve_kunaiproxy_key(state: &Arc<AppState>, tenant_id: &str) -> Result<String, String> {
-    let mut key = state.cfg.kunaiproxy_key.clone();
-    if let Some(cid) = key.strip_prefix("cred:") {
-        key = decrypt_credential(state, tenant_id, cid).await?;
-    }
-    Ok(key)
-}
-
 async fn generate_cases_with_ai(ctx: &BCtx, openapi_ref: &str) -> Result<Vec<String>, String> {
     let project_id: String = sqlx::query("SELECT project_id FROM build WHERE id = $1").bind(&ctx.build_id).fetch_one(&ctx.state.db).await
         .map(|r| db::col_str(&r, "project_id")).unwrap_or_default();
@@ -1841,35 +1894,9 @@ pub async fn generate_cases_standalone(
     };
     if spec.len() > 200_000 { return Err("OpenAPI 内容超过 200KB，请裁剪后再生成".into()); }
 
-    let base = state.cfg.kunaiproxy_url.trim_end_matches('/').to_string();
-    let key = resolve_kunaiproxy_key(state, tenant_id).await?;
-    let model = if !state.cfg.kunaiproxy_model.is_empty() {
-        state.cfg.kunaiproxy_model.clone()
-    } else {
-        let mut req = state.http.get(format!("{base}/v1/models")).timeout(Duration::from_secs(15));
-        if !key.is_empty() { req = req.bearer_auth(&key); }
-        let r = req.send().await.map_err(|e| format!("无法连接 KunAIProxy: {e}"))?;
-        let v: Value = r.json().await.map_err(|e| format!("模型列表解析失败: {e}"))?;
-        v.get("data").and_then(|d| d.get(0)).and_then(|m| m.get("id")).and_then(|i| i.as_str())
-            .unwrap_or("").to_string()
-    };
-    if model.is_empty() { return Err("KunAIProxy 无可用模型，请设置 KUNAIPROXY_MODEL".into()); }
-
-    let mut req = state.http.post(format!("{base}/v1/chat/completions")).json(&json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": "你是 API 测试专家。根据用户提供的 OpenAPI 规范生成确定性的 HTTP API 测试用例。只输出 JSON 数组，不要任何解释或 markdown 围栏。每个元素字段：name(string), method(GET/POST/PUT/DELETE/PATCH), path(以/开头的路径), headers(对象,可空), body(字符串,可空,合法JSON请求体), expected_status(整数)。优先覆盖正常路径、参数校验失败(400/422)、资源不存在(404)。" },
-            { "role": "user", "content": format!("OpenAPI 规范如下：\n\n{spec}") }
-        ]
-    })).timeout(Duration::from_secs(180));
-    if !key.is_empty() { req = req.bearer_auth(&key); }
-    let resp = req.send().await.map_err(|e| format!("KunAIProxy 请求失败: {e}"))?;
-    let status = resp.status();
-    let body: Value = resp.json().await.map_err(|e| format!("KunAIProxy 响应解析失败: {e}"))?;
-    if !status.is_success() { return Err(format!("KunAIProxy 返回 {status}: {}", body.to_string().chars().take(300).collect::<String>())); }
-    let content = body.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str()).ok_or("KunAIProxy 响应缺少 message.content")?;
-    let arr = extract_json_array(content)?;
+    let sys = "你是 API 测试专家。根据用户提供的 OpenAPI 规范生成确定性的 HTTP API 测试用例。只输出 JSON 数组，不要任何解释或 markdown 围栏。每个元素字段：name(string), method(GET/POST/PUT/DELETE/PATCH), path(以/开头的路径), headers(对象,可空), body(字符串,可空,合法JSON请求体), expected_status(整数)。优先覆盖正常路径、参数校验失败(400/422)、资源不存在(404)。";
+    let content = crate::ai::complete_for_tenant(state, tenant_id, sys, &format!("OpenAPI 规范如下：\n\n{spec}")).await?;
+    let arr = extract_json_array(&content)?;
     let items = arr.as_array().ok_or("返回非数组")?;
     let mut ids = Vec::new();
     let tenant_id = tenant_id.to_string();
@@ -2119,12 +2146,116 @@ async fn ensure_deploy_workdir(state: &Arc<AppState>, tenant_id: &str, workdir: 
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservePolicy {
+    pub auto_rollback: bool,
+    pub observe_secs: u64,
+    pub observe_interval_secs: u64,
+    pub observe_fail_threshold: u64,
+}
+
+pub(crate) fn parse_observe_policy(env_cfg: &Value) -> ObservePolicy {
+    let auto_rollback = env_cfg
+        .get("auto_rollback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let observe_secs = env_cfg
+        .get("observe_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(600);
+    let observe_interval_secs = env_cfg
+        .get("observe_interval_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(2, 60);
+    let observe_fail_threshold = env_cfg
+        .get("observe_fail_threshold")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2)
+        .clamp(1, 10);
+    ObservePolicy {
+        auto_rollback,
+        observe_secs,
+        observe_interval_secs,
+        observe_fail_threshold,
+    }
+}
+
+async fn probe_deploy_health_once(
+    ctx: &BCtx,
+    health_steps: &[&Step],
+    total_steps: usize,
+    base_url: &str,
+    deploy_services: &[String],
+) -> (bool, i64, String) {
+    let started = Instant::now();
+    if !health_steps.is_empty() {
+        let mut all_ok = true;
+        let mut failed_name = String::new();
+        for hs in health_steps {
+            let code = run_step(ctx, hs, total_steps).await.unwrap_or(1);
+            if code != 0 {
+                all_ok = false;
+                if failed_name.is_empty() {
+                    failed_name = hs.name.clone();
+                }
+            }
+        }
+        let detail = if all_ok {
+            format!("{} 个健康检查步骤通过", health_steps.len())
+        } else {
+            format!("步骤「{failed_name}」未通过")
+        };
+        (all_ok, started.elapsed().as_millis() as i64, detail)
+    } else if !base_url.is_empty() {
+        match ctx.state.http.get(base_url).timeout(Duration::from_secs(8)).send().await {
+            Ok(r) => {
+                let code = r.status().as_u16();
+                let ok = r.status().is_success();
+                (ok, started.elapsed().as_millis() as i64, format!("HTTP {code}"))
+            }
+            Err(e) => (
+                false,
+                started.elapsed().as_millis() as i64,
+                format!("连接失败: {}", e.to_string().chars().take(120).collect::<String>()),
+            ),
+        }
+    } else if !deploy_services.is_empty() && ctx.target_kind == "remote" {
+        let code = do_health_check(ctx, "remote", deploy_services, None).await.unwrap_or(1);
+        let ok = code == 0;
+        (
+            ok,
+            started.elapsed().as_millis() as i64,
+            if ok { "远端服务均 active".into() } else { "存在非 active 服务".into() },
+        )
+    } else {
+        (true, 0, "无健康检查目标".into())
+    }
+}
+
 pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<(), String> {
-    let row = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, e.config_json, p.steps_json, p.target_kind, p.target_server, b.workdir, b.pipeline_id, b.branch, pr.repo_url, pr.local_dir, pr.git_cred_id, pr.default_branch FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN build b ON b.id = d.build_id JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE d.id = $1")
+    let pre = sqlx::query("SELECT tenant_id, environment_id FROM deployment WHERE id = $1")
+        .bind(&dep_id).fetch_one(&state.db).await.map_err(|e| format!("deployment not found: {e}"))?;
+    let lock_tid = db::col_str(&pre, "tenant_id");
+    let lock_eid = db::col_str(&pre, "environment_id");
+    let env_lock = state.get_env_lock(&format!("{lock_tid}:{lock_eid}")).await;
+    let _env_guard = env_lock.lock_owned().await;
+
+    let row = sqlx::query("SELECT d.*, e.name AS env_name, e.env_type, e.config_json, p.steps_json, p.target_kind, p.target_server, b.workdir, b.pipeline_id, b.branch, pr.name AS project_name, pr.repo_url, pr.local_dir, pr.git_cred_id, pr.default_branch FROM deployment d JOIN environment e ON e.id = d.environment_id JOIN build b ON b.id = d.build_id JOIN pipeline p ON p.id = b.pipeline_id JOIN project pr ON pr.id = b.project_id WHERE d.id = $1")
         .bind(&dep_id).fetch_one(&state.db).await.map_err(|e| format!("deployment not found: {e}"))?;
     let get_s = |c: &str| db::col_str(&row, c);
     let tenant_id = get_s("tenant_id");
+    let environment_id_s = get_s("environment_id");
+    let env_name_s = get_s("env_name");
+    let env_type_s = get_s("env_type");
+    let project_name_s = get_s("project_name");
+    let build_id_s = get_s("build_id");
+    let strategy_s = get_s("strategy");
+    let deployed_by_s = get_s("deployed_by");
+    let rollback_of_s = get_s("rollback_of");
     let env_cfg: Value = serde_json::from_str(&get_s("config_json")).unwrap_or(json!({}));
+    let policy = parse_observe_policy(&env_cfg);
     let target_kind = env_cfg.get("target_kind").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| get_s("target_kind"));
     let target_server = env_cfg.get("target_server").and_then(|v| v.as_str()).map(str::to_string)
         .or_else(|| { let s = get_s("target_server"); if s.is_empty() { None } else { Some(s) } });
@@ -2149,31 +2280,94 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
         resolved_agent_id: None, agent_os: None, agent_security_mode: None,
     };
 
-    let run: Result<Value, String> = async {
+    let run: Result<Value, (String, Value)> = async {
         if ctx.target_kind != "remote" {
-            ensure_deploy_workdir(&state, &tenant_id, &workdir, &repo_url, &local_dir, &git_cred_id, &branch, &default_branch).await?;
+            ensure_deploy_workdir(&state, &tenant_id, &workdir, &repo_url, &local_dir, &git_cred_id, &branch, &default_branch)
+                .await
+                .map_err(|e| (e, json!({})))?;
         }
         let mut deploy_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "remote_action" || s.kind == "deploy").collect();
         if deploy_steps.is_empty() {
             deploy_steps = steps.iter().filter(|s| s.kind == "shell" && s.name.to_lowercase().contains("deploy")).collect();
         }
-        if deploy_steps.is_empty() { return Err("流水线中未定义部署步骤（kind=remote_action 或 deploy）".into()); }
+        if deploy_steps.is_empty() {
+            return Err(("流水线中未定义部署步骤（kind=remote_action 或 deploy）".into(), json!({})));
+        }
 
         for s in &deploy_steps {
-            let code = run_step(&ctx, s, steps.len()).await.map_err(|e| format!("部署步骤 {} 出错: {e}", s.name))?;
-            if code != 0 { return Err(format!("部署步骤 {} 失败 exit={code}", s.name)); }
+            let code = run_step(&ctx, s, steps.len())
+                .await
+                .map_err(|e| (format!("部署步骤 {} 出错: {e}", s.name), json!({})))?;
+            if code != 0 {
+                return Err((format!("部署步骤 {} 失败 exit={code}", s.name), json!({})));
+            }
+        }
+
+        let health_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "health_check").collect();
+        let has_health_target = !health_steps.is_empty()
+            || !base_url.is_empty()
+            || (!deploy_services.is_empty() && ctx.target_kind == "remote");
+
+        if has_health_target && policy.observe_secs > 0 {
+            sqlx::query("UPDATE deployment SET status = 'observing' WHERE id = $1")
+                .bind(&dep_id).execute(&state.db).await.ok();
+            let mut samples: Vec<Value> = Vec::new();
+            let mut fail_count = 0u64;
+            let mut seq = 0u64;
+            let deadline = Instant::now() + Duration::from_secs(policy.observe_secs);
+            loop {
+                seq += 1;
+                let (sample_ok, latency_ms, detail) = probe_deploy_health_once(
+                    &ctx, &health_steps, steps.len(), &base_url, &deploy_services,
+                ).await;
+                if !sample_ok {
+                    fail_count += 1;
+                }
+                samples.push(json!({
+                    "seq": seq,
+                    "at": db::now_ts(),
+                    "ok": sample_ok,
+                    "latency_ms": latency_ms,
+                    "detail": detail,
+                }));
+                let health_obj = json!({
+                    "health_url": if base_url.is_empty() { Value::Null } else { Value::String(base_url.clone()) },
+                    "services": deploy_services,
+                    "observe_secs": policy.observe_secs,
+                    "observe_interval_secs": policy.observe_interval_secs,
+                    "observe_fail_threshold": policy.observe_fail_threshold,
+                    "fail_count": fail_count,
+                    "ok": fail_count < policy.observe_fail_threshold,
+                    "samples": samples,
+                });
+                let live_hj = serde_json::to_string(&health_obj).unwrap_or_else(|_| "{}".into());
+                sqlx::query("UPDATE deployment SET health_json = $1 WHERE id = $2")
+                    .bind(&live_hj).bind(&dep_id).execute(&state.db).await.ok();
+
+                if fail_count >= policy.observe_fail_threshold {
+                    return Err((
+                        format!("部署观察期健康检查失败（累计失败 {fail_count} 次，达到阈值 {}）", policy.observe_fail_threshold),
+                        health_obj,
+                    ));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(health_obj);
+                }
+                let sleep_for = Duration::from_secs(policy.observe_interval_secs).min(deadline - now);
+                tokio::time::sleep(sleep_for).await;
+            }
         }
 
         let mut health_obj = json!({});
         let mut healthy = true;
-        let health_steps: Vec<&Step> = steps.iter().filter(|s| s.kind == "health_check").collect();
         if !health_steps.is_empty() {
             let n_h = health_steps.len();
             for hs in &health_steps {
                 let code = run_step(&ctx, hs, steps.len()).await.unwrap_or(1);
                 if code != 0 { healthy = false; }
             }
-            health_obj = json!({ "steps_checked": n_h });
+            health_obj = json!({ "steps_checked": n_h, "ok": healthy });
         } else if !base_url.is_empty() {
             let code = do_health_check(&ctx, "local", &[], Some(base_url.clone())).await.unwrap_or(1);
             health_obj = json!({ "health_url": base_url, "ok": code == 0 });
@@ -2184,22 +2378,101 @@ pub async fn execute_deployment(state: Arc<AppState>, dep_id: String) -> Result<
             if code != 0 { healthy = false; }
         }
 
-        if healthy { Ok(health_obj) } else { Err("部署后健康检查未通过".into()) }
+        if healthy { Ok(health_obj) } else { Err(("部署后健康检查未通过".into(), health_obj)) }
     }.await;
 
     let ok = run.is_ok();
-    let (err, health_json) = match run {
-        Ok(h) => (None, serde_json::to_string(&h).unwrap_or_default()),
-        Err(e) => (Some(e), "{}".into()),
+    let (err, mut health_val) = match run {
+        Ok(h) => (None, h),
+        Err((e, h)) => (Some(e), h),
     };
+    let health_json = serde_json::to_string(&health_val).unwrap_or_else(|_| "{}".into());
     sqlx::query("UPDATE deployment SET status = $1, error = $2, health_json = $3, finished_at = $4 WHERE id = $5")
         .bind(if ok { "succeeded" } else { "failed" }).bind(&err).bind(&health_json).bind(db::now_ts()).bind(&dep_id)
         .execute(&state.db).await.ok();
     db::audit(&state.db, &tenant_id, "system", "deployment.finish", "deployment", &dep_id, if ok { "ok" } else { "failed" }, &err.clone().unwrap_or_else(|| "ok".into())).await;
+
+    // 关键：在触发通知或自动回滚前释放环境互斥锁，避免回滚任务获取 env_lock 死锁
+    drop(_env_guard);
+
+    let dep_payload = json!({
+        "deployment_id": dep_id,
+        "build_id": build_id_s,
+        "project_name": project_name_s,
+        "env_name": env_name_s,
+        "env_type": env_type_s,
+        "strategy": strategy_s,
+        "deployed_by": deployed_by_s,
+        "branch": branch,
+        "error": err,
+    });
     if ok {
-        fire_alerts(&state, &tenant_id, "deployment.succeeded", &json!({ "deployment_id": dep_id })).await;
+        fire_alerts(&state, &tenant_id, "deployment.succeeded", &dep_payload).await;
     } else {
-        fire_alerts(&state, &tenant_id, "deployment.failed", &json!({ "deployment_id": dep_id, "error": err })).await;
+        fire_alerts(&state, &tenant_id, "deployment.failed", &dep_payload).await;
+        if policy.auto_rollback
+            && rollback_of_s.is_empty()
+            && strategy_s != "rollback"
+            && strategy_s != "auto_rollback"
+        {
+            let prev = sqlx::query(
+                "SELECT build_id FROM deployment WHERE environment_id = $1 AND tenant_id = $2 \
+                 AND status = 'succeeded' AND build_id != $3 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(&environment_id_s)
+            .bind(&tenant_id)
+            .bind(&build_id_s)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+            if let Some(prev_row) = prev {
+                let prev_build = db::col_str(&prev_row, "build_id");
+                if let Ok(rb_dep_id) = create_and_dispatch_deployment(
+                    &state,
+                    &tenant_id,
+                    &prev_build,
+                    &environment_id_s,
+                    "auto_rollback",
+                    "system:auto_rollback",
+                    "admin",
+                    Some(&dep_id),
+                    false,
+                ).await {
+                    if let Some(obj) = health_val.as_object_mut() {
+                        obj.insert("auto_rollback_deployment_id".into(), Value::String(rb_dep_id.clone()));
+                        obj.insert("auto_rollback_to_build".into(), Value::String(prev_build.clone()));
+                    }
+                    let updated_hj = serde_json::to_string(&health_val).unwrap_or_else(|_| "{}".into());
+                    sqlx::query("UPDATE deployment SET health_json = $1 WHERE id = $2")
+                        .bind(&updated_hj).bind(&dep_id).execute(&state.db).await.ok();
+                    db::audit(
+                        &state.db,
+                        &tenant_id,
+                        "system:auto_rollback",
+                        "deployment.auto_rollback",
+                        "deployment",
+                        &rb_dep_id,
+                        "ok",
+                        &format!("failed={dep_id} -> build={prev_build}"),
+                    ).await;
+                    let rb_payload = json!({
+                        "deployment_id": dep_id,
+                        "build_id": build_id_s,
+                        "rollback_deployment_id": rb_dep_id,
+                        "rollback_to_build": prev_build,
+                        "project_name": project_name_s,
+                        "env_name": env_name_s,
+                        "env_type": env_type_s,
+                        "strategy": "auto_rollback",
+                        "deployed_by": "system:auto_rollback",
+                        "branch": branch,
+                        "error": err,
+                    });
+                    fire_alerts(&state, &tenant_id, "deployment.auto_rollback", &rb_payload).await;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2214,7 +2487,8 @@ pub async fn create_and_dispatch_deployment(
     let env_cfg: Value = serde_json::from_str(&db::col_str(&env_row, "config_json")).unwrap_or(json!({}));
     let project_id = db::col_str(&env_row, "project_id");
     let cfg_approval = env_cfg.get("require_approval").and_then(|v| v.as_bool()).unwrap_or(false);
-    let need_approval = force_approval || cfg_approval || (env_type != "test" && role != "admin");
+    let need_approval = strategy != "auto_rollback"
+        && (force_approval || cfg_approval || (env_type != "test" && role != "admin"));
 
     let dep_id = db::new_id();
     let status = if need_approval { "awaiting_approval" } else { "queued" };
@@ -2232,27 +2506,34 @@ pub async fn create_and_dispatch_deployment(
 pub async fn dispatch_alert_test(state: &Arc<AppState>, tenant_id: &str, rule_id: &str) -> Result<String, String> {
     let row = sqlx::query("SELECT * FROM alert_rule WHERE id = $1 AND tenant_id = $2").bind(rule_id).bind(tenant_id)
         .fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("告警规则不存在")?;
-    deliver_alert(state, tenant_id, &row, "alert.test", &json!({ "message": "KunAIFlow 测试告警" })).await
+    deliver_alert(state, tenant_id, &row, "alert.test", &json!({
+        "project_name": "KunAIFlow",
+        "pipeline_name": "通知通道连通性测试",
+        "branch": "main",
+        "trigger_by": "admin",
+        "message": "这是一条来自 KunAIFlow 的测试通知卡片"
+    })).await
 }
 
 async fn deliver_alert(state: &Arc<AppState>, tenant_id: &str, rule: &sqlx::postgres::PgRow, event: &str, payload: &Value) -> Result<String, String> {
     let channel = db::col_str(rule, "channel");
     let target = db::col_str(rule, "target");
     let rule_id = db::col_str(rule, "id");
-    let (status, detail) = if channel == "webhook" {
-        if !target.starts_with("http://") && !target.starts_with("https://") {
-            ("failed".to_string(), "Webhook 地址必须以 http(s):// 开头".to_string())
-        } else {
-            match state.http.post(&target).json(&json!({ "event": event, "tenant_id": tenant_id, "ts": db::now_ts(), "data": payload }))
-                .timeout(Duration::from_secs(10)).send().await
-            {
-                Ok(r) if r.status().is_success() => ("sent".to_string(), format!("HTTP {}", r.status())),
-                Ok(r) => ("failed".to_string(), format!("HTTP {}", r.status())),
-                Err(e) => ("failed".to_string(), format!("发送失败: {e}")),
-            }
+    let secret_ct = db::col_str(rule, "secret_ciphertext");
+    let secret = if !secret_ct.is_empty() {
+        crypto::open(&state.key, &secret_ct).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (status, detail) = if channel == "email" {
+        match crate::notify::load_smtp_config(state, tenant_id).await {
+            Some(smtp_cfg) => crate::notify::send_email_notification(&smtp_cfg, &target, event, payload, true).await,
+            None => ("failed".to_string(), "尚未配置邮件 SMTP 服务器，请先在「审计与告警」配置 SMTP".to_string()),
         }
     } else {
-        ("skipped".to_string(), "邮件投递需配置 SMTP（当前版本实现 Webhook 通道）".to_string())
+        crate::notify::send_notification(
+            &state.http, &channel, &target, &secret, tenant_id, event, payload,
+        ).await
     };
     sqlx::query("INSERT INTO alert_delivery (id, tenant_id, rule_id, event, channel, status, detail, ts) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
         .bind(db::new_id()).bind(tenant_id).bind(&rule_id).bind(event).bind(&channel).bind(&status).bind(&detail).bind(db::now_ts())
@@ -2365,5 +2646,32 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(12 * 1024 + 410), "12.4 KB");
         assert_eq!(format_bytes(3 * 1024 * 1024), "3.00 MB");
+    }
+
+    #[test]
+    fn observe_policy_defaults_and_clamps() {
+        assert_eq!(
+            parse_observe_policy(&json!({})),
+            ObservePolicy {
+                auto_rollback: false,
+                observe_secs: 0,
+                observe_interval_secs: 5,
+                observe_fail_threshold: 2,
+            }
+        );
+        assert_eq!(
+            parse_observe_policy(&json!({
+                "auto_rollback": true,
+                "observe_secs": 9999,
+                "observe_interval_secs": 1,
+                "observe_fail_threshold": 0,
+            })),
+            ObservePolicy {
+                auto_rollback: true,
+                observe_secs: 600,
+                observe_interval_secs: 2,
+                observe_fail_threshold: 1,
+            }
+        );
     }
 }

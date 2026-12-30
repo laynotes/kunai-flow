@@ -899,7 +899,13 @@ async function rerunBuild(p: any, b: any) {
                     <td><span class="kf-flex" style="gap:6px"><n-switch :value="pl.enabled" :loading="toggling.includes(pl.id)" size="small" @update:value="(v: boolean) => toggleEnabled(pl, v)" /><span class="kf-muted">{{ pl.enabled ? '已启用' : '已停用' }}</span></span></td>
                     <td><span class="kf-muted">{{ pl.target_kind === 'local' ? '本机' : pl.target_kind === 'docker' ? 'Docker' : pl.target_kind === 'ssh' ? 'SSH 服务器' : pl.target_kind === 'agent' ? '探针' : '异机' }}</span></td>
                     <td><span class="dot" :class="statusDot(pl.id)" style="display:inline-block;margin-right:6px"></span>{{ buildStatusMap[pipelineBuilds(pl.id)[0]?.status]?.label || '未运行' }}</td>
-                    <td style="text-align:right"><n-button size="tiny" text type="primary" @click="selectWorkflow(pl.id, selectedProject.id)">详情</n-button></td>
+                    <td style="text-align:right">
+                      <div class="kf-flex" style="justify-content:flex-end;gap:10px">
+                        <n-button size="tiny" text type="primary" :disabled="!pl.enabled" @click="openRun(pl)">运行</n-button>
+                        <n-button size="tiny" text type="primary" @click="openFlowEditor(pl.id)">编排</n-button>
+                        <n-button size="tiny" text type="primary" @click="selectWorkflow(pl.id, selectedProject.id)">详情</n-button>
+                      </div>
+                    </td>
                   </tr>
                   <tr v-if="!pipelines.some((p: any) => p.project_id === selectedProject.id)"><td colspan="5" class="kf-muted">该项目还没有工作流，<n-button size="tiny" text type="primary" @click="openNewInProject(selectedProject)">+ 新建工作流</n-button></td></tr>
                 </tbody>
@@ -1007,6 +1013,8 @@ async function rerunBuild(p: any, b: any) {
                 <span>最近 {{ buildStatusMap[workflowStats(selectedWorkflow).last?.status]?.label || '无' }}</span>
                 <span>·</span>
                 <span class="kf-num">成功率 {{ workflowStats(selectedWorkflow).rate === null ? '—' : workflowStats(selectedWorkflow).rate + '%' }}</span>
+                <n-tag v-if="selectedWorkflow.concurrency_mode === 'cancel_previous'" size="tiny" :bordered="false" type="warning">取消旧运行</n-tag>
+                <n-tag v-else-if="selectedWorkflow.concurrency_mode === 'queue_exclusive'" size="tiny" :bordered="false" type="info">互斥排队</n-tag>
                 <n-tag v-for="cb in cronBadges(selectedWorkflow)" :key="cb" size="tiny" :bordered="false" type="warning">{{ cb }}</n-tag>
               </div>
             </div>

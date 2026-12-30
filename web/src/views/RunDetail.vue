@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { ArrowLeft, RefreshCw, Copy, ChevronsDownUp, ChevronsUpDown, ChevronRight } from 'lucide-vue-next'
+import BuildAiDiagnosis from '@/components/BuildAiDiagnosis.vue'
 import { api, errMsg, tokenQuery } from '@/api'
 import { session } from '@/store'
 import { toLocal } from '@/time'
@@ -616,6 +617,12 @@ onUnmounted(() => {
           </div>
         </div>
       </n-alert>
+
+      <BuildAiDiagnosis
+        v-if="jobDetail && jobDetail.status === 'failed'"
+        :build-id="jobDetail.id"
+        :status="jobDetail.status"
+      />
 
       <n-card size="small" title="总体链路与耗时占比" style="margin-bottom:14px">
         <template #header-extra>

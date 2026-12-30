@@ -73,8 +73,8 @@ const PALETTE: Record<UiStyle, {
       tooltipBg: '#18181b', tooltipInk: '#fafafa'
     },
     dark: {
-      primary: '#818cf8', hover: '#a5b4fc', pressed: '#6366f1',
-      primarySoft: 'rgba(129, 140, 248, 0.14)', primaryBorder: 'rgba(129, 140, 248, 0.36)',
+      primary: '#6366f1', hover: '#818cf8', pressed: '#4f46e5',
+      primarySoft: 'rgba(99, 102, 241, 0.16)', primaryBorder: 'rgba(129, 140, 248, 0.38)',
       bg: '#09090b', card: '#111114', elevated: '#18181c', surfaceSoft: '#18181c', surfaceHover: '#222227',
       border: 'rgba(255,255,255,0.085)', borderStrong: 'rgba(255,255,255,0.16)', divider: 'rgba(255,255,255,0.085)',
       ink: '#f4f4f5', ink2: '#c9cbd2', muted: '#8b8f99',
@@ -189,28 +189,28 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
     ...(isLinear
       ? isDark
         ? {
-            colorPrimary: '#f4f4f5',
-            colorHoverPrimary: '#ffffff',
-            colorPressedPrimary: '#e4e4e7',
-            colorFocusPrimary: '#f4f4f5',
-            borderPrimary: '1px solid #f4f4f5',
-            borderHoverPrimary: '1px solid #ffffff',
-            borderPressedPrimary: '1px solid #e4e4e7',
-            borderFocusPrimary: '1px solid #f4f4f5',
-            textColorPrimary: '#09090b',
-            textColorHoverPrimary: '#09090b',
-            textColorPressedPrimary: '#09090b',
-            textColorFocusPrimary: '#09090b'
+            colorPrimary: '#6366f1',
+            colorHoverPrimary: '#818cf8',
+            colorPressedPrimary: '#4f46e5',
+            colorFocusPrimary: '#6366f1',
+            borderPrimary: '1px solid #818cf8',
+            borderHoverPrimary: '1px solid #a5b4fc',
+            borderPressedPrimary: '1px solid #4f46e5',
+            borderFocusPrimary: '1px solid #818cf8',
+            textColorPrimary: '#ffffff',
+            textColorHoverPrimary: '#ffffff',
+            textColorPressedPrimary: '#ffffff',
+            textColorFocusPrimary: '#ffffff'
           }
         : {
-            colorPrimary: '#111318',
-            colorHoverPrimary: '#272b34',
-            colorPressedPrimary: '#000000',
-            colorFocusPrimary: '#111318',
-            borderPrimary: '1px solid #111318',
-            borderHoverPrimary: '1px solid #272b34',
-            borderPressedPrimary: '1px solid #000000',
-            borderFocusPrimary: '1px solid #111318',
+            colorPrimary: '#4f46e5',
+            colorHoverPrimary: '#4338ca',
+            colorPressedPrimary: '#3730a3',
+            colorFocusPrimary: '#4f46e5',
+            borderPrimary: '1px solid #4f46e5',
+            borderHoverPrimary: '1px solid #4338ca',
+            borderPressedPrimary: '1px solid #3730a3',
+            borderFocusPrimary: '1px solid #4f46e5',
             textColorPrimary: '#ffffff',
             textColorHoverPrimary: '#ffffff',
             textColorPressedPrimary: '#ffffff',
@@ -487,6 +487,14 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
       railColor: p.borderStrong,
       railColorActive: p.primary,
       buttonColor: '#ffffff'
+    },
+    Checkbox: {
+      border: `1px solid ${p.borderStrong}`,
+      borderChecked: `1px solid ${p.primary}`,
+      borderFocus: `1px solid ${p.primary}`,
+      color: p.card,
+      colorChecked: p.primary,
+      checkMarkColor: '#ffffff'
     },
     Input: {
       borderRadius: cfg.radiusSm,

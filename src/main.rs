@@ -1,5 +1,7 @@
 mod agent;
+mod ai;
 mod auth;
+mod call_logs;
 mod config;
 mod crypto;
 mod dag;
@@ -8,6 +10,10 @@ mod engine;
 mod error;
 mod git_auth;
 mod mcp;
+mod mcp_server;
+mod monitor;
+mod notify;
+mod retention;
 mod routes;
 mod scheduler;
 mod shell;
@@ -36,11 +42,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
     let agents = Arc::new(agent::AgentHub::new());
     let run_sources = Arc::new(source_cache::RunSourceCache::new());
+    let mcp_server = Arc::new(mcp_server::McpServerHub::new());
     let state = Arc::new(state::AppState {
         db: pool, key, cfg: cfg.clone(), http, mcp, log_tx,
         cancel: Mutex::new(Default::default()), sem: Semaphore::new(cfg.max_concurrent_builds),
         agents,
         run_sources,
+        mcp_server,
+        run_locks: Mutex::new(Default::default()),
+        env_locks: Mutex::new(Default::default()),
         local_tc_cache: tokio::sync::RwLock::new(Default::default()),
     });
     let sched_state = state.clone();

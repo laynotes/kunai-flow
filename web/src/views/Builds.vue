@@ -2,8 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
-import { ChevronRight, ChevronDown, RefreshCw, Search, ExternalLink, Copy, ChevronsUpDown, ChevronsDownUp } from 'lucide-vue-next'
+import { ChevronRight, ChevronDown, RefreshCw, Search, ExternalLink, Copy, ChevronsUpDown, ChevronsDownUp, Trash2, Sparkles } from 'lucide-vue-next'
+import { useDialog } from 'naive-ui'
 import KfTable from '@/components/KfTable.vue'
+import BuildAiDiagnosis from '@/components/BuildAiDiagnosis.vue'
+import { confirmDialog } from '@/confirm'
 import { api, errMsg, tokenQuery } from '@/api'
 import { toLocal, timeAgo } from '@/time'
 import { session } from '@/store'
@@ -11,6 +14,109 @@ import { session } from '@/store'
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const dialog = useDialog()
+const diagRef = ref<InstanceType<typeof BuildAiDiagnosis> | null>(null)
+const showRetention = ref(false)
+const retentionLoading = ref(false)
+const retentionSaving = ref(false)
+const retentionRunning = ref(false)
+const retentionStats = ref({ total_builds: 0, total_artifacts: 0, artifacts_bytes: 0 })
+const retentionForm = ref({
+  build_retention_days: 30,
+  max_builds_per_pipeline: 100,
+  artifact_retention_days: 14,
+  enabled: true,
+  last_run_at: '',
+  last_summary: '',
+})
+const retentionReport = ref<any>(null)
+const isAdmin = computed(() => session.role === 'admin')
+
+function fmtBytes(bytes: number) {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+}
+
+async function openRetentionModal() {
+  showRetention.value = true
+  retentionReport.value = null
+  retentionLoading.value = true
+  try {
+    const res = await api.get('/retention/policy')
+    if (res?.policy) {
+      retentionForm.value = {
+        build_retention_days: Number(res.policy.build_retention_days || 30),
+        max_builds_per_pipeline: Number(res.policy.max_builds_per_pipeline || 100),
+        artifact_retention_days: Number(res.policy.artifact_retention_days || 14),
+        enabled: res.policy.enabled !== false,
+        last_run_at: res.policy.last_run_at || '',
+        last_summary: res.policy.last_summary || '',
+      }
+    }
+    if (res?.stats) retentionStats.value = res.stats
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    retentionLoading.value = false
+  }
+}
+
+async function saveRetentionPolicy() {
+  retentionSaving.value = true
+  try {
+    const res = await api.put('/retention/policy', {
+      build_retention_days: Math.round(retentionForm.value.build_retention_days),
+      max_builds_per_pipeline: Math.round(retentionForm.value.max_builds_per_pipeline),
+      artifact_retention_days: Math.round(retentionForm.value.artifact_retention_days),
+      enabled: retentionForm.value.enabled,
+    })
+    if (res?.stats) retentionStats.value = res.stats
+    message.success('保留清理策略已保存')
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    retentionSaving.value = false
+  }
+}
+
+async function runRetentionCleanup(dryRun: boolean) {
+  if (!dryRun) {
+    const ok = await confirmDialog(dialog, {
+      title: '执行构建与制品清理',
+      content: '将按当前策略删除过期构建、日志及磁盘制品（运行中任务及各环境最近成功部署的回滚目标会被自动保护）。确认继续？',
+      positiveText: '立即清理',
+      negativeText: '取消',
+    })
+    if (!ok) return
+  }
+  retentionRunning.value = true
+  try {
+    const rep = await api.post('/retention/run', { dry_run: dryRun })
+    retentionReport.value = rep
+    if (dryRun) {
+      message.info(`预览：可清理构建 ${rep.deleted_builds} 条、制品 ${rep.deleted_artifacts} 个`)
+    } else {
+      message.success(`清理完成：释放 ${fmtBytes(rep.freed_bytes)}`)
+      load()
+      openRetentionModal()
+      retentionReport.value = rep
+    }
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    retentionRunning.value = false
+  }
+}
+
+function triggerQuickDiagnose() {
+  drawerTab.value = 'status'
+  nextTick(() => {
+    diagRef.value?.runDiagnosis(!!diagRef.value?.diagnosis)
+  })
+}
 const builds = ref<any[]>([])
 const filterStatus = ref<string | null>(null)
 const showDrawer = ref(false)
@@ -87,7 +193,16 @@ function buildDurationMs(b: any): number {
 }
 function fmtDur(ms: number, status: string) {
   if (ms < 0) return status === 'running' ? '进行中' : '—'
-  return `${(ms / 1000).toFixed(1)}s`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  const totalSec = Math.floor(ms / 1000)
+  if (totalSec < 3600) {
+    const m = Math.floor(totalSec / 60)
+    const s = totalSec % 60
+    return s ? `${m}m ${s}s` : `${m}m`
+  }
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  return m ? `${h}h ${m}m` : `${h}h`
 }
 function displayTitle(b: any) {
   const base = b.pipeline_name || '已删除的流水线'
@@ -469,24 +584,34 @@ async function doDeploy() {
 <template>
   <div class="kf-page">
     <div class="kf-head">
+      <div><h1 class="kf-title">构建记录</h1></div>
+      <div class="kf-flex">
+        <span class="kf-muted kf-num">共 {{ groupedEntries.length }} 条</span>
+        <n-button size="small" @click="openRetentionModal">
+          <template #icon><Trash2 :size="13" /></template>
+          清理策略
+        </n-button>
+        <n-button size="small" @click="load">
+          <template #icon><RefreshCw :size="13" /></template>
+          刷新
+        </n-button>
+      </div>
+    </div>
+
+    <div class="kf-flex" style="justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px">
       <div class="kf-flex" style="gap:10px">
         <n-button-group size="small">
           <n-button :type="groupByRun ? 'primary' : 'default'" @click="groupByRun = true">按批次聚合</n-button>
           <n-button :type="!groupByRun ? 'primary' : 'default'" @click="groupByRun = false">全部任务明细</n-button>
         </n-button-group>
-        <span class="kf-muted kf-num">共 {{ groupedEntries.length }} 条</span>
       </div>
-      <div class="kf-flex">
+      <div class="kf-flex" style="flex-wrap:wrap">
         <n-input v-model:value="searchKw" clearable placeholder="搜索构建 ID / 项目 / 分支 / 触发人" size="small" style="width:270px">
           <template #prefix><Search :size="13" style="color:var(--kf-muted)" /></template>
         </n-input>
         <n-select v-model:value="filterProject" :options="projectOptions" clearable placeholder="全部项目" size="small" style="width:128px" />
         <n-select v-model:value="filterBranch" :options="branchOptions" clearable placeholder="全部分支" size="small" style="width:110px" />
         <n-select v-model:value="filterStatus" :options="statusOptions" clearable placeholder="全部状态" size="small" style="width:116px" @update:value="load" />
-        <n-button size="small" @click="load">
-          <template #icon><RefreshCw :size="13" /></template>
-          刷新
-        </n-button>
       </div>
     </div>
 
@@ -500,7 +625,7 @@ async function doDeploy() {
               <th>工作流 / 任务进度</th>
               <th style="width:110px">分支</th>
               <th style="width:92px">状态</th>
-              <th style="width:80px">耗时</th>
+              <th style="width:96px">耗时</th>
               <th style="width:130px">触发人</th>
               <th style="width:170px">开始时间</th>
               <th style="width:90px;text-align:right">操作</th>
@@ -581,6 +706,10 @@ async function doDeploy() {
             <n-tag size="small" :bordered="false" :type="statusType[detail.status] || 'info'">{{ statusText[detail.status] || detail.status }}</n-tag>
             <span class="kf-muted">{{ detail.branch }} @ {{ detail.commit_sha || '本地' }} · {{ detail.trigger_by }}</span>
             <span style="flex:1" />
+            <n-button v-if="detail.status === 'failed'" size="small" type="primary" secondary @click="triggerQuickDiagnose">
+              <template #icon><Sparkles :size="13" /></template>
+              AI 诊断
+            </n-button>
             <n-button v-if="activeStatuses.includes(detail.status)" size="small" type="warning" secondary @click="cancel(detail)">取消构建</n-button>
             <n-button size="small" @click="retry(detail.id, false)">{{ detail.run_id ? '重跑此任务' : '全部重跑' }}</n-button>
             <n-button v-if="!detail.run_id" size="small" :disabled="!detail.steps_state?.some((s: any) => s.status === 'failed')" @click="retry(detail.id, true)">从失败步骤重跑</n-button>
@@ -600,6 +729,7 @@ async function doDeploy() {
 
           <n-tabs v-model:value="drawerTab" type="line" size="small" class="drawer-tabs">
             <n-tab-pane name="status" tab="执行状态">
+              <BuildAiDiagnosis ref="diagRef" :build-id="detail.id" :status="detail.status" />
               <n-card size="small" title="工作流执行状态" style="margin-bottom:14px">
                 <div class="status-flow" v-if="stepChips.length">
                   <template v-for="(c, i) in stepChips" :key="c.index ?? i">
@@ -722,6 +852,50 @@ async function doDeploy() {
         </template>
       </n-drawer-content>
     </n-drawer>
+
+    <n-modal v-model:show="showRetention" style="width:520px;max-width:94vw">
+      <n-card title="构建与制品保留清理策略" :bordered="false" size="small" closable @close="showRetention = false">
+        <n-spin :show="retentionLoading">
+          <n-alert type="info" :bordered="false" style="margin-bottom:12px">
+            当前库存：构建 <b>{{ retentionStats.total_builds }}</b> 条 · 制品 <b>{{ retentionStats.total_artifacts }}</b> 个（占用 <b>{{ fmtBytes(retentionStats.artifacts_bytes) }}</b>）。运行中构建与各环境最新成功部署的回滚目标会自动跳过保护。
+          </n-alert>
+          <n-form label-width="150" size="small">
+            <n-form-item label="启用每小时自动清理">
+              <n-switch v-model:value="retentionForm.enabled" :disabled="!isAdmin" />
+            </n-form-item>
+            <n-form-item label="构建记录保留天数">
+              <n-input-number v-model:value="retentionForm.build_retention_days" :disabled="!isAdmin" :min="1" :max="365" style="width:160px" />
+            </n-form-item>
+            <n-form-item label="单工作流保留上限">
+              <n-input-number v-model:value="retentionForm.max_builds_per_pipeline" :disabled="!isAdmin" :min="10" :max="5000" :step="10" style="width:160px" />
+            </n-form-item>
+            <n-form-item label="制品文件保留天数">
+              <n-input-number v-model:value="retentionForm.artifact_retention_days" :disabled="!isAdmin" :min="1" :max="365" style="width:160px" />
+            </n-form-item>
+          </n-form>
+          <div v-if="retentionForm.last_run_at" class="kf-muted" style="font-size:11.5px;margin-top:4px">
+            上次清理：{{ toLocal(retentionForm.last_run_at) }} · {{ retentionForm.last_summary }}
+          </div>
+          <n-alert v-if="retentionReport" :type="retentionReport.dry_run ? 'warning' : 'success'" :bordered="false" style="margin-top:10px">
+            <b>{{ retentionReport.dry_run ? '预览结果（未实际删除）：' : '清理完成：' }}</b>
+            构建 {{ retentionReport.deleted_builds }} 条 · 日志 {{ retentionReport.deleted_logs }} 行 · 制品 {{ retentionReport.deleted_artifacts }} 个 · 批次 {{ retentionReport.deleted_runs }} 条 · 预计/释放 {{ fmtBytes(retentionReport.freed_bytes) }}
+          </n-alert>
+        </n-spin>
+        <template #footer>
+          <div class="kf-flex" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div v-if="isAdmin" class="kf-flex" style="gap:6px">
+              <n-button size="small" :loading="retentionRunning" @click="runRetentionCleanup(true)">预览可清理项</n-button>
+              <n-button size="small" type="error" secondary :loading="retentionRunning" @click="runRetentionCleanup(false)">立即清理</n-button>
+            </div>
+            <span v-else class="kf-muted" style="font-size:11.5px">仅管理员可修改或执行清理</span>
+            <div class="kf-flex" style="gap:6px">
+              <n-button size="small" @click="showRetention = false">关闭</n-button>
+              <n-button v-if="isAdmin" size="small" type="primary" :loading="retentionSaving" @click="saveRetentionPolicy">保存策略</n-button>
+            </div>
+          </div>
+        </template>
+      </n-card>
+    </n-modal>
 
     <n-modal v-model:show="showDep" style="width:440px">
       <n-card title="部署构建" :bordered="false" size="small">

@@ -28,11 +28,11 @@ html[data-style="linear"] {
   --kf-sider-ink: #383e48;
   --kf-sider-muted: #7b818c;
   --kf-sider-hover: rgba(17, 19, 24, 0.045);
-  --kf-sider-active-bg: rgba(17, 19, 24, 0.065);
-  --kf-sider-active-ink: #111318;
+  --kf-sider-active-bg: rgba(79, 70, 229, 0.08);
+  --kf-sider-active-ink: #312e81;
   --kf-sider-brand-ink: #111318;
-  --kf-sider-indicator: transparent;
-  --kf-sider-logo-bg: #111318;
+  --kf-sider-indicator: #4f46e5;
+  --kf-sider-logo-bg: linear-gradient(135deg, #4f46e5, #6366f1);
   --kf-sider-logo-ink: #ffffff;
 
   --kf-node-build: #2563eb;
@@ -55,6 +55,13 @@ html[data-style="linear"] {
   --kf-purple-bg: #f5f3ff;
   --kf-purple-border: #ddd6fe;
   --kf-purple-ink: #6d28d9;
+  --kf-code-bg: #f6f8fa;
+  --kf-code-border: #e4e7ec;
+  --kf-code-ink: #1e293b;
+  --kf-ai-badge-bg: #eff6ff;
+  --kf-ai-badge-ink: #1d4ed8;
+  --kf-mcp-badge-bg: #f5f3ff;
+  --kf-mcp-badge-ink: #6d28d9;
 
   --kf-radius: 10px;
   --kf-radius-sm: 7px;
@@ -82,24 +89,24 @@ html.kf-dark[data-style="linear"] {
   --kf-ink: #f4f4f5;
   --kf-ink-2: #c9cbd2;
   --kf-muted: #8b8f99;
-  --kf-on-primary: #09090b;
+  --kf-on-primary: #ffffff;
 
-  --kf-primary: #818cf8;
-  --kf-primary-hover: #a5b4fc;
-  --kf-primary-soft: rgba(129, 140, 248, 0.14);
-  --kf-primary-border: rgba(129, 140, 248, 0.36);
+  --kf-primary: #6366f1;
+  --kf-primary-hover: #818cf8;
+  --kf-primary-soft: rgba(99, 102, 241, 0.16);
+  --kf-primary-border: rgba(129, 140, 248, 0.38);
 
   --kf-sider-bg: #0c0c0f;
   --kf-sider-border: rgba(255, 255, 255, 0.07);
   --kf-sider-ink: #b9bcc6;
   --kf-sider-muted: #6c707a;
   --kf-sider-hover: rgba(255, 255, 255, 0.05);
-  --kf-sider-active-bg: rgba(255, 255, 255, 0.08);
+  --kf-sider-active-bg: rgba(99, 102, 241, 0.14);
   --kf-sider-active-ink: #fafafa;
   --kf-sider-brand-ink: #fafafa;
-  --kf-sider-indicator: transparent;
-  --kf-sider-logo-bg: #f4f4f5;
-  --kf-sider-logo-ink: #09090b;
+  --kf-sider-indicator: #818cf8;
+  --kf-sider-logo-bg: linear-gradient(135deg, #4f46e5, #818cf8);
+  --kf-sider-logo-ink: #ffffff;
 
   --kf-node-build: #60a5fa;
   --kf-node-test: #34d399;
@@ -121,6 +128,13 @@ html.kf-dark[data-style="linear"] {
   --kf-purple-bg: rgba(167, 139, 250, 0.14);
   --kf-purple-border: rgba(167, 139, 250, 0.34);
   --kf-purple-ink: #c4b5fd;
+  --kf-code-bg: #141418;
+  --kf-code-border: rgba(255, 255, 255, 0.10);
+  --kf-code-ink: #e4e4e7;
+  --kf-ai-badge-bg: rgba(59, 130, 246, 0.16);
+  --kf-ai-badge-ink: #93c5fd;
+  --kf-mcp-badge-bg: rgba(167, 139, 250, 0.16);
+  --kf-mcp-badge-ink: #c4b5fd;
 
   --kf-canvas-dot: rgba(255, 255, 255, 0.10);
 }
@@ -181,6 +195,13 @@ html[data-style="gitlab"] {
   --kf-purple-bg: #fbefff;
   --kf-purple-border: #d8b9ff;
   --kf-purple-ink: #8250df;
+  --kf-code-bg: #f6f8fa;
+  --kf-code-border: #d0d7de;
+  --kf-code-ink: #1f2328;
+  --kf-ai-badge-bg: #ddf4ff;
+  --kf-ai-badge-ink: #0969da;
+  --kf-mcp-badge-bg: #fbefff;
+  --kf-mcp-badge-ink: #8250df;
 
   --kf-radius: 6px;
   --kf-radius-sm: 5px;
@@ -246,6 +267,13 @@ html.kf-dark[data-style="gitlab"] {
   --kf-purple-bg: rgba(163, 113, 247, 0.15);
   --kf-purple-border: rgba(163, 113, 247, 0.38);
   --kf-purple-ink: #bc8cff;
+  --kf-code-bg: #0d1117;
+  --kf-code-border: #30363d;
+  --kf-code-ink: #e6edf3;
+  --kf-ai-badge-bg: rgba(56, 139, 253, 0.16);
+  --kf-ai-badge-ink: #79c0ff;
+  --kf-mcp-badge-bg: rgba(163, 113, 247, 0.16);
+  --kf-mcp-badge-ink: #d2a8ff;
 
   --kf-canvas-dot: rgba(139, 148, 158, 0.16);
 }
@@ -306,6 +334,13 @@ html[data-style="yunxiao"] {
   --kf-purple-bg: #f5f3ff;
   --kf-purple-border: #ddd6fe;
   --kf-purple-ink: #7c3aed;
+  --kf-code-bg: #f6f8fc;
+  --kf-code-border: #dce3f0;
+  --kf-code-ink: #1e293b;
+  --kf-ai-badge-bg: #eff6ff;
+  --kf-ai-badge-ink: #1d4ed8;
+  --kf-mcp-badge-bg: #f5f3ff;
+  --kf-mcp-badge-ink: #7c3aed;
 
   --kf-radius: 10px;
   --kf-radius-sm: 7px;
@@ -371,6 +406,13 @@ html.kf-dark[data-style="yunxiao"] {
   --kf-purple-bg: rgba(139, 92, 246, 0.16);
   --kf-purple-border: rgba(139, 92, 246, 0.38);
   --kf-purple-ink: #c4b5fd;
+  --kf-code-bg: #0c1426;
+  --kf-code-border: #1f2d47;
+  --kf-code-ink: #e2e8f0;
+  --kf-ai-badge-bg: rgba(59, 130, 246, 0.18);
+  --kf-ai-badge-ink: #93c5fd;
+  --kf-mcp-badge-bg: rgba(139, 92, 246, 0.18);
+  --kf-mcp-badge-ink: #c4b5fd;
 
   --kf-canvas-dot: rgba(148, 163, 184, 0.14);
 }

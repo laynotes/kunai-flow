@@ -7,9 +7,9 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use kunai_agent_proto::{
-    AgentCapabilities, AgentToServer, CustomPathProbeSpec, CustomToolProbeSpec, DispatchTask,
-    RegisterRequest, RegisterResponse, SecurityMode, ServerToAgent, TaskKind, TaskResultPayload,
-    ToolchainReport,
+    AgentCapabilities, AgentMetrics, AgentToServer, CustomPathProbeSpec, CustomToolProbeSpec,
+    DispatchTask, RegisterRequest, RegisterResponse, SecurityMode, ServerToAgent, TaskKind,
+    TaskResultPayload, ToolchainReport,
 };
 use rand::RngCore;
 use serde::Deserialize;
@@ -51,6 +51,7 @@ struct ConnectedAgent {
     running_tasks: HashSet<String>,
     probe_seq: u64,
     last_heartbeat_at: String,
+    metrics: Option<AgentMetrics>,
 }
 
 struct PendingTask {
@@ -479,6 +480,7 @@ impl AgentHub {
                 running_tasks: HashSet::new(),
                 probe_seq: 0,
                 last_heartbeat_at: db::now_ts(),
+                metrics: None,
             });
         }
         if let Some((old_cid, otx)) = old_tx {
@@ -707,7 +709,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 pub async fn list_agents(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
     auth.require("viewer")?;
     let rows = sqlx::query(
-        "SELECT id, name, token_hint, status, os, arch, hostname, ip, agent_version, labels_json, security_mode, max_concurrency, capabilities_json, last_heartbeat_at, created_at FROM agent WHERE tenant_id = $1 ORDER BY created_at DESC"
+        "SELECT id, name, token_hint, status, os, arch, hostname, ip, agent_version, labels_json, security_mode, max_concurrency, capabilities_json, metrics_json, last_heartbeat_at, created_at FROM agent WHERE tenant_id = $1 ORDER BY created_at DESC"
     )
         .bind(&auth.tenant_id).fetch_all(&s.db).await?;
     let conns = s.agents.conns.read().await;
@@ -717,10 +719,21 @@ pub async fn list_agents(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResul
         let db_status = db::col_str(r, "status");
         let db_labels: Vec<String> = serde_json::from_str(&db::col_str(r, "labels_json")).unwrap_or_default();
         let db_caps: Value = serde_json::from_str(&db::col_str(r, "capabilities_json")).unwrap_or(json!({}));
+        let db_metrics_val: Value = serde_json::from_str(&db::col_str(r, "metrics_json")).unwrap_or(json!({}));
         let live = conns.get(&id);
         let online = live.is_some() && db_status != "disabled";
         let status = if db_status == "disabled" { "disabled" } else if online { "online" } else { "offline" };
         let caps = live.map(|c| serde_json::to_value(&c.capabilities).unwrap_or(json!({}))).unwrap_or(db_caps);
+        let metrics_val: Value = live
+            .and_then(|c| c.metrics.as_ref())
+            .and_then(|m| serde_json::to_value(m).ok())
+            .unwrap_or_else(|| {
+                if db_metrics_val.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                    db_metrics_val
+                } else {
+                    Value::Null
+                }
+            });
         let plugin_count = caps.get("plugins").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
         let toolchain_count = caps.get("toolchains").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
         out.push(json!({
@@ -741,6 +754,7 @@ pub async fn list_agents(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResul
             "plugin_count": plugin_count,
             "toolchain_count": toolchain_count,
             "capabilities": caps,
+            "metrics": metrics_val,
             "last_heartbeat_at": live.map(|c| c.last_heartbeat_at.clone()).unwrap_or_else(|| db::col_str(r, "last_heartbeat_at")),
             "created_at": db::col_str(r, "created_at"),
         }));
@@ -1137,19 +1151,28 @@ async fn handle_agent_socket(
             _ => continue,
         };
         match msg {
-            AgentToServer::Heartbeat { running_tasks } => {
+            AgentToServer::Heartbeat { running_tasks, metrics } => {
                 let ts = db::now_ts();
+                let metrics_json = metrics.as_ref().and_then(|m| serde_json::to_string(m).ok());
                 {
                     let mut g = s.agents.conns.write().await;
                     if let Some(c) = g.get_mut(&agent_id) {
                         if c.conn_id == conn_id {
                             c.last_heartbeat_at = ts.clone();
                             c.running_tasks = running_tasks.into_iter().collect();
+                            if metrics.is_some() {
+                                c.metrics = metrics;
+                            }
                         }
                     }
                 }
-                let _ = sqlx::query("UPDATE agent SET last_heartbeat_at = $1, status = 'online' WHERE id = $2 AND status != 'disabled'")
-                    .bind(&ts).bind(&agent_id).execute(&s.db).await;
+                if let Some(mj) = metrics_json {
+                    let _ = sqlx::query("UPDATE agent SET last_heartbeat_at = $1, status = 'online', metrics_json = $2 WHERE id = $3 AND status != 'disabled'")
+                        .bind(&ts).bind(&mj).bind(&agent_id).execute(&s.db).await;
+                } else {
+                    let _ = sqlx::query("UPDATE agent SET last_heartbeat_at = $1, status = 'online' WHERE id = $2 AND status != 'disabled'")
+                        .bind(&ts).bind(&agent_id).execute(&s.db).await;
+                }
             }
             AgentToServer::LogChunk { task_id, stream, line, .. } => {
                 let g = s.agents.pending.lock().await;

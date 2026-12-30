@@ -196,6 +196,32 @@ function osLabel(os: string) {
   return os
 }
 
+function metricPct(used: number, total: number): number {
+  if (!total || total <= 0) return 0
+  return Math.min(100, Math.max(0, Number(((used / total) * 100).toFixed(1))))
+}
+function metricColor(p: number): string {
+  if (p >= 85) return 'var(--kf-danger-ink)'
+  if (p >= 65) return 'var(--kf-warn-ink)'
+  return 'var(--kf-success-ink)'
+}
+function fmtBytes(b: number): string {
+  if (!b || b <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = b; let i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`
+}
+function fmtUptime(secs: number): string {
+  if (!secs || secs <= 0) return '—'
+  const d = Math.floor(secs / 86400)
+  const h = Math.floor((secs % 86400) / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  if (d > 0) return `${d}天 ${h}小时`
+  if (h > 0) return `${h}小时 ${m}分`
+  return `${m}分`
+}
+
 onMounted(() => { loadServers(); loadAgents() })
 </script>
 
@@ -255,6 +281,7 @@ onMounted(() => { loadServers(); loadAgents() })
             <th>系统 / 架构</th>
             <th>安全模式</th>
             <th>标签</th>
+            <th>资源监控</th>
             <th>插件</th>
             <th>并发</th>
             <th>最近心跳</th>
@@ -283,6 +310,20 @@ onMounted(() => { loadServers(); loadAgents() })
                 <span v-if="!(a.labels || []).length" class="kf-muted">—</span>
               </div>
             </td>
+            <td>
+              <div v-if="a.metrics && a.metrics.mem_total_bytes > 0" class="ag-metrics">
+                <n-tag size="tiny" :bordered="false" :type="Number(a.metrics.cpu_percent) >= 85 ? 'error' : 'default'">
+                  CPU {{ Number(a.metrics.cpu_percent || 0).toFixed(0) }}%
+                </n-tag>
+                <n-tag size="tiny" :bordered="false" :type="metricPct(a.metrics.mem_used_bytes, a.metrics.mem_total_bytes) >= 85 ? 'error' : 'default'">
+                  内存 {{ metricPct(a.metrics.mem_used_bytes, a.metrics.mem_total_bytes).toFixed(0) }}%
+                </n-tag>
+                <n-tag size="tiny" :bordered="false" :type="metricPct(a.metrics.disk_used_bytes, a.metrics.disk_total_bytes) >= 85 ? 'error' : 'default'">
+                  盘 {{ metricPct(a.metrics.disk_used_bytes, a.metrics.disk_total_bytes).toFixed(0) }}%
+                </n-tag>
+              </div>
+              <span v-else class="kf-muted">—</span>
+            </td>
             <td class="kf-num">{{ a.plugin_count || 0 }}</td>
             <td class="kf-num">{{ a.running_count || 0 }} / {{ a.max_concurrency || 2 }}</td>
             <td class="kf-muted">{{ a.last_heartbeat_at ? toLocal(a.last_heartbeat_at) : '—' }}</td>
@@ -297,7 +338,7 @@ onMounted(() => { loadServers(); loadAgents() })
             </span></td>
           </tr>
           <tr v-if="!agents.length">
-            <td colspan="9" class="kf-muted">还没有探针节点，点击右上角「+ 接入探针」生成一次性令牌与启动命令（适用于 Windows 打包机、无 SSH 账号或内网机器）</td>
+            <td colspan="10" class="kf-muted">还没有探针节点，点击右上角「+ 接入探针」生成一次性令牌与启动命令（适用于 Windows 打包机、无 SSH 账号或内网机器）</td>
           </tr>
         </tbody>
       </n-table>
@@ -393,6 +434,29 @@ onMounted(() => { loadServers(); loadAgents() })
             <div><span class="kf-muted">可用 Shell：</span><span class="kf-mono">{{ (detailAgent.capabilities?.shells || []).join(', ') || '—' }}</span></div>
           </div>
 
+          <template v-if="detailAgent.metrics && detailAgent.metrics.mem_total_bytes > 0">
+            <div class="detail-sec kf-flex" style="justify-content:space-between">
+              <span>主机实时指标</span>
+              <span class="kf-muted" style="font-weight:400;font-size:11.5px">
+                负载(1m) {{ Number(detailAgent.metrics.load_avg_1m || 0).toFixed(2) }} · 运行 {{ fmtUptime(detailAgent.metrics.uptime_secs) }} · {{ toLocal(detailAgent.metrics.sampled_at || detailAgent.last_heartbeat_at) }}
+              </span>
+            </div>
+            <div class="ag-detail-metrics">
+              <div class="ag-dm-item">
+                <div class="ag-dm-head"><span>CPU</span><b class="kf-num">{{ Number(detailAgent.metrics.cpu_percent || 0).toFixed(1) }}%</b></div>
+                <div class="ag-dm-track"><div class="ag-dm-fill" :style="{ width: `${Math.min(100, detailAgent.metrics.cpu_percent || 0)}%`, background: metricColor(Number(detailAgent.metrics.cpu_percent || 0)) }" /></div>
+              </div>
+              <div class="ag-dm-item">
+                <div class="ag-dm-head"><span>内存</span><b class="kf-num">{{ metricPct(detailAgent.metrics.mem_used_bytes, detailAgent.metrics.mem_total_bytes) }}% ({{ fmtBytes(detailAgent.metrics.mem_used_bytes) }} / {{ fmtBytes(detailAgent.metrics.mem_total_bytes) }})</b></div>
+                <div class="ag-dm-track"><div class="ag-dm-fill" :style="{ width: `${metricPct(detailAgent.metrics.mem_used_bytes, detailAgent.metrics.mem_total_bytes)}%`, background: metricColor(metricPct(detailAgent.metrics.mem_used_bytes, detailAgent.metrics.mem_total_bytes)) }" /></div>
+              </div>
+              <div class="ag-dm-item">
+                <div class="ag-dm-head"><span>磁盘</span><b class="kf-num">{{ metricPct(detailAgent.metrics.disk_used_bytes, detailAgent.metrics.disk_total_bytes) }}% ({{ fmtBytes(detailAgent.metrics.disk_used_bytes) }} / {{ fmtBytes(detailAgent.metrics.disk_total_bytes) }})</b></div>
+                <div class="ag-dm-track"><div class="ag-dm-fill" :style="{ width: `${metricPct(detailAgent.metrics.disk_used_bytes, detailAgent.metrics.disk_total_bytes)}%`, background: metricColor(metricPct(detailAgent.metrics.disk_used_bytes, detailAgent.metrics.disk_total_bytes)) }" /></div>
+              </div>
+            </div>
+          </template>
+
           <div class="detail-sec kf-flex" style="justify-content:space-between">
             <span>上报工具链（{{ (detailAgent.capabilities?.toolchains || []).length }}）</span>
             <n-button size="tiny" text type="primary" @click="showAgentDetail = false; router.push({ path: '/toolchains', query: { agent: detailAgent.id } })">管理 / 指定自定义路径 →</n-button>
@@ -457,6 +521,13 @@ onMounted(() => { loadServers(); loadAgents() })
 .row-ops { display: inline-flex; gap: 10px; align-items: center; }
 .ag-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .ag-labels { display: flex; flex-wrap: wrap; gap: 4px; }
+.ag-metrics { display: flex; flex-wrap: wrap; gap: 4px; }
+.ag-detail-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.ag-dm-item { background: var(--kf-surface-soft); border: 1px solid var(--kf-border); border-radius: 6px; padding: 8px 10px; }
+.ag-dm-head { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 5px; gap: 6px; }
+.ag-dm-head b { white-space: nowrap; font-size: 11px; }
+.ag-dm-track { height: 6px; border-radius: 999px; background: var(--kf-surface); overflow: hidden; border: 1px solid var(--kf-border); }
+.ag-dm-fill { height: 100%; border-radius: 999px; }
 .enroll-cmd { white-space: pre-wrap; word-break: break-all; max-height: 180px; }
 .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; font-size: 12.5px; margin-bottom: 12px; }
 .detail-sec { font-weight: 600; font-size: 12.5px; margin: 14px 0 6px; padding-top: 10px; border-top: 1px solid var(--kf-border); }

@@ -65,12 +65,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/builds/{id}/logs/stream", get(stream_logs))
         .route("/api/builds/{id}/cancel", post(cancel_build))
         .route("/api/builds/{id}/retry", post(retry_build))
+        .route("/api/builds/{id}/ai-diagnose", get(crate::ai::get_build_diagnosis).post(crate::ai::diagnose_build))
+        .route("/api/retention/policy", get(crate::retention::get_policy).put(crate::retention::update_policy))
+        .route("/api/retention/run", post(crate::retention::run_cleanup_now))
         .route("/api/artifacts", get(list_artifacts))
         .route("/api/artifacts/{id}/download", get(download_artifact))
         // tests
         .route("/api/test-cases", get(list_test_cases).post(create_test_case))
         .route("/api/test-cases/{id}", put(update_test_case).delete(delete_test_case))
         .route("/api/ai/generate-cases", post(ai_generate_cases))
+        // ai settings, providers, local clis & workflow assistant
+        .route("/api/ai/settings", get(crate::ai::get_settings).put(crate::ai::update_settings))
+        .route("/api/ai/providers", post(crate::ai::create_provider))
+        .route("/api/ai/providers/probe", post(crate::ai::probe_provider))
+        .route("/api/ai/providers/{id}", put(crate::ai::update_provider).delete(crate::ai::delete_provider))
+        .route("/api/ai/providers/{id}/duplicate", post(crate::ai::duplicate_provider))
+        .route("/api/ai/local-clis", get(crate::ai::list_local_clis))
+        .route("/api/ai/sessions", get(crate::ai::list_sessions).post(crate::ai::create_session))
+        .route("/api/ai/sessions/{id}", get(crate::ai::get_session).put(crate::ai::update_session).delete(crate::ai::delete_session))
+        .route("/api/ai/workflow/chat", post(crate::ai::workflow_chat))
+        .route("/api/ai/workflow/preview", post(crate::ai::workflow_preview))
         .route("/api/test-runs", get(list_test_runs).post(create_test_run))
         .route("/api/test-runs/{id}", get(get_test_run))
         // environments & deployments
@@ -89,14 +103,37 @@ pub fn router(state: Arc<AppState>) -> Router {
         // credentials
         .route("/api/credentials", get(list_credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
-        // alerts
+        // alerts & smtp
         .route("/api/alert-rules", get(list_alert_rules).post(create_alert_rule))
         .route("/api/alert-rules/{id}", put(update_alert_rule).delete(delete_alert_rule))
         .route("/api/alert-rules/{id}/test", post(test_alert_rule))
         .route("/api/alert-deliveries", get(list_alert_deliveries))
+        .route("/api/smtp/config", get(crate::notify::get_smtp_config).put(crate::notify::update_smtp_config))
+        .route("/api/smtp/test", post(crate::notify::test_smtp_config))
+        // synthetic monitors
+        .route("/api/monitors", get(crate::monitor::list_monitors).post(crate::monitor::create_monitor))
+        .route("/api/monitors/{id}", put(crate::monitor::update_monitor).delete(crate::monitor::delete_monitor))
+        .route("/api/monitors/{id}/check", post(crate::monitor::check_monitor_now))
+        .route("/api/monitors/{id}/history", get(crate::monitor::monitor_history))
         // audit
         .route("/api/audit", get(list_audit))
         .route("/api/audit/export", get(export_audit))
+        // streamable HTTP MCP server & management
+        .route(
+            "/mcp",
+            post(crate::mcp_server::handle_mcp_post)
+                .get(crate::mcp_server::handle_mcp_get)
+                .delete(crate::mcp_server::handle_mcp_delete)
+                .options(crate::mcp_server::handle_mcp_options),
+        )
+        .route("/api/mcp-server/config", get(crate::mcp_server::get_config).put(crate::mcp_server::update_config))
+        .route("/api/mcp-server/rotate-token", post(crate::mcp_server::rotate_token))
+        .route("/api/mcp-server/sessions", get(crate::mcp_server::list_sessions))
+        .route("/api/mcp-server/sessions/{sid}", delete(crate::mcp_server::kick_session))
+        // unified AI / MCP call traces
+        .route("/api/call-logs", get(crate::call_logs::list_call_logs).delete(crate::call_logs::clear_call_logs))
+        .route("/api/call-logs/trace/{kind}/{trace_id}", get(crate::call_logs::get_trace_timeline))
+        .route("/api/call-logs/policy", put(crate::call_logs::update_policy))
         // static SPA
         .merge(crate::scheduler::router())
         .fallback(spa_fallback)
@@ -369,7 +406,7 @@ async fn get_project_webhook(State(s): State<Arc<AppState>>, auth: Auth, Path(id
     Ok(Json(json!({ "webhook_url": format!("/webhooks/git/{id}"), "webhook_secret": db::col_str(&row, "webhook_secret") })))
 }
 
-const PL_COLS: &[&str] = &["id", "tenant_id", "project_id", "name", "trigger_kind", "target_kind", "target_server", "steps_json", "toolchain_json", "env_json", "artifacts_json", "enabled", "created_at", "repo_workflow_path", "jobs_json", "inputs_json"];
+const PL_COLS: &[&str] = &["id", "tenant_id", "project_id", "name", "trigger_kind", "target_kind", "target_server", "steps_json", "toolchain_json", "env_json", "artifacts_json", "enabled", "created_at", "repo_workflow_path", "jobs_json", "inputs_json", "concurrency_mode", "concurrency_group"];
 
 fn decode_pipeline(v: &Value) -> Value {
     let mut o = v.clone();
@@ -405,7 +442,30 @@ struct PipelineReq {
     server: Option<String>, target_server: Option<String>,
     steps: Value, toolchain: Option<Value>, env: Option<Value>, artifacts: Option<Value>,
     enabled: Option<bool>, repo_workflow_path: Option<String>, jobs: Option<Value>,
-    inputs: Option<Value>
+    inputs: Option<Value>, concurrency_mode: Option<String>, concurrency_group: Option<String>,
+}
+
+pub(crate) fn normalize_concurrency_mode(raw: Option<&str>) -> Result<String, AppError> {
+    match raw.map(str::trim).unwrap_or("allow") {
+        "" | "allow" => Ok("allow".to_string()),
+        "cancel_previous" => Ok("cancel_previous".to_string()),
+        "queue_exclusive" => Ok("queue_exclusive".to_string()),
+        other => Err(AppError::bad(format!("不支持的并发模式: {other}（仅支持 allow / cancel_previous / queue_exclusive）"))),
+    }
+}
+
+pub(crate) fn resolve_concurrency_key(pipeline_id: &str, group_tpl: &str, branch: &str) -> String {
+    let tpl = group_tpl.trim();
+    if tpl.is_empty() {
+        format!("pl:{pipeline_id}:{branch}")
+    } else {
+        let expanded = tpl
+            .replace("${{ branch }}", branch)
+            .replace("${{branch}}", branch)
+            .replace("${branch}", branch)
+            .replace("${inputs.BRANCH}", branch);
+        format!("grp:{expanded}")
+    }
 }
 
 fn validate_pipeline(req: &PipelineReq) -> Result<Vec<Step>, AppError> {
@@ -438,11 +498,13 @@ async fn create_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Json(req): 
     let target = req.target_kind.clone().or(req.target.clone()).unwrap_or_else(|| "local".into());
     if !["local", "remote", "docker", "ssh", "agent"].contains(&target.as_str()) { return Err(AppError::bad("target 仅支持 local / remote / docker / ssh / agent")); }
     let inputs = crate::workflow::validate_inputs(req.inputs.as_ref().unwrap_or(&json!([]))).map_err(AppError::bad)?;
+    let conc_mode = normalize_concurrency_mode(req.concurrency_mode.as_deref())?;
+    let conc_group = req.concurrency_group.clone().unwrap_or_default().trim().chars().take(128).collect::<String>();
     let jobs_json = match &req.jobs {
         Some(Value::Array(a)) if !a.is_empty() => req.jobs.as_ref().unwrap().to_string(),
         _ => String::new(),
     };
-    sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path, jobs_json, inputs_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)")
+    sqlx::query("INSERT INTO pipeline (id, tenant_id, project_id, name, trigger_kind, target_kind, target_server, steps_json, toolchain_json, env_json, artifacts_json, enabled, created_at, repo_workflow_path, jobs_json, inputs_json, concurrency_mode, concurrency_group) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)")
         .bind(&id).bind(&auth.tenant_id).bind(&req.project_id).bind(&req.name).bind(&trig).bind(&target)
         .bind(&req.server.or(req.target_server).unwrap_or_default())
         .bind(req.steps.to_string()).bind(req.toolchain.clone().unwrap_or(json!({})).to_string())
@@ -450,6 +512,8 @@ async fn create_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Json(req): 
         .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(db::now_ts()).bind(req.repo_workflow_path.clone().unwrap_or_default())
         .bind(&jobs_json)
         .bind(json!(inputs).to_string())
+        .bind(&conc_mode)
+        .bind(&conc_group)
         .execute(&s.db).await?;
     db::audit(&s.db, &auth.tenant_id, &auth.actor(), "pipeline.create", "pipeline", &id, "ok", &req.name).await;
     Ok(Json(json!({ "id": id })))
@@ -460,6 +524,8 @@ async fn update_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): P
     let steps = validate_pipeline(&req)?;
     if let Err(e) = crate::dag::validate_graph(&steps) { return Err(AppError::bad(e)); }
     let inputs_norm = match &req.inputs { Some(v) => Some(crate::workflow::validate_inputs(v).map_err(AppError::bad)?), None => None };
+    let conc_mode_opt = match &req.concurrency_mode { Some(m) => Some(normalize_concurrency_mode(Some(m))?), None => None };
+    let conc_group_opt = req.concurrency_group.as_ref().map(|g| g.trim().chars().take(128).collect::<String>());
     let trig = req.trigger_kind.clone().or(req.trigger.clone()).unwrap_or_else(|| "manual".into());
     let target = req.target_kind.clone().or(req.target.clone()).unwrap_or_else(|| "local".into());
     let r = sqlx::query("UPDATE pipeline SET name = $1, trigger_kind = $2, target_kind = $3, target_server = $4, steps_json = $5, toolchain_json = $6, env_json = $7, artifacts_json = $8, enabled = $9, repo_workflow_path = $10 WHERE id = $11 AND tenant_id = $12")
@@ -469,6 +535,14 @@ async fn update_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): P
         .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(req.repo_workflow_path.clone().unwrap_or_default()).bind(&id).bind(&auth.tenant_id)
         .execute(&s.db).await?;
     if r.rows_affected() == 0 { return Err(AppError::not_found("流水线不存在")); }
+    if let Some(cm) = conc_mode_opt {
+        sqlx::query("UPDATE pipeline SET concurrency_mode = $1 WHERE id = $2 AND tenant_id = $3")
+            .bind(&cm).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    }
+    if let Some(cg) = conc_group_opt {
+        sqlx::query("UPDATE pipeline SET concurrency_group = $1 WHERE id = $2 AND tenant_id = $3")
+            .bind(&cg).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    }
     if let Some(jobs) = &req.jobs {
         let jobs_str = match jobs {
             Value::Array(a) if a.is_empty() => String::new(),
@@ -495,17 +569,18 @@ async fn delete_pipeline(State(s): State<Arc<AppState>>, auth: Auth, Path(id): P
 #[derive(Deserialize)]
 struct RunReq { branch: Option<String>, commit_sha: Option<String>, params: Option<Value> }
 
-async fn pipeline_workflow_yaml(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub(crate) async fn load_pipeline_yaml_for_tenant(s: &Arc<AppState>, tenant_id: &str, id: &str) -> ApiResult<Value> {
     let row = sqlx::query("SELECT p.project_id, p.repo_workflow_path, p.jobs_json, p.inputs_json, p.name, p.steps_json, p.toolchain_json, p.env_json, p.artifacts_json, p.target_kind, pr.default_branch FROM pipeline p JOIN project pr ON pr.id = p.project_id WHERE p.id = $1 AND p.tenant_id = $2")
-        .bind(&id).bind(&auth.tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("流水线不存在"))?;
+        .bind(id).bind(tenant_id).fetch_optional(&s.db).await?.ok_or_else(|| AppError::not_found("流水线不存在"))?;
     let project_id = db::col_str(&row, "project_id");
     let repo_wf = db::col_str(&row, "repo_workflow_path");
     let branch = db::col_str(&row, "default_branch");
+    let inputs = resolve_pipeline_inputs(s, tenant_id, &row, &branch).await;
     if !repo_wf.trim().is_empty() {
         let want = repo_wf.trim().trim_start_matches('/').split('#').next().unwrap_or("").to_string();
-        let files = scan_project_workflow_files(&s, &auth.tenant_id, &project_id, &branch).await?;
+        let files = scan_project_workflow_files(s, tenant_id, &project_id, &branch).await?;
         if let Some((_, content)) = files.into_iter().find(|(p, _)| p == &want) {
-            return Ok(Json(json!({ "path": want, "content": content, "source": "repo" })));
+            return Ok(json!({ "path": want, "content": content, "source": "repo", "project_id": project_id, "name": db::col_str(&row, "name"), "inputs": inputs }));
         }
     }
     // 回退：由当前 jobs_json 生成 YAML
@@ -514,13 +589,17 @@ async fn pipeline_workflow_yaml(State(s): State<Arc<AppState>>, auth: Auth, Path
         let steps: Value = serde_json::from_str(&db::col_str(&row, "steps_json")).unwrap_or(json!([]));
         jobs.push(json!({ "name": db::col_str(&row, "name"), "steps": steps, "toolchain": serde_json::from_str::<Value>(&db::col_str(&row, "toolchain_json")).unwrap_or(json!({})), "target": db::col_str(&row, "target_kind") }));
     }
-    let inputs: Vec<Value> = serde_json::from_str(&db::col_str(&row, "inputs_json")).unwrap_or_default();
-    let yaml = crate::workflow::jobs_to_yaml(&db::col_str(&row, "name"), &jobs, &inputs).map_err(AppError::bad)?;
-    Ok(Json(json!({ "path": repo_wf, "content": yaml, "source": "generated" })))
+    let stored_inputs: Vec<Value> = serde_json::from_str(&db::col_str(&row, "inputs_json")).unwrap_or_default();
+    let yaml = crate::workflow::jobs_to_yaml(&db::col_str(&row, "name"), &jobs, &stored_inputs).map_err(AppError::bad)?;
+    Ok(json!({ "path": repo_wf, "content": yaml, "source": "generated", "project_id": project_id, "name": db::col_str(&row, "name"), "inputs": inputs }))
+}
+
+async fn pipeline_workflow_yaml(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(load_pipeline_yaml_for_tenant(&s, &auth.tenant_id, &id).await?))
 }
 
 /// 解析流水线的手动触发参数定义（画布保存的 inputs_json 优先 → 仓库 YAML 的 on.workflow_dispatch.inputs）
-async fn resolve_pipeline_inputs(
+pub(crate) async fn resolve_pipeline_inputs(
     s: &Arc<AppState>, tenant_id: &str, row: &sqlx::postgres::PgRow, branch: &str,
 ) -> Vec<Value> {
     let stored: Vec<Value> = serde_json::from_str(&db::col_str(row, "inputs_json")).unwrap_or_default();
@@ -614,10 +693,48 @@ pub async fn trigger_pipeline_run(
     let now = db::now_ts();
     let inherited_tk = db::col_str(row, "target_kind");
     let inherited_ts = db::col_str(row, "target_server");
-    sqlx::query("INSERT INTO workflow_run (id, tenant_id, pipeline_id, project_id, branch, trigger_by, params_json, status, job_count, created_at, started_at, pipeline_name_snap, project_name_snap) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10,$11,$12)")
+    let conc_mode = normalize_concurrency_mode(Some(&db::col_str(row, "concurrency_mode"))).unwrap_or_else(|_| "allow".into());
+    let conc_group = db::col_str(row, "concurrency_group");
+    let conc_key = resolve_concurrency_key(&id, &conc_group, &branch);
+
+    if conc_mode == "cancel_previous" {
+        let prior_runs = sqlx::query(
+            "SELECT id FROM workflow_run
+             WHERE tenant_id = $1 AND status IN ('queued','running','waiting_approval')
+               AND (concurrency_key = $2 OR (concurrency_key = '' AND pipeline_id = $3 AND branch = $4))",
+        )
+        .bind(tenant_id).bind(&conc_key).bind(&id).bind(&branch)
+        .fetch_all(&s.db).await.unwrap_or_default();
+        for pr in prior_runs {
+            let old_rid = db::col_str(&pr, "id");
+            let brows = sqlx::query("SELECT id, status FROM build WHERE run_id = $1 AND tenant_id = $2")
+                .bind(&old_rid).bind(tenant_id).fetch_all(&s.db).await.unwrap_or_default();
+            let cancel_map = s.cancel.lock().await;
+            for br in &brows {
+                let bid = db::col_str(br, "id");
+                let st = db::col_str(br, "status");
+                if matches!(st.as_str(), "queued" | "waiting_approval") {
+                    sqlx::query("UPDATE build SET status = 'canceled', finished_at = $1 WHERE id = $2 AND status IN ('queued','waiting_approval')")
+                        .bind(&now).bind(&bid).execute(&s.db).await.ok();
+                }
+                if let Some(flag) = cancel_map.get(&bid) {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            drop(cancel_map);
+            sqlx::query("UPDATE workflow_run SET status = 'canceled', finished_at = $1 WHERE id = $2 AND tenant_id = $3 AND status IN ('queued','running','waiting_approval')")
+                .bind(&now).bind(&old_rid).bind(tenant_id).execute(&s.db).await.ok();
+            s.run_sources.cleanup(&old_rid, &s.cfg.data_dir).await;
+            db::audit(&s.db, tenant_id, actor, "run.concurrency_cancel", "workflow_run", &old_rid, "ok", &format!("superseded by {run_id} (key={conc_key})")).await;
+        }
+    }
+
+    let initial_status = if conc_mode == "queue_exclusive" { "queued" } else { "running" };
+    sqlx::query("INSERT INTO workflow_run (id, tenant_id, pipeline_id, project_id, branch, trigger_by, params_json, status, job_count, created_at, started_at, pipeline_name_snap, project_name_snap, concurrency_key, concurrency_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
         .bind(&run_id).bind(tenant_id).bind(&id).bind(&project_id).bind(&branch).bind(actor)
-        .bind(params.to_string()).bind(jobs.len() as i64).bind(&now).bind(&now)
-        .bind(db::col_str(row, "name")).bind(db::col_str(row, "project_name")).execute(&s.db).await?;
+        .bind(params.to_string()).bind(initial_status).bind(jobs.len() as i64).bind(&now).bind(&now)
+        .bind(db::col_str(row, "name")).bind(db::col_str(row, "project_name"))
+        .bind(&conc_key).bind(&conc_mode).execute(&s.db).await?;
 
     let mut build_ids: Vec<String> = Vec::new();
     for job in &jobs {
@@ -827,7 +944,7 @@ fn run_job_layer(jobs: &[Value], key: &str, memo: &mut std::collections::HashMap
     layer
 }
 
-async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
+pub(crate) async fn run_with_jobs(s: &Arc<AppState>, r: &sqlx::postgres::PgRow) -> Value {
     let id = db::col_str(r, "id");
     let jrows = sqlx::query("SELECT b.id, b.job_key, b.job_name, b.status, b.commit_sha, b.started_at, b.finished_at, b.steps_state, b.job_def_json, b.resolved_steps_json, COALESCE(p.steps_json, '') AS steps_json FROM build b LEFT JOIN pipeline p ON p.id = b.pipeline_id WHERE b.run_id = $1 ORDER BY b.started_at, b.job_key")
         .bind(&id).fetch_all(&s.db).await
@@ -1590,26 +1707,58 @@ async fn list_alert_rules(State(s): State<Arc<AppState>>, auth: Auth) -> ApiResu
     let rows = sqlx::query("SELECT * FROM alert_rule WHERE tenant_id = $1 ORDER BY created_at DESC").bind(&auth.tenant_id).fetch_all(&s.db).await?;
     Ok(Json(Value::Array(rows.iter().map(|r| json!({
         "id": db::col_str(r, "id"), "name": db::col_str(r, "name"), "event": db::col_str(r, "event"),
-        "channel": db::col_str(r, "channel"), "target": db::col_str(r, "target"), "enabled": db::col_i64(r, "enabled") != 0
+        "channel": db::col_str(r, "channel"), "target": db::col_str(r, "target"),
+        "has_secret": !db::col_str(r, "secret_ciphertext").is_empty(),
+        "enabled": db::col_i64(r, "enabled") != 0
     })).collect())))
 }
 
 #[derive(Deserialize)]
-struct AlertRuleReq { name: String, event: String, channel: String, target: String, enabled: Option<bool> }
+struct AlertRuleReq {
+    name: String, event: String, channel: String, target: String, enabled: Option<bool>,
+    secret: Option<String>, clear_secret: Option<bool>,
+}
+fn validate_alert_channel(ch: &str) -> Result<String, AppError> {
+    match ch.trim() {
+        "webhook" | "feishu" | "dingtalk" | "wecom" | "email" => Ok(ch.trim().to_string()),
+        other => Err(AppError::bad(format!("不支持的通知通道: {other}（支持 webhook / feishu / dingtalk / wecom / email）"))),
+    }
+}
 async fn create_alert_rule(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<AlertRuleReq>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
+    let channel = validate_alert_channel(&req.channel)?;
+    if channel == "email" {
+        crate::notify::parse_recipients(&req.target).map_err(AppError::bad)?;
+    }
+    let secret_ct = if let Some(sec) = req.secret.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        crypto::seal(&s.key, sec).map_err(AppError::internal)?
+    } else {
+        String::new()
+    };
     let id = db::new_id();
-    sqlx::query("INSERT INTO alert_rule (id, tenant_id, name, event, channel, target, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-        .bind(&id).bind(&auth.tenant_id).bind(&req.name).bind(&req.event).bind(&req.channel).bind(&req.target)
-        .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(db::now_ts()).execute(&s.db).await?;
+    sqlx::query("INSERT INTO alert_rule (id, tenant_id, name, event, channel, target, enabled, secret_ciphertext, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+        .bind(&id).bind(&auth.tenant_id).bind(&req.name).bind(&req.event).bind(&channel).bind(&req.target)
+        .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 }).bind(&secret_ct).bind(db::now_ts()).execute(&s.db).await?;
     Ok(Json(json!({ "id": id })))
 }
 
 async fn update_alert_rule(State(s): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>, Json(req): Json<AlertRuleReq>) -> ApiResult<Json<Value>> {
     auth.require("member")?;
+    let channel = validate_alert_channel(&req.channel)?;
+    if channel == "email" {
+        crate::notify::parse_recipients(&req.target).map_err(AppError::bad)?;
+    }
     sqlx::query("UPDATE alert_rule SET name = $1, event = $2, channel = $3, target = $4, enabled = $5 WHERE id = $6 AND tenant_id = $7")
-        .bind(&req.name).bind(&req.event).bind(&req.channel).bind(&req.target).bind(if req.enabled.unwrap_or(true) { 1 } else { 0 })
+        .bind(&req.name).bind(&req.event).bind(&channel).bind(&req.target).bind(if req.enabled.unwrap_or(true) { 1 } else { 0 })
         .bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    if req.clear_secret.unwrap_or(false) {
+        sqlx::query("UPDATE alert_rule SET secret_ciphertext = '' WHERE id = $1 AND tenant_id = $2")
+            .bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    } else if let Some(sec) = req.secret.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        let ct = crypto::seal(&s.key, sec).map_err(AppError::internal)?;
+        sqlx::query("UPDATE alert_rule SET secret_ciphertext = $1 WHERE id = $2 AND tenant_id = $3")
+            .bind(&ct).bind(&id).bind(&auth.tenant_id).execute(&s.db).await?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1703,13 +1852,13 @@ async fn spa_fallback(State(s): State<Arc<AppState>>, uri: axum::http::Uri) -> R
 
 // ─────────────── DAG Dry Run 预检 / 审批节点 / 仓库工作流文件 ───────────────
 
-#[derive(Deserialize)]
-struct DryRunReq {
-    jobs: Option<Value>,
-    steps: Option<Value>,
-    yaml: Option<String>,
-    target: Option<String>,
-    toolchain: Option<Value>,
+#[derive(Default, Deserialize)]
+pub(crate) struct DryRunReq {
+    pub jobs: Option<Value>,
+    pub steps: Option<Value>,
+    pub yaml: Option<String>,
+    pub target: Option<String>,
+    pub toolchain: Option<Value>,
 }
 
 fn norm_agent_tc_ver(tool: &str, v: &str, raw: &str) -> String {
@@ -1735,6 +1884,10 @@ fn norm_agent_tc_ver(tool: &str, v: &str, raw: &str) -> String {
 }
 
 async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req): Json<DryRunReq>) -> ApiResult<Json<Value>> {
+    Ok(Json(evaluate_dry_run(&s, &auth.tenant_id, req).await?))
+}
+
+pub(crate) async fn evaluate_dry_run(s: &Arc<AppState>, tenant_id: &str, req: DryRunReq) -> ApiResult<Value> {
     let jobs: Vec<crate::workflow::WorkflowJob> = if let Some(Value::Array(arr)) = req.jobs.as_ref().filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false)) {
         serde_json::from_value(Value::Array(arr.clone())).map_err(|e| AppError::bad(format!("jobs 格式错误: {e}")))?
     } else if let Some(y) = req.yaml.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1838,7 +1991,7 @@ async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req):
                 "upload" => {
                     if let Some(sid) = st.server_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
                         let srow = sqlx::query("SELECT protocol FROM server WHERE id = $1 AND tenant_id = $2")
-                            .bind(sid).bind(&auth.tenant_id).fetch_optional(&s.db).await?;
+                            .bind(sid).bind(tenant_id).fetch_optional(&s.db).await?;
                         match srow {
                             None => errors.push(format!("{pfx}步骤「{}」的目标服务器不存在", st.name)),
                             Some(sr) => {
@@ -1885,7 +2038,7 @@ async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req):
                         }
                     }
                 }
-                let rep = engine::dry_run_toolchain(&s, &auth.tenant_id, &job.toolchain).await;
+                let rep = engine::dry_run_toolchain(s, tenant_id, &job.toolchain).await;
                 for mut t in rep {
                     if !t["ok"].as_bool().unwrap_or(false) {
                         errors.push(format!(
@@ -1900,7 +2053,7 @@ async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req):
                 }
             }
             "agent" => {
-                match s.agents.inspect_agent_selector(&s.db, &auth.tenant_id, &job.server).await {
+                match s.agents.inspect_agent_selector(&s.db, tenant_id, &job.server).await {
                     Err(e) => errors.push(format!("{pfx}{e}")),
                     Ok(matched) => {
                         let has_shell = steps.iter().any(|st| matches!(st.kind.as_str(), "shell" | "deploy"));
@@ -1959,7 +2112,7 @@ async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req):
                     errors.push(format!("{pfx}执行位置为 SSH，但未指定目标服务器"));
                 } else {
                     let srow = sqlx::query("SELECT name, protocol FROM server WHERE tenant_id = $1 AND (id = $2 OR name = $2) LIMIT 1")
-                        .bind(&auth.tenant_id).bind(sid).fetch_optional(&s.db).await?;
+                        .bind(tenant_id).bind(sid).fetch_optional(&s.db).await?;
                     match srow {
                         None => errors.push(format!("{pfx}SSH 服务器「{sid}」不存在")),
                         Some(sr) => {
@@ -1975,7 +2128,7 @@ async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req):
         }
     }
 
-    Ok(Json(json!({
+    Ok(json!({
         "ok": errors.is_empty(),
         "errors": errors,
         "warnings": warnings,
@@ -1984,7 +2137,7 @@ async fn workflow_dry_run(State(s): State<Arc<AppState>>, auth: Auth, Json(req):
         "toolchain_report": toolchain_report,
         "steps_count": total_steps,
         "jobs_count": jobs.len()
-    })))
+    }))
 }
 
 /// 审批权限：管理员始终可审批；节点指定了 approvers（用户名 或 role:<角色>）时，名单内非 viewer 成员也可审批
@@ -2270,5 +2423,17 @@ mod tests {
         assert!(!can_approve_step(&auth("viewer", "alice"), &list), "只读成员即使点名也不可审批");
         assert!(!can_approve_step(&auth("member", "alice"), &[]), "未指定审批人时仅管理员可审批");
         assert!(can_approve_step(&auth("member", "bob"), &["role:member".to_string()]), "role:<角色> 匹配");
+    }
+
+    #[test]
+    fn concurrency_key_and_mode_rules() {
+        assert_eq!(normalize_concurrency_mode(None).unwrap(), "allow");
+        assert_eq!(normalize_concurrency_mode(Some("cancel_previous")).unwrap(), "cancel_previous");
+        assert_eq!(normalize_concurrency_mode(Some("queue_exclusive")).unwrap(), "queue_exclusive");
+        assert!(normalize_concurrency_mode(Some("bogus")).is_err());
+
+        assert_eq!(resolve_concurrency_key("p1", "", "main"), "pl:p1:main");
+        assert_eq!(resolve_concurrency_key("p1", "deploy-${branch}", "prod"), "grp:deploy-prod");
+        assert_eq!(resolve_concurrency_key("p1", "ci-${{ branch }}", "dev"), "grp:ci-dev");
     }
 }

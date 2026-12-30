@@ -32,6 +32,33 @@ fn now_ts() -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
+fn spawn_heartbeat_task(
+    heartbeat_secs: u64,
+    work_dir: PathBuf,
+    tx: mpsc::UnboundedSender<AgentToServer>,
+    cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    immediate_first: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if immediate_first {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(heartbeat_secs)).await;
+        }
+        loop {
+            let running: Vec<String> = cancels.lock().await.keys().cloned().collect();
+            let wd = work_dir.clone();
+            let metrics = tokio::task::spawn_blocking(move || crate::metrics::collect_host_metrics(&wd))
+                .await
+                .ok();
+            if tx.send(AgentToServer::Heartbeat { running_tasks: running, metrics }).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(heartbeat_secs)).await;
+        }
+    })
+}
+
 pub async fn run_loop(cfg: AgentConfig, token: String) -> Result<(), String> {
     let mut backoff_secs = 1u64;
     loop {
@@ -98,17 +125,13 @@ async fn run_once(cfg: &AgentConfig, token: &str) -> Result<StopReason, String> 
     });
 
     let mut heartbeat_secs = 15u64;
-    let hb_tx = out_tx.clone();
-    let hb_cancels = cancels.clone();
-    let mut hb_task = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(heartbeat_secs)).await;
-            let running: Vec<String> = hb_cancels.lock().await.keys().cloned().collect();
-            if hb_tx.send(AgentToServer::Heartbeat { running_tasks: running }).is_err() {
-                break;
-            }
-        }
-    });
+    let mut hb_task = spawn_heartbeat_task(
+        heartbeat_secs,
+        cfg_arc.work_dir.clone(),
+        out_tx.clone(),
+        cancels.clone(),
+        false,
+    );
 
     let mut stop_reason = StopReason::Shutdown("connection closed".into());
     loop {
@@ -144,17 +167,13 @@ async fn run_once(cfg: &AgentConfig, token: &str) -> Result<StopReason, String> 
                             plugins.lock().await.len());
                         heartbeat_secs = hb.max(5);
                         hb_task.abort();
-                        let hb_tx2 = out_tx.clone();
-                        let hb_cancels2 = cancels.clone();
-                        hb_task = tokio::spawn(async move {
-                            loop {
-                                tokio::time::sleep(Duration::from_secs(heartbeat_secs)).await;
-                                let running: Vec<String> = hb_cancels2.lock().await.keys().cloned().collect();
-                                if hb_tx2.send(AgentToServer::Heartbeat { running_tasks: running }).is_err() {
-                                    break;
-                                }
-                            }
-                        });
+                        hb_task = spawn_heartbeat_task(
+                            heartbeat_secs,
+                            cfg_arc.work_dir.clone(),
+                            out_tx.clone(),
+                            cancels.clone(),
+                            true,
+                        );
                         if !ct.is_empty() || !cp.is_empty() {
                             custom_types = ct;
                             custom_paths = cp;
